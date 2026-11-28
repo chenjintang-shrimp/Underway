@@ -6,7 +6,9 @@ module;
 
 export module shell.ui;
 import shell.layout;
+import shell.color;
 import shell.d2d;
+import shell.anim;
 
 // Official GNOME 48 / Libadwaita Dark palette tokens
 // Ref: libadwaita (_defaults.scss) & gnome-shell-sass (_colors.scss, _panel.scss, _dash.scss)
@@ -35,6 +37,20 @@ export struct UiInput
 	bool IsClicked(Rect rect) const { return IsHovered(rect) && clicked && rect.Contains(pressX, pressY); }
 };
 
+// Lightweight shared context threaded through every widget — animation
+// registry access without repeating the parameter triple everywhere.
+export struct UiContext
+{
+	D2DContext&    d2d;
+	Animator&      anim;
+	const UiInput& input;
+};
+
+// GNOME hover/press emphasis curve — quick fade, never bouncy for opacity.
+static constexpr float kHoverFadeSeconds  = 0.13f;
+static constexpr float kFocusFadeSeconds  = 0.16f;
+static constexpr float kPillFadeSeconds   = 0.12f;
+
 // Crisp monochrome symbolic search icon (GNOME symbolic icon language)
 export void DrawSymbolicSearch(D2DContext& d2d, float cx, float cy, float size, unsigned rgb, float alpha)
 {
@@ -45,85 +61,117 @@ export void DrawSymbolicSearch(D2DContext& d2d, float cx, float cy, float size, 
 	d2d.DrawLine(gx + r * 0.72f, gy + r * 0.72f, cx + size * 0.36f, cy + size * 0.36f, rgb, alpha, 1.7f);
 }
 
-// #panel .panel-button (pill hover, transparent at rest)
-export bool PanelTextPill(D2DContext& d2d, const UiInput& input, Rect rect, std::wstring_view text)
+// Shared hover/press white-overlay alpha driven by the animation registry:
+// pressed overrides hovered, everything else tweens smoothly in and out.
+static float OverlayAlpha(UiContext& ui, AnimId id, bool hovered, bool pressed, float hoverAlpha, float pressAlpha)
 {
-	bool hovered = input.IsHovered(rect);
-	bool pressed = input.IsPressed(rect);
-	float radius = rect.h * 0.5f;
-
-	if (pressed)
-		d2d.FillRoundRect(rect, radius, 0xFFFFFF, 0.22f);
-	else if (hovered)
-		d2d.FillRoundRect(rect, radius, 0xFFFFFF, 0.14f);
-
-	d2d.DrawLabel(rect.Inset(10.f, 0.f), text, 13.f, Gnome::kFg, 0.96f, TextAlign::Center, FontWeight::SemiBold);
-	return input.IsClicked(rect);
+	float target = pressed ? pressAlpha : hovered ? hoverAlpha : 0.f;
+	return ui.anim.TweenFloat(id, target, kHoverFadeSeconds, ease::OutCubic);
 }
 
-// GNOME 45+ Activities Workspace Pill Indicator (left side of #panel)
-export bool PanelActivitiesIndicator(D2DContext& d2d, const UiInput& input, Rect rect, int activeIndex = 0, int count = 4)
+// #panel .panel-button (pill hover fades in/out, transparent at rest)
+export bool PanelTextPill(UiContext& ui, Rect rect, std::wstring_view text)
 {
-	bool hovered = input.IsHovered(rect);
-	bool pressed = input.IsPressed(rect);
+	bool hovered = ui.input.IsHovered(rect);
+	bool pressed = ui.input.IsPressed(rect);
 	float radius = rect.h * 0.5f;
 
-	if (pressed)
-		d2d.FillRoundRect(rect, radius, 0xFFFFFF, 0.22f);
-	else if (hovered)
-		d2d.FillRoundRect(rect, radius, 0xFFFFFF, 0.14f);
+	float overlay = OverlayAlpha(ui, AnimId::Make("panel.textpill", 0), hovered, pressed, 0.14f, 0.22f);
+	if (overlay > 0.003f)
+		ui.d2d.FillRoundRect(rect, radius, 0xFFFFFF, overlay);
+
+	ui.d2d.DrawLabel(rect.Inset(10.f, 0.f), text, 13.f, Gnome::kFg, 0.96f, TextAlign::Center, FontWeight::SemiBold);
+	return ui.input.IsClicked(rect);
+}
+
+// GNOME 45+ Activities Workspace Pill Indicator (left side of #panel).
+// The active capsule springs horizontally and stretches as it slides.
+export bool PanelActivitiesIndicator(UiContext& ui, Rect rect, int activeIndex = 0, int count = 4)
+{
+	bool hovered = ui.input.IsHovered(rect);
+	bool pressed = ui.input.IsPressed(rect);
+	float radius = rect.h * 0.5f;
+
+	float overlay = OverlayAlpha(ui, AnimId::Make("panel.activities", 0), hovered, pressed, 0.14f, 0.22f);
+	if (overlay > 0.003f)
+		ui.d2d.FillRoundRect(rect, radius, 0xFFFFFF, overlay);
 
 	constexpr float kPillW = 16.f;
 	constexpr float kDotD  = 5.f;
 	constexpr float kGap   = 5.f;
 	float totalW = kPillW + static_cast<float>((std::max)(0, count - 1)) * (kDotD + kGap);
 	float cy     = rect.CenterY();
-	float x      = rect.CenterX() - totalW * 0.5f;
+	float baseX  = rect.CenterX() - totalW * 0.5f;
 
+	// X slot of every index (dots are kDotD wide, the active pill kPillW).
+	auto slotX = [&](int i) {
+		float x = baseX;
+		for (int j = 0; j < i; ++j)
+			x += (j == activeIndex ? kPillW : kDotD) + kGap;
+		return x;
+	};
+
+	// Active capsule slides with a spring in both position and width.
+	float targetX = slotX(activeIndex);
+	float pillX   = ui.anim.SpringFloat(AnimId::Make("panel.activities.pillx", 0), targetX, SpringParams::Smooth());
+	float pillW   = ui.anim.SpringFloat(AnimId::Make("panel.activities.pillw", 0), kPillW, SpringParams::Smooth());
+
+	// Render dots first, then the capsule on top of its slot.
 	for (int i = 0; i < count; ++i)
 	{
-		if (i == activeIndex)
-		{
-			d2d.FillRoundRect({x, cy - 2.5f, kPillW, 5.f}, 2.5f, Gnome::kFg, 0.96f);
-			x += kPillW + kGap;
-		}
-		else
-		{
-			d2d.FillCircle(x + kDotD * 0.5f, cy, kDotD * 0.5f, Gnome::kFg, 0.42f);
-			x += kDotD + kGap;
-		}
+		if (i == activeIndex) continue;
+		float dx = slotX(i);
+		ui.d2d.FillCircle(dx + kDotD * 0.5f, cy, kDotD * 0.5f, Gnome::kFg, 0.42f);
 	}
-	return input.IsClicked(rect);
+	ui.d2d.FillRoundRect({pillX, cy - 2.5f, pillW, 5.f}, 2.5f, Gnome::kFg, 0.96f);
+	return ui.input.IsClicked(rect);
 }
 
 // Monochrome symbolic power button on right side of #panel (no red square)
-export bool PanelPowerButton(D2DContext& d2d, const UiInput& input, Rect rect)
+export bool PanelPowerButton(UiContext& ui, Rect rect)
 {
-	bool hovered = input.IsHovered(rect);
-	bool pressed = input.IsPressed(rect);
+	bool hovered = ui.input.IsHovered(rect);
+	bool pressed = ui.input.IsPressed(rect);
 	float radius = rect.h * 0.5f;
 
-	if (pressed)
-		d2d.FillRoundRect(rect, radius, 0xFFFFFF, 0.22f);
-	else if (hovered)
-		d2d.FillRoundRect(rect, radius, 0xFFFFFF, 0.14f);
+	float overlay = OverlayAlpha(ui, AnimId::Make("panel.power", 0), hovered, pressed, 0.14f, 0.22f);
+	if (overlay > 0.003f)
+		ui.d2d.FillRoundRect(rect, radius, 0xFFFFFF, overlay);
 
-	d2d.DrawPowerGlyph(rect.CenterX(), rect.CenterY(), 14.f, Gnome::kFg, 0.92f, 1.6f);
-	return input.IsClicked(rect);
+	ui.d2d.DrawPowerGlyph(rect.CenterX(), rect.CenterY(), 14.f, Gnome::kFg, 0.92f, 1.6f);
+	return ui.input.IsClicked(rect);
 }
 
 export constexpr float kSearchEntryTextOffset = 40.f;
 
-// .search-entry (pill input, flat surface, Adwaita Blue focus border only when active)
-export void DrawGnomeSearchEntry(D2DContext& d2d, const UiInput& input, Rect rect,
+// .search-entry (pill input, elevation shadow, gradient surface, focus ring tween)
+export void DrawGnomeSearchEntry(UiContext& ui, Rect rect,
 	std::wstring_view query, std::wstring_view preedit, bool focused)
 {
-	bool hovered = input.IsHovered(rect);
-	float radius = rect.h * 0.5f;
+	auto& d2d     = ui.d2d;
+	bool  hovered = ui.input.IsHovered(rect);
+	float radius  = rect.h * 0.5f;
 
-	d2d.FillRoundRect(rect, radius, hovered ? Gnome::kEntryHoverBg : Gnome::kEntryBg, 1.f);
-	if (focused)
-		d2d.DrawRoundRect(rect.Inset(1.f), radius - 1.f, Gnome::kAccent, 1.f, 2.f);
+	// Focus ring intensity tweens; elevation shadow strength follows it.
+	float focusT  = ui.anim.TweenFloat(AnimId::Make("search.focus", 0), focused ? 1.f : 0.f, kFocusFadeSeconds, ease::OutCubic);
+	float shadowK = 0.6f + 0.4f * focusT;
+	d2d.DrawElevation(rect, radius, Elevation::Subtle, shadowK);
+
+	// Background: subtle vertical gradient brightened slightly on hover, the
+	// tint itself animated through the color tween.
+	Color base    = Color::Lerp(Color::FromHex(Gnome::kEntryBg), Color::FromHex(Gnome::kEntryHoverBg), hovered ? 1.f : 0.f);
+	Color bgTween = ui.anim.TweenColor(AnimId::Make("search.bg", 0), base, kHoverFadeSeconds, ease::OutCubic);
+	LinearGradient bg = LinearGradient::Vertical(bgTween.MulAlpha(1.f), bgTween.MulAlpha(1.f));
+	// Slight top-bright sheen: same hue family, +-6% lightness.
+	Color top    = bgTween;
+	top.r = (std::min)(1.f, top.r * 1.07f);
+	top.g = (std::min)(1.f, top.g * 1.07f);
+	top.b = (std::min)(1.f, top.b * 1.07f);
+	bg = LinearGradient::Vertical(top, bgTween);
+	d2d.FillRoundRect(rect, radius, Paint{bg});
+
+	if (focusT > 0.003f)
+		d2d.DrawRoundRect(rect.Inset(1.f), radius - 1.f, Color::FromHex(Gnome::kAccent, focusT), 2.f);
 
 	Rect inner   = rect.Inset(14.f, 0.f);
 	Rect iconBox = inner.TakeLeft(18.f, 8.f);
@@ -152,66 +200,133 @@ export void DrawGnomeSearchEntry(D2DContext& d2d, const UiInput& input, Rect rec
 	}
 }
 
-// .overview-tile in GNOME App Grid: transparent at rest, subtle translucent rounded tile on hover
-export bool OverviewAppTile(D2DContext& d2d, const UiInput& input, Rect rect,
+// .overview-tile in GNOME App Grid: hover/press background tween plus a
+// springy micro-lift+scale on the icon. `appIndex` is the STABLE application
+// identity (not the visible slot) so search filtering animates layout reflow.
+export bool OverviewAppTile(UiContext& ui, Rect targetRect, int appIndex,
 	std::wstring_view exePath, std::wstring_view label)
 {
-	bool hovered = input.IsHovered(rect);
-	bool pressed = input.IsPressed(rect);
+	auto& d2d = ui.d2d;
 
-	if (pressed)
-		d2d.FillRoundRect(rect, 18.f, 0xFFFFFF, 0.16f);
-	else if (hovered)
-		d2d.FillRoundRect(rect, 18.f, 0xFFFFFF, 0.10f);
+	// The tile rect itself springs towards its layout target, so filtering
+	// the grid reflows tiles instead of teleporting them.
+	Rect rect = ui.anim.SpringRect(AnimId::Make("grid.rect", appIndex), targetRect, SpringParams::Smooth());
+	// Tiles narrower than a third of their target are effectively flying in —
+	// hit-testing against them feels broken, so use the target for input.
+	bool hovered = ui.input.IsHovered(targetRect);
+	bool pressed = ui.input.IsPressed(targetRect);
 
-	Rect inner   = rect.Inset(10.f, 12.f);
-	Rect iconBox = inner.TakeTop(68.f, 8.f).Center(54.f, 54.f);
-	if (!d2d.DrawExeIcon(iconBox, exePath))
+	float overlay = OverlayAlpha(ui, AnimId::Make("tile.overlay", appIndex), hovered, pressed, 0.10f, 0.16f);
+	if (overlay > 0.003f)
+		d2d.FillRoundRect(rect, 24.f, 0xFFFFFF, overlay);
+
+	Rect inner     = rect.Inset(10.f, 12.f);
+	Rect iconSlot  = inner.TakeTop(68.f, 6.f);
+	Rect labelRect = inner;
+	Rect iconBox   = iconSlot.Center(64.f, 64.f);
+
+	float scaleT = ui.anim.SpringFloat(AnimId::Make("tile.scale", appIndex),
+		pressed ? 0.92f : hovered ? 1.06f : 1.f, SpringParams::Snappy());
+	float liftT  = ui.anim.TweenFloat(AnimId::Make("tile.lift", appIndex), hovered && !pressed ? 1.f : 0.f, kHoverFadeSeconds, ease::OutCubic);
 	{
-		// Flat Adwaita monochrome fallback if an executable has no icon
-		d2d.FillRoundRect(iconBox, 12.f, 0x38383E, 1.f);
-		d2d.DrawLabel(iconBox, label.substr(0, 1), 22.f, Gnome::kFg, 0.88f,
-			TextAlign::Center, FontWeight::SemiBold);
+		float cx = iconBox.CenterX(), cy = iconBox.CenterY();
+		auto  xf = d2d.PushScale(scaleT, scaleT, cx, cy);
+		auto  tl = d2d.PushTranslate(0.f, -2.5f * liftT);
+		if (!d2d.DrawExeIcon(iconBox, exePath))
+		{
+			// Flat Adwaita monochrome fallback if an executable has no icon
+			d2d.FillRoundRect(iconBox, 12.f, 0x38383E, 1.f);
+			d2d.DrawLabel(iconBox, label.substr(0, 1), 22.f, Gnome::kFg, 0.88f,
+				TextAlign::Center, FontWeight::SemiBold);
+		}
 	}
 
-	d2d.DrawLabel(inner.Offset(0.f, 1.f), label, 13.f, 0x000000, 0.48f, TextAlign::Center, FontWeight::Medium);
-	d2d.DrawLabel(inner, label, 13.f, Gnome::kFg, 0.96f, TextAlign::Center, FontWeight::Medium);
-	return input.IsClicked(rect);
+	d2d.DrawLabel(labelRect.Offset(0.f, 1.f), label, 13.f, 0x000000, 0.48f, TextAlign::Center, FontWeight::Medium);
+	d2d.DrawLabel(labelRect, label, 13.f, Gnome::kFg, 0.96f, TextAlign::Center, FontWeight::Medium);
+	return ui.input.IsClicked(targetRect);
 }
 
-// #dash .overview-tile for app icons (transparent rest, subtle hover, zero borders)
-export bool DashAppIcon(D2DContext& d2d, const UiInput& input, Rect rect,
+// #dash .overview-tile: upstream gnome-shell resets the tile itself and draws
+// the state fill on the NESTED .overview-icon — a snug tile hugging the icon
+// with %tile padding (6px) and a 16px radius, not the full click-target rect.
+// The fill is lighten(dash-bg, 7%/9%) per the flat button mixin, blended here
+// over the dock surface so the tile reads as a solid state tint.
+export bool DashAppIcon(UiContext& ui, Rect rect, int index,
 	std::wstring_view exePath, std::wstring_view fallbackLabel)
 {
-	bool hovered = input.IsHovered(rect);
-	bool pressed = input.IsPressed(rect);
+	auto& d2d     = ui.d2d;
+	bool  hovered = ui.input.IsHovered(rect);
+	bool  pressed = ui.input.IsPressed(rect);
 
-	if (pressed)
-		d2d.FillRoundRect(rect, 14.f, 0xFFFFFF, 0.18f);
-	else if (hovered)
-		d2d.FillRoundRect(rect, 14.f, 0xFFFFFF, 0.11f);
+	// Snug visual tile: icon (48) + %tile padding (6) on every side. Upstream
+	// dash.js keeps icons at the 64px base size whenever height allows — the
+	// 48 tier matches our 72px pill proportions.
+	Rect iconBox = rect.Center(48.f, 48.f);
+	Rect snug    = iconBox.Expand(6.f);
 
-	Rect iconBox = rect.Center(40.f, 40.f);
-	if (!d2d.DrawExeIcon(iconBox, exePath))
+	// lighten() of the ~#353539 dock surface: hover +7% ≈ 0.085 white over,
+	// active +9% ≈ 0.11 — alpha-modulated equivalents of the sass flat states.
+	float overlay = OverlayAlpha(ui, AnimId::Make("dash.overlay", index), hovered, pressed, 0.085f, 0.11f);
+	if (overlay > 0.003f)
+		d2d.FillRoundRect(snug, 13.f, 0xFFFFFF, overlay);
+
+	// Feedback is the tint; press keeps only a gentle squash, no positional
+	// travel — upstream dash icons don't translate or magnify on hover.
+	float scaleT = ui.anim.SpringFloat(AnimId::Make("dash.scale", index),
+		pressed ? 0.95f : 1.f, SpringParams::Snappy());
 	{
-		d2d.FillRoundRect(iconBox, 10.f, 0x3A3A40, 1.f);
-		d2d.DrawLabel(iconBox, fallbackLabel.substr(0, 1), 18.f, Gnome::kFg, 0.90f,
-			TextAlign::Center, FontWeight::SemiBold);
+		float cx = iconBox.CenterX(), cy = iconBox.CenterY();
+		auto  xf = d2d.PushScale(scaleT, scaleT, cx, cy);
+
+		if (!d2d.DrawExeIcon(iconBox, exePath))
+		{
+			d2d.FillRoundRect(iconBox, 10.f, 0x3A3A40, 1.f);
+			d2d.DrawLabel(iconBox, fallbackLabel.substr(0, 1), 18.f, Gnome::kFg, 0.90f,
+				TextAlign::Center, FontWeight::SemiBold);
+		}
 	}
-	return input.IsClicked(rect);
+	return ui.input.IsClicked(rect);
 }
 
-// #dash rightmost symbolic button (plain monochrome icon, zero colored box)
-export bool DashPowerButton(D2DContext& d2d, const UiInput& input, Rect rect)
+// #dash rightmost symbolic button: same snug-tile treatment around the glyph.
+export bool DashPowerButton(UiContext& ui, Rect rect)
 {
-	bool hovered = input.IsHovered(rect);
-	bool pressed = input.IsPressed(rect);
+	auto& d2d     = ui.d2d;
+	bool  hovered = ui.input.IsHovered(rect);
+	bool  pressed = ui.input.IsPressed(rect);
 
-	if (pressed)
-		d2d.FillRoundRect(rect, 14.f, 0xFFFFFF, 0.18f);
-	else if (hovered)
-		d2d.FillRoundRect(rect, 14.f, 0xFFFFFF, 0.11f);
+	// Snug radius scaled down from the 16px reference: at these dimensions a
+	// full 16 reads as a squircle pill instead of a rounded tile.
+	Rect snug = rect.Center(56.f, 56.f);
 
-	d2d.DrawPowerGlyph(rect.CenterX(), rect.CenterY(), 22.f, Gnome::kFg, 0.88f, 1.9f);
-	return input.IsClicked(rect);
+	float overlay = OverlayAlpha(ui, AnimId::Make("dash.power", 0), hovered, pressed, 0.085f, 0.11f);
+	if (overlay > 0.003f)
+		d2d.FillRoundRect(snug, 13.f, 0xFFFFFF, overlay);
+
+	d2d.DrawPowerGlyph(rect.CenterX(), rect.CenterY(), 26.f, Gnome::kFg, 0.88f, 1.9f);
+	return ui.input.IsClicked(rect);
+}
+
+// #dash container surface: dock elevation shadow, vertical gradient fill and
+// a 1px top highlight drawn as a horizontal-fading line.
+export void DrawDashSurface(UiContext& ui, Rect rect)
+{
+	auto& d2d = ui.d2d;
+
+	d2d.DrawElevation(rect, 24.f, Elevation::Dock);
+
+	Color top = Color::FromHex(0x36363B);
+	Color bot = Color::FromHex(Gnome::kDashBg);
+	d2d.FillRoundRect(rect, 24.f, Paint{LinearGradient::Vertical(top, bot)});
+
+	// Hairline highlight across the upper edge, fading out towards the sides.
+	LinearGradient hi{};
+	hi.x0 = 0.f; hi.y0 = 0.f; hi.x1 = 1.f; hi.y1 = 0.f;
+	hi.stops = {
+		{0.0f,  Color::FromHex(0xFFFFFF, 0.00f)},
+		{0.5f,  Color::FromHex(0xFFFFFF, 0.14f)},
+		{1.0f,  Color::FromHex(0xFFFFFF, 0.00f)},
+	};
+	Rect line{rect.x + 20.f, rect.y + 0.5f, rect.w - 40.f, 1.f};
+	d2d.FillRect(line, Paint{hi});
 }
