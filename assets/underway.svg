@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <clipPath id="underwayBackClip">
+      <rect x="10" y="12" width="76" height="62" rx="9"/>
+    </clipPath>
+    <clipPath id="underwayFrontClip">
+      <rect x="42" y="46" width="76" height="64" rx="9"/>
+    </clipPath>
+  </defs>
+
+  <!-- Back plane: Surface Desktop (Adwaita Dark Slate) -->
+  <rect x="10" y="16" width="76" height="62" rx="9" fill="#181920"/>
+  <rect x="10" y="12" width="76" height="62" rx="9" fill="#2E303B"/>
+  <g clip-path="url(#underwayBackClip)">
+    <rect x="10" y="12" width="76" height="12" fill="#1B1C24"/>
+    <rect x="17" y="16" width="10" height="4" rx="2" fill="#FFFFFF"/>
+    <circle cx="31" cy="18" r="2" fill="#FFFFFF" fill-opacity="0.45"/>
+    <rect x="42" y="16.5" width="12" height="3" rx="1.5" fill="#DEDDDA" fill-opacity="0.65"/>
+  </g>
+
+  <!-- Front plane: Underway World (GNOME Blue 3) -->
+  <rect x="42" y="50" width="76" height="64" rx="9" fill="#1A5FB4"/>
+  <rect x="42" y="46" width="76" height="64" rx="9" fill="#3584E4"/>
+  <g clip-path="url(#underwayFrontClip)">
+    <rect x="64" y="96" width="44" height="8" rx="4" fill="#1C71D8"/>
+    <circle cx="72" cy="100" r="2" fill="#99C1F1"/>
+    <circle cx="80" cy="100" r="2" fill="#99C1F1"/>
+    <circle cx="88" cy="100" r="2" fill="#99C1F1"/>
+    <circle cx="100" cy="100" r="2" fill="#FFFFFF"/>
+  </g>
+
+  <!-- Crisp flat GNOME paper-cut depth offset (no blur) -->
+  <g transform="translate(0, 2.5)" fill="#14161F" opacity="0.22">
+    <polygon points="63,34 79,59 60,71"/>
+    <polygon points="87,50 95,54 104,58 91,61 88,75 73,90 51,92 34,101 26,87 48,78 31,43 73,67 79,59"/>
+  </g>
+
+  <!-- Crisp cool-white origami dove crossing between the two worlds -->
+  <polygon points="63,34 79,59 73,67" fill="#DCE7F7"/>
+  <polygon points="63,34 73,67 60,71" fill="#BDD2ED"/>
+  <polygon points="95,54 104,58 91,61" fill="#FFA348"/>
+  <polygon points="87,50 95,54 91,61 79,59" fill="#FFFFFF"/>
+  <circle cx="88.5" cy="55.5" r="1.8" fill="#1D2230"/>
+  <polygon points="79,59 91,61 88,75 73,67" fill="#F2F6FC"/>
+  <polygon points="73,67 88,75 73,90 60,71" fill="#DCE7F7"/>
+  <polygon points="60,71 73,90 51,92 48,78" fill="#BDD2ED"/>
+  <polygon points="48,78 51,92 26,87" fill="#DCE7F7"/>
+  <polygon points="51,92 34,101 26,87" fill="#BDD2ED"/>
+  <polygon points="31,43 73,67 60,71" fill="#FFFFFF"/>
+  <polygon points="31,43 60,71 48,78" fill="#DCE7F7"/>
+</svg>

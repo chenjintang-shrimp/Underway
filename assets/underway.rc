@@ -1,0 +1,3 @@
+#include "../src/common/resource.h"
+
+IDI_APP_ICON ICON "underway.ico"

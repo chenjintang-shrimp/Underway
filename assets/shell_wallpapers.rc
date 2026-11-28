@@ -1,0 +1,6 @@
+#include "../src/common/resource.h"
+
+IDR_WALLPAPER_MOSAIC RCDATA "underway-wallpaper.svg"
+IDR_WALLPAPER_PRISMS RCDATA "underway-wallpaper-prisms.svg"
+IDR_WALLPAPER_LCD    RCDATA "underway-wallpaper-lcd.svg"
+IDR_WALLPAPER_BLOBS  RCDATA "underway-wallpaper-blobs.svg"
