@@ -1,0 +1,128 @@
+module;
+#include <Windows.h>
+#include <cwctype>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+export module shell.apps;
+
+export struct LaunchResult
+{
+	bool launched{false};
+	DWORD win32Error{0}, earlyExitCode{0};
+	std::wstring resolvedPath;
+};
+
+export std::wstring ResolveSystemBinary(std::wstring_view name);
+export std::wstring ResolveBestTerminal();
+export LaunchResult LaunchAppWithDiagnostics(const std::wstring& exe, std::wstring_view args = {}, DWORD probeMs = 0);
+export LaunchResult LaunchConhostApp(const std::wstring& consoleExe);
+export LaunchResult LaunchTerminal();
+
+module :private;
+
+static std::filesystem::path ExecutableDirectory()
+{
+	wchar_t path[32768]{};
+	DWORD n = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
+	return n && n < std::size(path) ? std::filesystem::path(path).parent_path() : std::filesystem::path();
+}
+
+static void Log(const LaunchResult& result)
+{
+	wchar_t local[32768]{};
+	DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, static_cast<DWORD>(std::size(local)));
+	if (!n || n >= std::size(local)) return;
+	std::error_code ec;
+	auto dir = std::filesystem::path(local) / L"Underway";
+	std::filesystem::create_directories(dir, ec);
+	std::wofstream file(dir / L"shell.log", std::ios::app);
+	SYSTEMTIME t{}; GetLocalTime(&t);
+	file << t.wYear << L'-' << t.wMonth << L'-' << t.wDay << L' ' << t.wHour << L':' << t.wMinute << L':' << t.wSecond
+		<< L" path=" << result.resolvedPath << L" launched=" << result.launched << L" error=" << result.win32Error << L" exit=" << result.earlyExitCode << L'\n';
+}
+
+std::wstring ResolveSystemBinary(std::wstring_view name)
+{
+	wchar_t dir[MAX_PATH]{}; UINT n = GetSystemDirectoryW(dir, MAX_PATH);
+	return n && n < MAX_PATH ? (std::filesystem::path(dir) / name).wstring() : std::wstring(name);
+}
+
+static std::vector<std::wstring> TerminalCandidates()
+{
+	auto root = ExecutableDirectory();
+	std::vector<std::wstring> paths;
+	for (const auto& rel : {L"vendor\\wezterm\\wezterm-gui.exe", L"vendor\\alacritty\\alacritty.exe", L"wezterm\\wezterm-gui.exe", L"alacritty\\alacritty.exe"})
+	{
+		auto p = root / rel;
+		if (std::filesystem::is_regular_file(p)) paths.push_back(p.wstring());
+	}
+	wchar_t programFiles[32768]{};
+	if (GetEnvironmentVariableW(L"ProgramFiles", programFiles, static_cast<DWORD>(std::size(programFiles))))
+	{
+		for (const auto& rel : {L"WezTerm\\wezterm-gui.exe", L"Alacritty\\alacritty.exe"})
+		{
+			auto p = std::filesystem::path(programFiles) / rel;
+			if (std::filesystem::is_regular_file(p)) paths.push_back(p.wstring());
+		}
+	}
+	for (const auto& rel : {L"vendor\\wt", L"wt"})
+	{
+		auto dir = root / rel;
+		if (std::filesystem::exists(dir / L".portable") && std::filesystem::is_regular_file(dir / L"WindowsTerminal.exe"))
+			paths.push_back((dir / L"WindowsTerminal.exe").wstring());
+	}
+	paths.push_back(ResolveSystemBinary(L"WindowsPowerShell\\v1.0\\powershell.exe"));
+	paths.push_back(ResolveSystemBinary(L"cmd.exe"));
+	return paths;
+}
+
+std::wstring ResolveBestTerminal() { auto paths = TerminalCandidates(); return paths.front(); }
+
+LaunchResult LaunchAppWithDiagnostics(const std::wstring& exe, std::wstring_view args, DWORD probeMs)
+{
+	LaunchResult result; result.resolvedPath = exe;
+	std::wstring command = L"\"" + exe + L"\"";
+	if (!args.empty()) { command += L' '; command.append(args); }
+	STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
+	if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
+		result.win32Error = GetLastError();
+	else
+	{
+		result.launched = true;
+		if (probeMs && WaitForSingleObject(pi.hProcess, probeMs) == WAIT_OBJECT_0)
+		{
+			GetExitCodeProcess(pi.hProcess, &result.earlyExitCode);
+			result.launched = false;
+		}
+		CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+	}
+	Log(result); return result;
+}
+
+LaunchResult LaunchConhostApp(const std::wstring& consoleExe)
+{
+	// Invoking conhost.exe explicitly bypasses Windows 11 Default Terminal (wt.exe) delegation
+	std::wstring conhost = ResolveSystemBinary(L"conhost.exe");
+	std::wstring args    = L"\"" + consoleExe + L"\"";
+	return LaunchAppWithDiagnostics(conhost, args, 0);
+}
+
+LaunchResult LaunchTerminal()
+{
+	LaunchResult result;
+	for (const auto& path : TerminalCandidates())
+	{
+		std::wstring lower = path;
+		for (auto& ch : lower) ch = static_cast<wchar_t>(towlower(ch));
+		if (lower.ends_with(L"\\cmd.exe") || lower.ends_with(L"\\powershell.exe"))
+			result = LaunchConhostApp(path);
+		else
+			result = LaunchAppWithDiagnostics(path, {}, 400);
+		if (result.launched) break;
+	}
+	return result;
+}

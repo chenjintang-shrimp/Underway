@@ -1,0 +1,96 @@
+add_rules("mode.debug", "mode.release")
+add_rules("plugin.compile_commands.autoupdate", {outputdir = "."})
+
+set_languages("cxx23")
+set_toolchains("clang-cl")
+
+target("Underway")
+    set_kind("binary")
+    set_policy("windows.manifest.uac", "admin")
+    add_files("src/launcher/*.cpp")
+    add_defines("UNICODE","_UNICODE","NOMINMAX","_CRT_SECURE_NO_WARNINGS","WIN32_LEAN_AND_MEAN")
+    add_syslinks("user32", "advapi32")
+
+target("UnderwayShell")
+    set_kind("binary")
+    add_files("src/shell/*.cpp")
+    add_files("src/shell/*.ixx")
+    add_defines("UNICODE","_UNICODE","NOMINMAX","_CRT_SECURE_NO_WARNINGS","WIN32_LEAN_AND_MEAN")
+    add_ldflags("/subsystem:windows", {force = true})
+    add_syslinks("user32", "imm32", "d2d1", "d3d11", "dxgi", "dwrite", "windowscodecs", "ole32")
+
+task("bundle-weasel")
+    set_category("plugin")
+    on_run(function ()
+        os.execv("pwsh", {"-NoProfile", "-File", "scripts/bundle-weasel.ps1"})
+    end)
+    set_menu {usage = "xmake bundle-weasel", description = "Download and pre-deploy Weasel into vendor/weasel."}
+--
+-- If you want to known more usage about xmake, please see https://xmake.io
+--
+-- ## FAQ
+--
+-- You can enter the project directory firstly before building project.
+--
+--   $ cd projectdir
+--
+-- 1. How to build project?
+--
+--   $ xmake
+--
+-- 2. How to configure project?
+--
+--   $ xmake f -p [macosx|linux|iphoneos ..] -a [x86_64|i386|arm64 ..] -m [debug|release]
+--
+-- 3. Where is the build output directory?
+--
+--   The default output directory is `./build` and you can configure the output directory.
+--
+--   $ xmake f -o outputdir
+--   $ xmake
+--
+-- 4. How to run and debug target after building project?
+--
+--   $ xmake run [targetname]
+--   $ xmake run -d [targetname]
+--
+-- 5. How to install target to the system directory or other output directory?
+--
+--   $ xmake install
+--   $ xmake install -o installdir
+--
+-- 6. Add some frequently-used compilation flags in xmake.lua
+--
+-- @code
+--    -- add debug and release modes
+--    add_rules("mode.debug", "mode.release")
+--
+--    -- add macro definition
+--    add_defines("NDEBUG", "_GNU_SOURCE=1")
+--
+--    -- set warning all as error
+--    set_warnings("all", "error")
+--
+--    -- set language: c99, c++11
+--    set_languages("c99", "c++11")
+--
+--    -- set optimization: none, faster, fastest, smallest
+--    set_optimize("fastest")
+--
+--    -- add include search directories
+--    add_includedirs("/usr/include", "/usr/local/include")
+--
+--    -- add link libraries and search directories
+--    add_links("tbox")
+--    add_linkdirs("/usr/local/lib", "/usr/lib")
+--
+--    -- add system link libraries
+--    add_syslinks("z", "pthread")
+--
+--    -- add compilation and link flags
+--    add_cxflags("-stdnolib", "-fno-strict-aliasing")
+--    add_ldflags("-L/usr/local/lib", "-lpthread", {force = true})
+--
+-- @endcode
+--
+

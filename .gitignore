@@ -1,0 +1,13 @@
+# IDE
+.idea/
+
+# Xmake cache and generated files
+.xmake/
+build/
+compile_commands.json
+
+# Third-party predeployed binaries
+vendor/weasel/
+
+# macOS
+.DS_Store

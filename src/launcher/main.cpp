@@ -1,0 +1,213 @@
+#include <Windows.h>
+#include "job_utils.hpp"
+#include "weasel_host.hpp"
+#include <cstdlib>
+#include <iostream>
+#include <string>
+
+namespace
+{
+HANDLE g_backEvent        = nullptr;
+HANDLE g_cleanupDoneEvent = nullptr;
+
+BOOL WINAPI OnConsoleCtrl(DWORD ctrlType)
+{
+	switch (ctrlType)
+	{
+	case CTRL_C_EVENT:
+	case CTRL_BREAK_EVENT:
+	case CTRL_CLOSE_EVENT:
+	case CTRL_LOGOFF_EVENT:
+	case CTRL_SHUTDOWN_EVENT:
+		if (g_backEvent)
+			SetEvent(g_backEvent);
+		if ((ctrlType == CTRL_CLOSE_EVENT || ctrlType == CTRL_LOGOFF_EVENT || ctrlType == CTRL_SHUTDOWN_EVENT)
+			&& g_cleanupDoneEvent)
+		{
+			WaitForSingleObject(g_cleanupDoneEvent, 4500);
+		}
+		return TRUE;
+	default:
+		return FALSE;
+	}
+}
+
+struct DesktopSwitchGuard
+{
+	HDESK oldDesktop{};
+	bool  switched{false};
+
+	explicit DesktopSwitchGuard(HDESK prev) : oldDesktop(prev) {}
+	~DesktopSwitchGuard()
+	{
+		if (switched && oldDesktop)
+			SwitchDesktop(oldDesktop);
+	}
+	DesktopSwitchGuard(const DesktopSwitchGuard&)            = delete;
+	DesktopSwitchGuard& operator=(const DesktopSwitchGuard&) = delete;
+};
+
+struct SessionCleanupGuard
+{
+	HDESK      newDesktop{};
+	HANDLE     backEvent{};
+	HANDLE     cleanupDoneEvent{};
+	HANDLE     job{};
+	WeaselHost weasel{};
+	HANDLE     shellProcess{};
+	HANDLE     shellThread{};
+	bool       ctrlHandlerInstalled{false};
+
+	~SessionCleanupGuard()
+	{
+		// Give the shell a moment to finish WM_DESTROY cleanly, then kill & drain all
+		// desktop child processes before unregistering Weasel TSF and closing the desktop.
+		if (shellProcess)
+			WaitForSingleObject(shellProcess, 1500);
+
+		CloseAndDrainJob(job);
+		weasel.StopAndRestore();
+
+		if (shellThread) CloseHandle(shellThread);
+		if (shellProcess) CloseHandle(shellProcess);
+		if (newDesktop) CloseDesktop(newDesktop);
+
+		if (cleanupDoneEvent)
+			SetEvent(cleanupDoneEvent);
+		if (ctrlHandlerInstalled)
+			SetConsoleCtrlHandler(OnConsoleCtrl, FALSE);
+		g_backEvent        = nullptr;
+		g_cleanupDoneEvent = nullptr;
+		if (backEvent) CloseHandle(backEvent);
+		if (cleanupDoneEvent) CloseHandle(cleanupDoneEvent);
+	}
+
+	SessionCleanupGuard(const SessionCleanupGuard&)            = delete;
+	SessionCleanupGuard& operator=(const SessionCleanupGuard&) = delete;
+	SessionCleanupGuard()                                      = default;
+};
+
+std::wstring GetSiblingShellPath()
+{
+	wchar_t buf[MAX_PATH]{};
+	DWORD   len = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+	if (!len || len >= MAX_PATH)
+		return L"UnderwayShell.exe";
+
+	std::wstring path(buf, len);
+	size_t       slash = path.find_last_of(L"\\/");
+	if (slash != std::wstring::npos)
+		path.resize(slash + 1);
+	else
+		path.clear();
+
+	path.append(L"UnderwayShell.exe");
+	return path;
+}
+
+DWORD ParseTimeoutMs(int argc, char** argv)
+{
+	for (int i = 1; i + 1 < argc; ++i)
+	{
+		if (std::string(argv[i]) == "--timeout")
+		{
+			long sec = std::strtol(argv[i + 1], nullptr, 10);
+			if (sec > 0)
+				return static_cast<DWORD>(sec) * 1000u;
+		}
+	}
+	return INFINITE;
+}
+} // namespace
+
+int RunIsolatedShell(DWORD timeoutMs)
+{
+	const std::wstring shellPath = GetSiblingShellPath();
+	if (GetFileAttributesW(shellPath.c_str()) == INVALID_FILE_ATTRIBUTES)
+	{
+		std::wcerr << L"[Underway] Missing shell executable: " << shellPath << L"\n";
+		return -1;
+	}
+
+	SessionCleanupGuard session;
+	HDESK               hOldDesktop = GetThreadDesktop(GetCurrentThreadId());
+	session.newDesktop              = CreateDesktopW(
+        L"IsolatedDesktop", nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+	if (!session.newDesktop)
+	{
+		std::cerr << "[Underway] CreateDesktopW failed: " << GetLastError() << "\n";
+		return -2;
+	}
+
+	session.backEvent = CreateEventW(nullptr, TRUE, FALSE, L"Local\\UnderwayBackEvent");
+	if (!session.backEvent)
+		return -3;
+	ResetEvent(session.backEvent);
+
+	session.cleanupDoneEvent     = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	g_backEvent                  = session.backEvent;
+	g_cleanupDoneEvent           = session.cleanupDoneEvent;
+	session.ctrlHandlerInstalled = SetConsoleCtrlHandler(OnConsoleCtrl, TRUE) != FALSE;
+
+	session.job = CreateKillOnCloseJob();
+	session.weasel.StartOnDesktop(L"WinSta0\\IsolatedDesktop", session.job);
+
+	std::wstring cmdLine       = L"\"" + shellPath + L"\" --wallpaper";
+	wchar_t      desktopName[] = L"WinSta0\\IsolatedDesktop";
+	STARTUPINFOW si{};
+	si.cb        = sizeof(si);
+	si.lpDesktop = desktopName;
+
+	PROCESS_INFORMATION pi{};
+	if (!CreateProcessW(
+		shellPath.c_str(),
+		cmdLine.data(),
+		nullptr,
+		nullptr,
+		FALSE,
+		CREATE_SUSPENDED,
+		nullptr,
+		nullptr,
+		&si,
+		&pi))
+	{
+		std::cerr << "[Underway] CreateProcessW failed: " << GetLastError() << "\n";
+		return -4;
+	}
+
+	session.shellProcess = pi.hProcess;
+	session.shellThread  = pi.hThread;
+	if (session.job)
+		AssignProcessToJobObject(session.job, session.shellProcess);
+	ResumeThread(session.shellThread);
+
+	// Wait until UnderwayShell enters its message loop before switching display
+	WaitForInputIdle(session.shellProcess, 5000);
+	if (WaitForSingleObject(session.shellProcess, 0) == WAIT_OBJECT_0)
+	{
+		std::cerr << "[Underway] UnderwayShell exited prematurely before switch.\n";
+		return -5;
+	}
+
+	{
+		DesktopSwitchGuard switchGuard(hOldDesktop);
+		if (!SwitchDesktop(session.newDesktop))
+		{
+		std::cerr << "[Underway] SwitchDesktop(IsolatedDesktop) failed: " << GetLastError() << "\n";
+			return -6;
+		}
+		switchGuard.switched = true;
+
+		HANDLE waitHandles[2] = {session.backEvent, session.shellProcess};
+		WaitForMultipleObjects(2, waitHandles, FALSE, timeoutMs);
+		// switchGuard destructor switches back to hOldDesktop here before session unwinds
+	}
+
+	return 0;
+}
+
+int main(int argc, char** argv)
+{
+	DWORD timeoutMs = ParseTimeoutMs(argc, argv);
+	return RunIsolatedShell(timeoutMs);
+}
