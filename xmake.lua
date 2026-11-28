@@ -22,6 +22,20 @@ target("UnderwayShell")
     add_ldflags("/subsystem:windows", {force = true})
     add_syslinks("user32", "imm32", "d2d1", "d3d11", "dxgi", "dwrite", "windowscodecs", "ole32")
 
+-- Pure-logic unit tests: color/layout/anim/shadow math only, no window or GPU.
+-- The shell modules are compiled into this target directly (each xmake target
+-- owns its module object files), so the shell binary stays untouched.
+target("UnderwayTests")
+    set_kind("binary")
+    set_default(false)
+    add_files("tests/*.cpp")
+    add_files("src/shell/layout.ixx")
+    add_files("src/shell/color.ixx")
+    add_files("src/shell/anim.ixx")
+    add_files("src/shell/shadow.ixx")
+    add_defines("UNICODE","_UNICODE","NOMINMAX","_CRT_SECURE_NO_WARNINGS","WIN32_LEAN_AND_MEAN")
+    add_syslinks("user32", "d2d1", "ole32")
+
 task("bundle-weasel")
     set_category("plugin")
     on_run(function ()

@@ -22,12 +22,30 @@ export struct Rect
 	{
 		return {x + hx, y + vy, (std::max)(0.f, w - 2.f * hx), (std::max)(0.f, h - 2.f * vy)};
 	}
-	Rect Expand(float pad) const { return {x - pad, y - pad, w + 2.f * pad, h + 2.f * pad}; }
+	Rect Expand(float pad) const { return Expand(pad, pad); }
+	Rect Expand(float hx, float vy) const { return {x - hx, y - vy, w + 2.f * hx, h + 2.f * vy}; }
 	Rect Offset(float dx, float dy) const { return {x + dx, y + dy, w, h}; }
 	Rect Center(float width, float height) const
 	{
 		return {x + (w - width) * 0.5f, y + (h - height) * 0.5f, width, height};
 	}
+	Rect ScaleAroundCenter(float s) const { return ScaleAroundCenter(s, s); }
+	Rect ScaleAroundCenter(float sx, float sy) const
+	{
+		float nw = (std::max)(0.f, w * sx);
+		float nh = (std::max)(0.f, h * sy);
+		return {x + (w - nw) * 0.5f, y + (h - nh) * 0.5f, nw, nh};
+	}
+	static Rect Lerp(const Rect& a, const Rect& b, float t)
+	{
+		return {
+			a.x + (b.x - a.x) * t,
+			a.y + (b.y - a.y) * t,
+			a.w + (b.w - a.w) * t,
+			a.h + (b.h - a.h) * t,
+		};
+	}
+	bool operator==(const Rect&) const = default;
 	bool Contains(float px, float py) const
 	{
 		return px >= x && px < x + w && py >= y && py < y + h;

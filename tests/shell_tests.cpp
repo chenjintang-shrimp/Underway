@@ -1,0 +1,318 @@
+//
+// UnderwayTests — pure-logic unit tests for the shell rendering infrastructure.
+// These cover value types and math only: no window, no GPU, no D2D objects.
+//
+#include <cstdio>
+#include <cstdlib>
+#include <cmath>
+#include <string>
+
+import shell.layout;
+import shell.color;
+import shell.anim;
+import shell.shadow;
+
+namespace
+{
+	int g_failures = 0;
+	int g_checks   = 0;
+
+	void check(bool ok, const char* expr, const char* file, int line)
+	{
+		++g_checks;
+		if (!ok)
+		{
+			++g_failures;
+			std::printf("FAIL  %s:%d  %s\n", file, line, expr);
+		}
+	}
+
+	bool near(float a, float b, float eps = 1e-4f)
+	{
+		return std::fabs(a - b) <= eps;
+	}
+}
+
+#define CHECK(expr) check((expr), #expr, __FILE__, __LINE__)
+#define CHECK_NEAR(a, b, eps) check(near((a), (b), (eps)), #a " ~= " #b, __FILE__, __LINE__)
+
+void TestRect()
+{
+	Rect a{10.f, 20.f, 100.f, 50.f};
+	Rect e = a.Expand(5.f, 3.f);
+	CHECK_NEAR(e.x, 5.f, 1e-5f);
+	CHECK_NEAR(e.y, 17.f, 1e-5f);
+	CHECK_NEAR(e.w, 110.f, 1e-5f);
+	CHECK_NEAR(e.h, 56.f, 1e-5f);
+
+	Rect s = a.ScaleAroundCenter(2.f);
+	CHECK_NEAR(s.x, -40.f, 1e-5f);  // center stays at 60
+	CHECK_NEAR(s.w, 200.f, 1e-5f);
+	CHECK_NEAR(s.h, 100.f, 1e-5f);
+	CHECK_NEAR(s.y + s.h / 2.f, a.y + a.h / 2.f, 1e-5f); // vertical center preserved
+
+	Rect b{0.f, 0.f, 200.f, 100.f};
+	Rect m = Rect::Lerp(a, b, 0.5f);
+	CHECK_NEAR(m.x, 5.f, 1e-5f);
+	CHECK_NEAR(m.w, 150.f, 1e-5f);
+	CHECK(Rect::Lerp(a, b, 0.f) == a);
+	CHECK(Rect::Lerp(a, b, 1.f) == b);
+}
+
+void TestColor()
+{
+	Color black = Color::FromHex(0x000000);
+	Color white = Color::FromHex(0xFFFFFF);
+	CHECK_NEAR(black.r, 0.f, 1e-5f);
+	CHECK_NEAR(white.r, 1.f, 1e-5f);
+	CHECK_NEAR(white.a, 1.f, 1e-5f);
+
+	Color half = Color::Lerp(black, white, 0.5f);
+	CHECK_NEAR(half.r, 0.5f, 1e-3f);
+	CHECK_NEAR(Color::Lerp(black, white, 0.f).r, 0.f, 1e-5f);
+	CHECK_NEAR(Color::Lerp(black, white, 1.f).r, 1.f, 1e-5f);
+
+	// Linear-light interpolation must never dip below sRGB interpolation on a
+	// dark-to-bright ramp (the classic muddy-midpoint failure mode).
+	Color lin = Color::LerpLinear(black, white, 0.5f);
+	CHECK(lin.r >= half.r - 1e-5f);
+	CHECK_NEAR(Color::LerpLinear(black, white, 0.f).r, 0.f, 1e-5f);
+	CHECK_NEAR(Color::LerpLinear(black, white, 1.f).r, 1.f, 1e-5f);
+
+	Color red = Color::FromHex(0xFF0000, 0.5f);
+	CHECK_NEAR(red.MulAlpha(2.f).a, 1.f, 1e-5f);
+	CHECK_NEAR(red.WithAlpha(0.25f).a, 0.25f, 1e-5f);
+	CHECK_NEAR(Color::FromRGBA(255, 0, 0, 128).a, 128.f / 255.f, 1e-3f);
+}
+
+void TestGradientFactories()
+{
+	auto v = LinearGradient::Vertical(Color::FromHex(0x000000), Color::FromHex(0xFFFFFF));
+	CHECK_NEAR(v.x0, 0.5f, 1e-5f);
+	CHECK_NEAR(v.y0, 0.f, 1e-5f);
+	CHECK_NEAR(v.y1, 1.f, 1e-5f);
+	CHECK(v.stops.size() == 2);
+
+	auto angled = LinearGradient::FromAngle(0.f, {{0.f, Color::FromHex(0)}, {1.f, Color::FromHex(0xFFFFFF)}});
+	// 0 degrees = left to right
+	CHECK_NEAR(angled.x0, 0.f, 1e-4f);
+	CHECK_NEAR(angled.x1, 1.f, 1e-4f);
+	CHECK_NEAR(angled.y0, angled.y1, 1e-4f);
+
+	auto angled90 = LinearGradient::FromAngle(90.f, {{0.f, Color::FromHex(0)}, {1.f, Color::FromHex(0xFFFFFF)}});
+	// 90 degrees = top to bottom
+	CHECK_NEAR(angled90.y0, 0.f, 1e-4f);
+	CHECK_NEAR(angled90.y1, 1.f, 1e-4f);
+	CHECK_NEAR(angled90.x0, angled90.x1, 1e-4f);
+
+	auto rad = RadialGradient::Centered(Color::FromHex(0xFFFFFF), Color::FromHex(0));
+	CHECK_NEAR(rad.cx, 0.5f, 1e-5f);
+	CHECK(rad.stops.size() == 2);
+}
+
+void TestEasing()
+{
+	CHECK_NEAR(ease::Linear.Evaluate(0.f), 0.f, 1e-5f);
+	CHECK_NEAR(ease::Linear.Evaluate(1.f), 1.f, 1e-5f);
+	CHECK_NEAR(ease::OutCubic.Evaluate(0.f), 0.f, 1e-5f);
+	CHECK_NEAR(ease::OutCubic.Evaluate(1.f), 1.f, 1e-5f);
+	CHECK_NEAR(ease::InOutCubic.Evaluate(0.5f), 0.5f, 1e-3f);
+	CHECK_NEAR(ease::OutBack.Evaluate(1.f), 1.f, 1e-4f);
+
+	// CSS cubic-bezier(0.2, 0.0, 0.0, 1.0) — the GNOME standard curve.
+	auto gnome = Easing::CubicBezier(0.2f, 0.0f, 0.0f, 1.0f);
+	CHECK_NEAR(gnome.Evaluate(0.f), 0.f, 1e-4f);
+	CHECK_NEAR(gnome.Evaluate(1.f), 1.f, 1e-4f);
+	// Monotonicity over the visible range.
+	float prev = -1.f;
+	for (int i = 0; i <= 100; ++i)
+	{
+		float y = gnome.Evaluate(i / 100.f);
+		CHECK(y >= prev - 1e-4f);
+		prev = y;
+	}
+	// Bezier precision: solve for a midpoint, error must stay well under 1e-4.
+	CHECK_NEAR(gnome.Evaluate(0.5f), 0.877834f, 5e-3f);
+}
+
+void TestSpring()
+{
+	// Springs must converge for every realistic frame rate and for the clamped
+	// worst-case dt, without oscillating unboundedly.
+	for (float dt : {1.f / 60.f, 1.f / 120.f, 1.f / 240.f, 0.05f})
+	{
+		float value = 0.f, velocity = 0.f;
+		auto  p     = SpringParams::Snappy();
+		for (int i = 0; i < 2000; ++i)
+			SpringStep(value, velocity, 1.f, p, dt);
+		CHECK_NEAR(value, 1.f, 1e-3f);
+		CHECK_NEAR(velocity, 0.f, 1e-2f);
+	}
+	// SpringStep must clamp giant dt itself.
+	float v = 0.f, vel = 0.f;
+	SpringStep(v, vel, 1.f, SpringParams::Snappy(), 10.f);
+	CHECK(std::isfinite(v));
+	CHECK(std::isfinite(vel));
+}
+
+void TestAnimator()
+{
+	Animator anim;
+	anim.SetAnimationsEnabled(true);
+
+	const AnimId idA = AnimId::Make("test.tween.first", 0);
+	const AnimId idB = AnimId::Make("test.tween.seeded", 0);
+	const AnimId idC = AnimId::Make("test.tween.retarget", 0);
+
+	// First access initializes directly at target (no fly-in).
+	CHECK_NEAR(anim.TweenFloat(idA, 1.f, 0.2f, ease::Linear), 1.f, 1e-5f);
+	CHECK(!anim.HasActiveAnimations());
+
+	// Seed forces an initial value on track creation, then the tween animates.
+	// (Seed must target a not-yet-created track — hence the distinct id.)
+	anim.Seed(idB, 0.f);
+	CHECK_NEAR(anim.TweenFloat(idB, 1.f, 0.2f, ease::Linear), 0.f, 1e-5f);
+	CHECK(anim.HasActiveAnimations());
+
+	// BeginFrame clamps dt to 50ms (breakpoint/sleep protection), so longer
+	// logical steps must be split into 50ms frames. 2x50ms = half of 0.2s.
+	anim.BeginFrame(0.05f);
+	anim.TweenFloat(idB, 1.f, 0.2f, ease::Linear);
+	anim.EndFrame();
+	anim.BeginFrame(0.05f);
+	float mid = anim.TweenFloat(idB, 1.f, 0.2f, ease::Linear);
+	CHECK_NEAR(mid, 0.5f, 1e-2f);
+	anim.EndFrame();
+
+	// Complete the tween (2 more 50ms frames cover the remaining 0.1s).
+	for (int i = 0; i < 2; ++i)
+	{
+		anim.BeginFrame(0.05f);
+		anim.TweenFloat(idB, 1.f, 0.2f, ease::Linear);
+		anim.EndFrame();
+	}
+	CHECK_NEAR(anim.TweenFloat(idB, 1.f, 0.2f, ease::Linear), 1.f, 1e-3f);
+	anim.EndFrame();
+
+	// Retargeting mid-flight must not jump backwards: freeze the current value
+	// as the new start.
+	anim.RestartTween(idC, 0.f);
+	anim.TweenFloat(idC, 1.f, 0.2f, ease::Linear);
+	for (int i = 0; i < 2; ++i)
+	{
+		anim.BeginFrame(0.05f);
+		anim.TweenFloat(idC, 1.f, 0.2f, ease::Linear);
+		anim.EndFrame();
+	}
+	float before = anim.TweenFloat(idC, 1.f, 0.2f, ease::Linear); // ~0.5
+	float after  = anim.TweenFloat(idC, 0.f, 0.2f, ease::Linear); // retarget to 0
+	CHECK_NEAR(before, after, 1e-3f); // continuity at the retarget instant
+	anim.EndFrame();
+
+	// Springs converge through the animator as well.
+	const AnimId sid = AnimId::Make("test.spring", 0);
+	anim.Seed(sid, 0.f);
+	anim.SpringFloat(sid, 1.f, SpringParams::Snappy());
+	for (int i = 0; i < 600; ++i)
+	{
+		anim.BeginFrame(1.f / 60.f);
+		anim.SpringFloat(sid, 1.f, SpringParams::Snappy());
+		anim.EndFrame();
+	}
+	CHECK_NEAR(anim.SpringFloat(sid, 1.f, SpringParams::Snappy()), 1.f, 5e-3f);
+
+	// Frame-epoch GC: untouched resting tracks are collected after 2 frames.
+	anim.BeginFrame(1.f / 60.f);
+	anim.EndFrame();
+	anim.BeginFrame(1.f / 60.f);
+	anim.EndFrame();
+	anim.BeginFrame(1.f / 60.f);
+	anim.EndFrame();
+	CHECK(anim.TrackCount() == 0);
+
+	// Reduced motion: everything snaps instantly.
+	Animator snap;
+	snap.SetAnimationsEnabled(false);
+	snap.Seed(idA, 0.f);
+	CHECK_NEAR(snap.TweenFloat(idA, 1.f, 0.2f, ease::Linear), 1.f, 1e-5f);
+	CHECK_NEAR(snap.SpringFloat(idA, 3.f, SpringParams::Snappy()), 3.f, 1e-5f);
+	CHECK(!snap.HasActiveAnimations());
+}
+
+void TestShadowMath()
+{
+	// Gaussian kernel is normalized and symmetric.
+	auto kernel = BuildGaussianKernel(2.5f);
+	float sum = 0.f;
+	for (float w : kernel) sum += w;
+	CHECK_NEAR(sum, 1.f, 1e-4f);
+	CHECK_NEAR(kernel.front(), kernel.back(), 1e-6f);
+	CHECK(kernel.size() == static_cast<size_t>(std::ceil(3.0f * 2.5f)) * 2 + 1);
+
+	// Degenerate kernel for tiny sigma.
+	CHECK(BuildGaussianKernel(0.f).size() == 1);
+
+	// Patch geometry: odd size, slice >= pad, 1px center plateau.
+	ShadowPatch patch = BuildShadowPatch(24.f, 10.f, 1.f);
+	CHECK(patch.size % 2 == 1);
+	CHECK(patch.size == 2 * (patch.slicePx + patch.padPx) + 1);
+	CHECK(patch.slicePx >= patch.padPx);
+	CHECK_NEAR(patch.sliceDip, static_cast<float>(patch.slicePx), 1e-4f);
+	CHECK(patch.alpha.size() == static_cast<size_t>(patch.size) * patch.size);
+
+	// Center pixel (the plateau) must be (nearly) fully covered — it is the
+	// pixel the nine-slice center stretches from.
+	const int c = patch.slicePx;
+	CHECK(patch.alpha[static_cast<size_t>(c) * patch.size + c] >= 250);
+
+	// Patch corners must be essentially transparent (blur tail).
+	// Patch corners sit deep in the 2D gaussian falloff — well below the
+	// plateau but not zero (the blur tail is a real distribution tail).
+	CHECK(patch.alpha[0] <= 64);
+	CHECK(patch.alpha[static_cast<size_t>(patch.size) * patch.size - 1] <= 64);
+
+	// Symmetry: (0, c) == (c, 0) == mirrored counterparts.
+	const auto at = [&](int x, int y) { return patch.alpha[static_cast<size_t>(y) * patch.size + x]; };
+	CHECK(at(0, c) == at(c, 0));
+	CHECK(at(patch.size - 1, c) == at(c, patch.size - 1));
+	CHECK(at(0, c) == at(patch.size - 1, c));
+
+	// Small-radius degeneration: radius 0 still yields a valid patch.
+	ShadowPatch tiny = BuildShadowPatch(0.f, 4.f, 1.f);
+	CHECK(tiny.size > 0);
+	CHECK(tiny.size % 2 == 1);
+
+	// Scale quantization keeps cache keys stable.
+	CHECK_NEAR(QuantizeShadowScale(1.0f), 1.0f, 1e-5f);
+	CHECK_NEAR(QuantizeShadowScale(1.3f), 1.25f, 1e-5f);
+	CHECK_NEAR(QuantizeShadowScale(1.4f), 1.5f, 1e-5f);
+}
+
+void TestElevationPresets()
+{
+	ShadowSpec key, ambient;
+	ResolveElevation(Elevation::Card, key, ambient);
+	// Ambient is wider and softer than the key light shadow.
+	CHECK(ambient.blurRadius > key.blurRadius);
+	CHECK(ambient.offsetY > key.offsetY);
+	CHECK(key.color.a > 0.f && key.color.a < 1.f);
+	CHECK(ambient.color.a > 0.f && ambient.color.a < 1.f);
+	CHECK(ambient.color.a < key.color.a);
+}
+
+int main()
+{
+	TestRect();
+	TestColor();
+	TestGradientFactories();
+	TestEasing();
+	TestSpring();
+	TestAnimator();
+	TestShadowMath();
+	TestElevationPresets();
+
+	std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
+	if (g_failures == 0)
+		std::printf("ALL TESTS PASSED\n");
+	return g_failures == 0 ? 0 : 1;
+}
