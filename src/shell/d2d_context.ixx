@@ -18,6 +18,7 @@ module;
 
 export module shell.d2d;
 import shell.layout;
+import shell.svg;
 
 export enum class TextAlign { Left, Center, Right };
 export enum class FontWeight { Regular, Medium, SemiBold, Bold };
@@ -55,6 +56,7 @@ export struct D2DContext
 	void DrawPowerGlyph(float cx, float cy, float size, unsigned rgb, float alpha = 0.92f, float stroke = 1.7f);
 
 	bool DrawExeIcon(Rect rect, std::wstring_view exePath, float alpha = 1.f);
+	bool DrawSvgWallpaperCover(Rect rect, UINT resourceId, float alpha = 1.f);
 
 	void DrawLabel(Rect rect, std::wstring_view text, float fontSize, unsigned rgb,
 		float alpha = 1.f, TextAlign align = TextAlign::Left, FontWeight weight = FontWeight::Regular);
@@ -80,16 +82,25 @@ private:
 		Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
 		bool                                tried{false};
 	};
+	struct SvgWallpaperEntry
+	{
+		UINT                                id;
+		float                               w{};
+		float                               h{};
+		Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
+	};
 
-	std::vector<BrushEntry>  brushes;
-	std::vector<FormatEntry> formats;
-	std::vector<IconEntry>   icons;
-	HWND                     boundHwnd{nullptr};
+	std::vector<BrushEntry>        brushes;
+	std::vector<FormatEntry>       formats;
+	std::vector<IconEntry>         icons;
+	std::vector<SvgWallpaperEntry> svgWallpapers;
+	HWND                           boundHwnd{nullptr};
 
 	HRESULT               BindSwapChainTarget(HWND hwnd);
 	ID2D1SolidColorBrush* Brush(unsigned rgb, float alpha);
 	IDWriteTextFormat*    Format(float size, FontWeight weight, TextAlign align);
 	ID2D1Bitmap*          IconBitmap(std::wstring_view exePath);
+	ID2D1Bitmap*          SvgWallpaperBitmap(UINT resourceId, float w, float h);
 	void                  DiscardTarget();
 };
 
@@ -269,6 +280,7 @@ void D2DContext::DiscardTarget()
 {
 	brushes.clear();
 	icons.clear();
+	svgWallpapers.clear();
 	if (d2dContext) d2dContext->SetTarget(nullptr);
 	targetBitmap.Reset();
 	swapChain.Reset();
@@ -408,6 +420,32 @@ ID2D1Bitmap* D2DContext::IconBitmap(std::wstring_view exePath)
 	return result;
 }
 
+ID2D1Bitmap* D2DContext::SvgWallpaperBitmap(UINT resourceId, float w, float h)
+{
+	if (!d2dFactory || !d2dContext || w <= 0.f || h <= 0.f) return nullptr;
+	for (auto& entry : svgWallpapers)
+	{
+		if (entry.id == resourceId)
+		{
+			if (entry.w == w && entry.h == h && entry.bitmap)
+				return entry.bitmap.Get();
+			entry.w      = w;
+			entry.h      = h;
+			entry.bitmap = RasterizeEmbeddedSvg(d2dFactory.Get(), d2dContext.Get(), resourceId, w, h);
+			return entry.bitmap.Get();
+		}
+	}
+
+	SvgWallpaperEntry entry{};
+	entry.id     = resourceId;
+	entry.w      = w;
+	entry.h      = h;
+	entry.bitmap = RasterizeEmbeddedSvg(d2dFactory.Get(), d2dContext.Get(), resourceId, w, h);
+	ID2D1Bitmap* result = entry.bitmap.Get();
+	svgWallpapers.push_back(std::move(entry));
+	return result;
+}
+
 void D2DContext::FillRect(Rect rect, unsigned rgb, float alpha)
 {
 	if (auto* brush = Brush(rgb, alpha))
@@ -470,6 +508,14 @@ void D2DContext::DrawPowerGlyph(float cx, float cy, float size, unsigned rgb, fl
 bool D2DContext::DrawExeIcon(Rect rect, std::wstring_view exePath, float alpha)
 {
 	auto* bmp = IconBitmap(exePath);
+	if (!bmp) return false;
+	d2dContext->DrawBitmap(bmp, rect, alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+	return true;
+}
+
+bool D2DContext::DrawSvgWallpaperCover(Rect rect, UINT resourceId, float alpha)
+{
+	auto* bmp = SvgWallpaperBitmap(resourceId, rect.w, rect.h);
 	if (!bmp) return false;
 	d2dContext->DrawBitmap(bmp, rect, alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
 	return true;

@@ -62,7 +62,7 @@ export bool PanelTextPill(D2DContext& d2d, const UiInput& input, Rect rect, std:
 }
 
 // GNOME 45+ Activities Workspace Pill Indicator (left side of #panel)
-export bool PanelActivitiesIndicator(D2DContext& d2d, const UiInput& input, Rect rect)
+export bool PanelActivitiesIndicator(D2DContext& d2d, const UiInput& input, Rect rect, int activeIndex = 0, int count = 4)
 {
 	bool hovered = input.IsHovered(rect);
 	bool pressed = input.IsPressed(rect);
@@ -73,10 +73,26 @@ export bool PanelActivitiesIndicator(D2DContext& d2d, const UiInput& input, Rect
 	else if (hovered)
 		d2d.FillRoundRect(rect, radius, 0xFFFFFF, 0.14f);
 
-	float cy = rect.CenterY();
-	float x0 = rect.CenterX() - 14.f;
-	d2d.FillRoundRect({x0, cy - 3.f, 18.f, 6.f}, 3.f, Gnome::kFg, 0.96f);
-	d2d.FillCircle(x0 + 25.f, cy, 3.f, Gnome::kFg, 0.42f);
+	constexpr float kPillW = 16.f;
+	constexpr float kDotD  = 5.f;
+	constexpr float kGap   = 5.f;
+	float totalW = kPillW + static_cast<float>((std::max)(0, count - 1)) * (kDotD + kGap);
+	float cy     = rect.CenterY();
+	float x      = rect.CenterX() - totalW * 0.5f;
+
+	for (int i = 0; i < count; ++i)
+	{
+		if (i == activeIndex)
+		{
+			d2d.FillRoundRect({x, cy - 2.5f, kPillW, 5.f}, 2.5f, Gnome::kFg, 0.96f);
+			x += kPillW + kGap;
+		}
+		else
+		{
+			d2d.FillCircle(x + kDotD * 0.5f, cy, kDotD * 0.5f, Gnome::kFg, 0.42f);
+			x += kDotD + kGap;
+		}
+	}
 	return input.IsClicked(rect);
 }
 
@@ -158,7 +174,8 @@ export bool OverviewAppTile(D2DContext& d2d, const UiInput& input, Rect rect,
 			TextAlign::Center, FontWeight::SemiBold);
 	}
 
-	d2d.DrawLabel(inner, label, 13.f, Gnome::kFg, 0.94f, TextAlign::Center, FontWeight::Medium);
+	d2d.DrawLabel(inner.Offset(0.f, 1.f), label, 13.f, 0x000000, 0.48f, TextAlign::Center, FontWeight::Medium);
+	d2d.DrawLabel(inner, label, 13.f, Gnome::kFg, 0.96f, TextAlign::Center, FontWeight::Medium);
 	return input.IsClicked(rect);
 }
 

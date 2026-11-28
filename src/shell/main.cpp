@@ -5,10 +5,13 @@
 #include <windowsx.h>
 #include <imm.h>
 #include <d2d1.h>
+#include "../common/resource.h"
 #include <algorithm>
 #include <array>
 #include <cwchar>
 #include <cwctype>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -40,13 +43,52 @@ struct AppState
 	HANDLE                      hBackEvent = nullptr;
 	std::array<std::wstring, 4> appPaths;
 	std::wstring                searchQuery;
-	int                         hovered       = -1;
-	WORD                        lastMinute    = 0xFFFF;
-	bool                        trackingMouse = false;
-	bool                        pinBottom     = false;
+	int                         hovered        = -1;
+	int                         wallpaperIndex = 0;
+	WORD                        lastMinute     = 0xFFFF;
+	bool                        trackingMouse  = false;
+	bool                        pinBottom      = false;
 };
 
 static AppState* g_AppState = nullptr;
+
+static std::filesystem::path WallpaperConfigPath()
+{
+	wchar_t local[32768]{};
+	DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, static_cast<DWORD>(std::size(local)));
+	if (!n || n >= std::size(local)) return {};
+	return std::filesystem::path(local) / L"Underway" / L"wallpaper.cfg";
+}
+
+static constexpr int kWallpaperCount = 4;
+
+static int LoadWallpaperIndex()
+{
+	auto path = WallpaperConfigPath();
+	if (path.empty()) return 0;
+	std::ifstream in(path);
+	int idx = 0;
+	if (in >> idx && idx >= 0 && idx < kWallpaperCount) return idx;
+	return 0;
+}
+
+static void SaveWallpaperIndex(int idx)
+{
+	auto path = WallpaperConfigPath();
+	if (path.empty()) return;
+	std::error_code ec;
+	std::filesystem::create_directories(path.parent_path(), ec);
+	std::ofstream out(path, std::ios::trunc);
+	if (out) out << idx << '\n';
+}
+
+static void ToggleWallpaper(HWND hwnd)
+{
+	if (!g_AppState) return;
+	g_AppState->wallpaperIndex = (g_AppState->wallpaperIndex + 1) % kWallpaperCount;
+	SaveWallpaperIndex(g_AppState->wallpaperIndex);
+	InvalidateRect(hwnd, nullptr, FALSE);
+}
 
 
 static bool ContainsCaseInsensitive(std::wstring_view haystack, std::wstring_view needle)
@@ -108,7 +150,7 @@ static ShellLayout MakeLayout(HWND hwnd)
 	L.topBar  = work.TakeTop(32.f);
 	{
 		auto row         = RowLayout::Inside(L.topBar, 6.f, 4.f);
-		L.activitiesPill = row.NextLeft(52.f);
+		L.activitiesPill = row.NextLeft(70.f);
 		L.powerPill      = row.NextRight(36.f);
 		L.clockPill      = L.topBar.Center(168.f, 24.f);
 	}
@@ -222,8 +264,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 		{
 			auto* cs          = reinterpret_cast<const CREATESTRUCTW*>(lParam);
 			auto* state       = new AppState();
-			state->pinBottom  = cs && cs->lpCreateParams != nullptr;
-			state->hBackEvent = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\UnderwayBackEvent");
+			state->pinBottom      = cs && cs->lpCreateParams != nullptr;
+			state->wallpaperIndex = LoadWallpaperIndex();
+			state->hBackEvent     = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\UnderwayBackEvent");
 			if (FAILED(state->d2d.InitIndependent()))
 			{
 				if (state->hBackEvent) CloseHandle(state->hBackEvent);
@@ -317,6 +360,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 		case WM_IME_ENDCOMPOSITION:
 			if (g_AppState) { g_AppState->ime.ClearPreedit(); InvalidateRect(hwnd, nullptr, FALSE); }
 			return 0;
+
+		case WM_KEYDOWN:
+			if (wParam == VK_F2)
+			{
+				ToggleWallpaper(hwnd);
+				return 0;
+			}
+			return DefWindowProcW(hwnd, msg, wParam, lParam);
 
 		case WM_CHAR:
 			if (g_AppState)
@@ -415,8 +466,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 		case WM_PAINT:
 		{
 			PAINTSTRUCT         ps{};
-			bool                exitClicked = false;
-			int launchIndex = -1;
+			bool                exitClicked     = false;
+			bool                switchWallpaper = false;
+			int                 launchIndex     = -1;
 
 			BeginPaint(hwnd, &ps);
 			if (g_AppState)
@@ -428,12 +480,24 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 					auto layout   = MakeLayout(hwnd);
 					auto filtered = FilterApps(g_AppState->searchQuery);
 
-					// 1. Flat matte GNOME 48 Overview background (#222226)
+					// 1. Embedded SVG desktop wallpaper rasterized on D2D 1.0 target + subtle Overview scrim
 					d2d.Clear(Gnome::kOverviewBg);
+					Rect workArea{0.f, layout.topBar.Bottom(), layout.screen.w, (std::max)(0.f, layout.screen.h - layout.topBar.h)};
+					static constexpr UINT kWallpaperIds[kWallpaperCount] = {
+						IDR_WALLPAPER_MOSAIC,
+						IDR_WALLPAPER_PRISMS,
+						IDR_WALLPAPER_LCD,
+						IDR_WALLPAPER_BLOBS,
+					};
+					static constexpr float kWallpaperScrim[kWallpaperCount] = {0.22f, 0.16f, 0.12f, 0.14f};
+					int wIdx = (std::clamp)(g_AppState->wallpaperIndex, 0, kWallpaperCount - 1);
+					if (d2d.DrawSvgWallpaperCover(workArea, kWallpaperIds[wIdx]))
+						d2d.FillRect(workArea, 0x0E121B, kWallpaperScrim[wIdx]);
 
 					// 2. #panel (solid #000000 32px top bar)
 					d2d.FillRect(layout.topBar, Gnome::kPanelBg, 1.f);
-					PanelActivitiesIndicator(d2d, input, layout.activitiesPill);
+					if (PanelActivitiesIndicator(d2d, input, layout.activitiesPill, wIdx, kWallpaperCount))
+						switchWallpaper = true;
 					{
 						wchar_t clockBuf[32]{};
 						FormatGnomeClock(clockBuf, 32);
@@ -483,6 +547,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 			EndPaint(hwnd, &ps);
 
 			if (exitClicked) PostMessageW(hwnd, WM_CLOSE, 0, 0);
+			if (switchWallpaper) ToggleWallpaper(hwnd);
 			if (launchIndex >= 0) LaunchApp(static_cast<size_t>(launchIndex));
 			return 0;
 		}
@@ -523,6 +588,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 	wc.style         = CS_HREDRAW | CS_VREDRAW;
 	wc.lpfnWndProc   = WndProc;
 	wc.hInstance     = hInstance;
+	wc.hIcon         = static_cast<HICON>(LoadImageW(
+        hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+	wc.hIconSm       = static_cast<HICON>(LoadImageW(
+        hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
 	wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
 	wc.lpszClassName = L"UnderwayShellWnd";
 	if (!RegisterClassExW(&wc))
