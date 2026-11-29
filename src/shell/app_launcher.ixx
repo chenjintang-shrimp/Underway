@@ -1,6 +1,7 @@
 module;
 #include <Windows.h>
 #include <shellapi.h>
+#include <TlHelp32.h>
 #include <cwctype>
 #include <filesystem>
 #include <fstream>
@@ -24,10 +25,6 @@ export LaunchResult LaunchConhostApp(const std::wstring& consoleExe);
 export LaunchResult LaunchTerminal();
 export bool         ActivateWindow(HWND hwnd);
 export void         LogShellDiagnostic(std::wstring_view message);
-// Fires one ShellExecuteEx "runas" elevation request at a trivial target
-// (clip.exe) purely to exercise the AppInfo -> consent.exe pipeline; only
-// runs when UNDERWAY_PROBE_ELEVATION=1 is set, so it is inert in normal use.
-export void         ProbeElevationConsent();
 
 module :private;
 
@@ -64,29 +61,6 @@ void LogShellDiagnostic(std::wstring_view message)
 	SYSTEMTIME t{}; GetLocalTime(&t);
 	file << t.wYear << L'-' << t.wMonth << L'-' << t.wDay << L' ' << t.wHour << L':' << t.wMinute << L':' << t.wSecond
 		<< L" diag " << message << L'\n';
-}
-
-void ProbeElevationConsent()
-{
-	wchar_t flag[8]{};
-	if (!GetEnvironmentVariableW(L"UNDERWAY_PROBE_ELEVATION", flag, static_cast<DWORD>(std::size(flag))) || flag[0] != L'1')
-		return;
-
-	LogShellDiagnostic(L"elevation-probe: firing ShellExecuteEx runas clip.exe");
-	SHELLEXECUTEINFOW sei{sizeof(sei)};
-	sei.fMask  = SEE_MASK_NOCLOSEPROCESS;
-	sei.lpVerb = L"runas";
-	sei.lpFile = L"clip.exe";
-	sei.nShow  = SW_HIDE;
-	if (!ShellExecuteExW(&sei))
-	{
-		wchar_t msg[96]{};
-		swprintf_s(msg, L"elevation-probe: ShellExecuteEx failed error=%lu", GetLastError());
-		LogShellDiagnostic(msg);
-		return;
-	}
-	LogShellDiagnostic(L"elevation-probe: ShellExecuteEx accepted (consent pipeline engaged)");
-	if (sei.hProcess) CloseHandle(sei.hProcess);
 }
 
 std::wstring ResolveSystemBinary(std::wstring_view name)

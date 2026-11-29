@@ -731,7 +731,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 			pinBottom ? 1 : 0);
 		LogShellDiagnostic(diag);
 	}
-	ProbeElevationConsent();
 	RegisterHotKey(hwnd, 1, MOD_CONTROL | MOD_SHIFT | MOD_ALT | MOD_NOREPEAT, 'Q');
 	RegisterHotKey(hwnd, 2, MOD_ALT | MOD_NOREPEAT, VK_SPACE);
 
