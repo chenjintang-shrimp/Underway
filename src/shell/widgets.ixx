@@ -352,21 +352,65 @@ export void DrawDashSurface(UiContext& ui, Rect rect)
 	d2d.FillRect(line, Paint{hi});
 }
 
-export constexpr float kSpotlightTextOffset = 52.f;
+// Spotlight geometry tokens (GNOME Shell 51.1 tokens adapted to the floating card)
+export constexpr float kSpotlightEntryHeight  = 44.f;  // capsule search entry
+export constexpr float kSpotlightEntryRadius  = 22.f;  // forced circular (999px capsule)
+export constexpr float kSpotlightRowRadius    = 16.f;  // base_border_radius x 2
+export constexpr float kSpotlightTextOffset   = 58.f;  // text x origin inside entry (pad+inset+glass+gap)
+export constexpr float kSpotlightClearWidth   = 36.f;  // trailing clear-button hit zone
 
-// Spotlight search header bar (large input row with bottom divider)
-export void DrawSpotlightSearchBar(UiContext& ui, Rect rect,
+// GNOME .search-entry: capsule shell, symbolic glass leading, trailing clear
+// button while typing, blinking-free caret (system caret on Win32 is
+// application-drawn here). Returns true when the clear button was clicked.
+export bool DrawSpotlightSearchBar(UiContext& ui, Rect rect,
 	std::wstring_view query, std::wstring_view preedit)
 {
 	auto& d2d   = ui.d2d;
-	Rect  inner = rect.Inset(12.f, 0.f);
-	Rect  icon  = inner.TakeLeft(20.f, 12.f);
-	DrawSymbolicSearch(d2d, icon.CenterX(), icon.CenterY(), 18.f, Gnome::kFg, 0.90f);
+	bool  typing = !query.empty() || !preedit.empty();
+	float radius = rect.h * 0.5f;
 
-	constexpr float kFontSize = 16.5f;
-	if (query.empty() && preedit.empty())
+	// Capsule shell: entry background with a hairline system border, hover
+	// lightens one step exactly like %system_entry in gnome-shell-sass.
+	bool hovered = ui.input.IsHovered(rect);
+	float hoverT = ui.anim.TweenFloat(AnimId::Make("spot.entry", 0), hovered ? 1.f : 0.f, kHoverFadeSeconds, ease::OutCubic);
+	unsigned bg = hovered || hoverT > 0.5f ? Gnome::kEntryHoverBg : Gnome::kEntryBg;
+	d2d.FillRoundRect(rect, radius, bg, 1.f);
+	if (!hovered && hoverT > 0.003f && hoverT < 0.997f)
 	{
-		d2d.DrawLabel(inner, L"Search apps and windows...", kFontSize, Gnome::kFgMuted, 0.88f,
+		// mid-transition: composite both shades for a smooth crossfade
+		d2d.FillRoundRect(rect, radius, Gnome::kEntryBg, 1.f - hoverT);
+	}
+	d2d.DrawRoundRect(rect.Inset(0.5f), radius - 0.5f, 0xFFFFFF, 0.10f, 1.f);
+
+	Rect inner = rect.Inset(16.f, 0.f);
+	Rect icon  = inner.TakeLeft(16.f, 14.f);
+	DrawSymbolicSearch(d2d, icon.CenterX(), icon.CenterY(), 16.f, Gnome::kFgMuted, 0.95f);
+
+	// Trailing clear button (GNOME text-fields: embedded action, visible while typing)
+	bool clearClicked = false;
+	if (typing)
+	{
+		Rect clearZone{rect.Right() - kSpotlightClearWidth, rect.y, kSpotlightClearWidth, rect.h};
+		Rect clearBtn  = clearZone.Center(24.f, 24.f);
+		bool chov      = ui.input.IsHovered(clearBtn);
+		bool cpress    = ui.input.IsPressed(clearBtn);
+		float coverlay = OverlayAlpha(ui, AnimId::Make("spot.clear", 0), chov, cpress, 0.10f, 0.18f);
+		if (coverlay > 0.003f)
+			d2d.FillCircle(clearBtn.CenterX(), clearBtn.CenterY(), 12.f, 0xFFFFFF, coverlay);
+		// symbolic x: two 2px strokes aligned to pixel grid
+		float cx = clearBtn.CenterX(), cy = clearBtn.CenterY(), a = 3.6f;
+		float inkAlpha = chov ? 0.95f : 0.70f;
+		d2d.DrawLine(cx - a, cy - a, cx + a, cy + a, Gnome::kFg, inkAlpha, 1.8f);
+		d2d.DrawLine(cx - a, cy + a, cx + a, cy - a, Gnome::kFg, inkAlpha, 1.8f);
+		clearClicked = ui.input.IsClicked(clearZone);
+		inner.w = (std::max)(0.f, inner.w - (kSpotlightClearWidth - 4.f));
+	}
+
+	constexpr float kFontSize = 16.f;
+	float textY = rect.CenterY();
+	if (!typing)
+	{
+		d2d.DrawLabel(inner, L"Type to search", kFontSize, Gnome::kFgMuted, 0.90f,
 			TextAlign::Left, FontWeight::Regular);
 	}
 	else
@@ -381,15 +425,23 @@ export void DrawSpotlightSearchBar(UiContext& ui, Rect rect,
 		{
 			d2d.DrawLabel(comp, preedit, kFontSize, Gnome::kFg, 0.98f, TextAlign::Left, FontWeight::Regular);
 			float pw = (std::min)(comp.w, d2d.MeasureTextWidth(preedit, kFontSize));
-			d2d.DrawLine(comp.x, comp.CenterY() + 11.f, comp.x + pw, comp.CenterY() + 11.f, Gnome::kAccent, 1.f, 1.6f);
+			d2d.DrawLine(comp.x, textY + 11.f, comp.x + pw, textY + 11.f, Gnome::kAccent, 1.f, 1.5f);
+		}
+		else if (preedit.empty())
+		{
+			// caret right after the committed text (composition caret is
+			// positioned by the IME itself through IMR_QUERYCHARPOSITION)
+			float caretX = inner.x + queryW + 1.f;
+			d2d.FillRect({caretX, textY - 10.f, 1.5f, 20.f}, Gnome::kFg, 0.92f);
 		}
 	}
-
-	Rect divider{rect.x + 6.f, rect.Bottom() - 1.f, (std::max)(0.f, rect.w - 12.f), 1.f};
-	d2d.FillRect(divider, 0xFFFFFF, 0.08f);
+	return clearClicked;
 }
 
-// One row inside the Spotlight results list
+// One row inside the Spotlight results list. GNOME flat tile language:
+// rest transparent, selected/hover as restrained white overlay lightening the
+// surface below (same semantics as lighten(7%/9%) on opaque system panels),
+// 16px row radius — never the accent-blue selection frame.
 export bool SpotlightResultRow(UiContext& ui, Rect rect, int rowIndex,
 	std::wstring_view iconPath, int iconIndex, std::wstring_view fallbackExe,
 	std::wstring_view title, std::wstring_view subtitle, std::wstring_view badge,
@@ -399,25 +451,23 @@ export bool SpotlightResultRow(UiContext& ui, Rect rect, int rowIndex,
 	bool  hovered = ui.input.IsHovered(rect);
 	bool  pressed = ui.input.IsPressed(rect);
 
-	if (selected)
-	{
-		d2d.FillRoundRect(rect, 10.f, Gnome::kAccent, pressed ? 0.34f : 0.25f);
-		d2d.DrawRoundRect(rect.Inset(0.5f), 9.5f, Gnome::kAccent, 0.55f, 1.f);
-	}
-	else
-	{
-		float overlay = OverlayAlpha(ui, AnimId::Make("spot.row", rowIndex), hovered, pressed, 0.08f, 0.14f);
-		if (overlay > 0.003f)
-			d2d.FillRoundRect(rect, 10.f, 0xFFFFFF, overlay);
-	}
+	// Single emphasis curve: selection, hover and press merge into one target
+	// so keyboard navigation and pointer motion crossfade smoothly.
+	float target = 0.f;
+	if (pressed)       target = 0.13f;
+	else if (selected) target = 0.09f;
+	else if (hovered)  target = 0.05f;
+	float overlay = ui.anim.TweenFloat(AnimId::Make("spot.row", rowIndex), target, kHoverFadeSeconds, ease::OutCubic);
+	if (overlay > 0.003f)
+		d2d.FillRoundRect(rect, kSpotlightRowRadius, 0xFFFFFF, overlay);
 
-	Rect inner   = rect.Inset(10.f, 6.f);
-	Rect iconBox = inner.TakeLeft(32.f, 12.f).Center(30.f, 30.f);
+	Rect inner   = rect.Inset(12.f, 6.f);
+	Rect iconBox = inner.TakeLeft(32.f, 14.f).Center(32.f, 32.f);
 	if (!d2d.DrawExeIcon(iconBox, iconPath, 1.f, iconIndex))
 	{
 		if (fallbackExe == iconPath || fallbackExe.empty() || !d2d.DrawExeIcon(iconBox, fallbackExe, 1.f, 0))
 		{
-			d2d.FillRoundRect(iconBox, 7.f, 0x383840, 1.f);
+			d2d.FillRoundRect(iconBox, 8.f, 0x38383B, 1.f);
 			if (!title.empty())
 			{
 				d2d.DrawLabel(iconBox, title.substr(0, 1), 14.f, Gnome::kFg, 0.90f,
@@ -426,14 +476,14 @@ export bool SpotlightResultRow(UiContext& ui, Rect rect, int rowIndex,
 		}
 	}
 
+	// GNOME running dot: 5x5 symbolic marker tucked at the icon corner.
 	if (isRunning)
-		d2d.FillCircle(iconBox.Right() - 2.f, iconBox.Bottom() - 2.f, 3.5f, 0x57E389, 0.95f);
+		d2d.FillCircle(iconBox.Right() - 2.5f, iconBox.Bottom() - 2.5f, 2.5f, 0x57E389, 0.95f);
 
 	if (!badge.empty())
 	{
-		Rect badgeRect = inner.TakeRight(82.f, 8.f);
-		d2d.DrawLabel(badgeRect, badge, 11.5f,
-			selected ? Gnome::kFg : Gnome::kFgMuted, selected ? 0.86f : 0.72f,
+		Rect badgeRect = inner.TakeRight(90.f, 10.f);
+		d2d.DrawLabel(badgeRect, badge, 11.f, Gnome::kFgMuted, selected ? 0.88f : 0.68f,
 			TextAlign::Right, FontWeight::Medium);
 	}
 
@@ -443,9 +493,9 @@ export bool SpotlightResultRow(UiContext& ui, Rect rect, int rowIndex,
 	}
 	else
 	{
-		Rect titleRect = inner.TakeTop(20.f, 0.f);
+		Rect titleRect = inner.TakeTop(19.f, 1.f);
 		d2d.DrawLabel(titleRect, title, 13.8f, Gnome::kFg, 0.96f, TextAlign::Left, FontWeight::Medium);
-		d2d.DrawLabel(inner, subtitle, 11.2f, Gnome::kFgMuted, 0.85f, TextAlign::Left, FontWeight::Regular);
+		d2d.DrawLabel(inner, subtitle, 11.2f, Gnome::kFgMuted, 0.82f, TextAlign::Left, FontWeight::Regular);
 	}
 
 	return ui.input.IsClicked(rect);

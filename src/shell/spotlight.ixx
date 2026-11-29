@@ -27,9 +27,23 @@ export struct SpotlightRenderState
 	const std::vector<AppSearchResult>& results;
 	int                                 selectedIndex{0};
 	int                                 scrollOffset{0};
+	float                               scrollPosPx{0.f};   // animated scroll position (px)
+	float                               appearT{1.f};       // entrance progress 0..1
 };
 
+// Shared geometry constants for the floating card (GNOME Shell 51.1 tokens
+// adapted). Kept in lockstep with SpotlightWindow's sizing math below.
+export constexpr float kSpotlightPadX      = 12.f;
+export constexpr float kSpotlightPadY      = 12.f;
+export constexpr float kSpotlightListGap   = 10.f;
+export constexpr float kSpotlightRowHeight = 48.f;
+export constexpr float kSpotlightRowGap    = 2.f;
+export constexpr float kSpotlightEmptyH    = 44.f;
+export constexpr int   kSpotlightMaxRows   = 7;
+
 // Pure render helper shared by live SpotlightWindow and --selftest-spotlight.
+// Returns the clicked result index, -2 when the entry clear button was hit,
+// -1 otherwise.
 export int RenderSpotlightContents(
 	UiContext& ui,
 	Rect bounds,
@@ -39,72 +53,79 @@ export int RenderSpotlightContents(
 	auto& d2d = ui.d2d;
 	(void)animationsEnabled;
 
-	// Clean dark card background; outer corners and drop shadow come natively
-	// from Win11 DWMWA_WINDOW_CORNER_PREFERENCE.
-	Color top = Color::FromHex(0x28282E);
-	Color bot = Color::FromHex(0x1E1E23);
-	LinearGradient cardBg = LinearGradient::Vertical(top, bot);
-	d2d.FillRect(bounds, Paint{cardBg});
-	d2d.FillRect({bounds.x, bounds.y, bounds.w, 1.f}, 0xFFFFFF, 0.08f);
-
-	auto col       = ColumnLayout::Inside(bounds, 12.f, 10.f);
-	Rect searchBar = col.NextTop(52.f, 6.f);
-	DrawSpotlightSearchBar(ui, searchBar, s.query, s.preedit);
-
-	if (s.results.empty())
+	// GNOME system surface: flat $system_base_color #222226 card with the
+	// system hairline border (fg 10%); rounded corners and the drop shadow
+	// come natively from Win11 DWMWA_WINDOW_CORNER_PREFERENCE. The whole card
+	// fades and drifts up 8px over 250ms EASE_OUT_QUAD on open, mirroring the
+	// overview search visibility transition.
+	const float appear = (std::clamp)(s.appearT, 0.f, 1.f);
 	{
-		Rect emptyRect = col.NextTop(44.f);
-		d2d.DrawLabel(emptyRect, L"No matching apps or windows", 13.5f, Gnome::kFgMuted, 0.88f,
-			TextAlign::Center, FontWeight::Regular);
-		return -1;
+		auto shift   = d2d.PushTranslate(0.f, (1.f - appear) * 8.f);
+		auto opacity = ScopedOpacity(d2d, appear);
+		Rect shifted = bounds;
+		shifted.y += (1.f - appear) * 8.f;
+
+		d2d.FillRect(shifted, Gnome::kOverviewBg, 1.f);
+		d2d.DrawRoundRect(shifted.Inset(0.5f), 11.5f, 0xFFFFFF, 0.10f, 1.f);
+
+		auto col       = ColumnLayout::Inside(shifted, kSpotlightPadX, kSpotlightPadY);
+		Rect searchBar = col.NextTop(kSpotlightEntryHeight, kSpotlightListGap);
+		bool clearHit  = DrawSpotlightSearchBar(ui, searchBar, s.query, s.preedit);
+		if (clearHit) return -2;
+
+		if (s.results.empty())
+		{
+			Rect emptyRect = col.NextTop(kSpotlightEmptyH);
+			d2d.DrawLabel(emptyRect, L"No results", 13.5f, Gnome::kFgMuted, 0.88f,
+				TextAlign::Center, FontWeight::Regular);
+			return -1;
+		}
+
+		const int total = static_cast<int>(s.results.size());
+		const int count = (std::min)(kSpotlightMaxRows, total);
+
+		// Rows scroll continuously inside a clipped viewport; the window itself
+		// already shrinks to fit fewer rows, so the clip only shows during
+		// height/scroll animations.
+		Rect viewport = col.NextTop(count * kSpotlightRowHeight + (count - 1) * kSpotlightRowGap);
+		int  clickedIndex = -1;
+		{
+		{
+			auto clip = ScopedClip(d2d, viewport, true);
+			// Rows are laid out directly in CLIENT coordinates shifted by the
+			// animated scroll position — never via a D2D transform — so pointer
+			// hit testing inside the widgets stays in the same coordinate space.
+			float y = viewport.y - s.scrollPosPx;
+			for (int idx = 0; idx < total; ++idx)
+			{
+				Rect rowRect{viewport.x, y, viewport.w, kSpotlightRowHeight};
+				y += kSpotlightRowHeight + kSpotlightRowGap;
+				if (rowRect.Bottom() < viewport.y - 1.f) continue;
+				if (rowRect.y > viewport.Bottom() + 1.f) break;
+
+				const auto& match = s.results[static_cast<size_t>(idx)];
+				const auto& item  = match.item;
+
+				std::wstring subtitle = std::filesystem::path(item.exePath).filename().wstring();
+				std::wstring badge;
+				if (item.kind == AppSourceKind::RunningWindow)
+					badge = L"Window";
+				else if (item.kind == AppSourceKind::Custom)
+					badge = L"Custom";
+
+				if (SpotlightResultRow(
+					ui, rowRect, idx,
+					item.EffectiveIconPath(), item.iconIndex, item.exePath,
+					item.title, subtitle, badge,
+					idx == s.selectedIndex, match.isRunning))
+				{
+					clickedIndex = idx;
+				}
+			}
+		}
+		}
+		return clickedIndex;
 	}
-
-	constexpr int   kMaxVisible = 7;
-	constexpr float kRowH       = 48.f;
-	constexpr float kRowGap     = 2.f;
-
-	const int total = static_cast<int>(s.results.size());
-	const int start = (std::clamp)(s.scrollOffset, 0, (std::max)(0, total - 1));
-	const int count = (std::min)(kMaxVisible, total - start);
-
-	int clickedIndex = -1;
-	for (int i = 0; i < count; ++i)
-	{
-		const int idx = start + i;
-		Rect rowRect  = col.NextTop(kRowH, i + 1 < count ? kRowGap : 0.f);
-		const auto& match = s.results[static_cast<size_t>(idx)];
-		const auto& item  = match.item;
-
-		std::wstring subtitle;
-		std::wstring badge;
-		if (item.kind == AppSourceKind::RunningWindow)
-		{
-			subtitle = std::filesystem::path(item.exePath).filename().wstring();
-			badge    = idx == s.selectedIndex ? L"Switch ↵" : L"Window";
-		}
-		else
-		{
-			subtitle = std::filesystem::path(item.exePath).filename().wstring();
-			if (idx == s.selectedIndex)
-				badge = L"Open ↵";
-			else if (item.kind == AppSourceKind::StartMenu)
-				badge = L"App";
-			else if (item.kind == AppSourceKind::Custom)
-				badge = L"Custom";
-			else if (item.kind == AppSourceKind::PinnedDefault)
-				badge = L"Pinned";
-		}
-
-		if (SpotlightResultRow(
-			ui, rowRect, idx,
-			item.EffectiveIconPath(), item.iconIndex, item.exePath,
-			item.title, subtitle, badge,
-			idx == s.selectedIndex, match.isRunning))
-		{
-			clickedIndex = idx;
-		}
-	}
-	return clickedIndex;
 }
 
 export class SpotlightWindow
@@ -128,15 +149,11 @@ public:
 	void RenderAnimatedFrame();
 
 private:
-	static constexpr float kWidthDip       = 620.f;
-	static constexpr float kPadX           = 12.f;
-	static constexpr float kPadY           = 10.f;
-	static constexpr float kSearchBarH     = 52.f;
-	static constexpr float kListGap        = 6.f;
-	static constexpr float kRowH           = 48.f;
-	static constexpr float kRowGap         = 2.f;
-	static constexpr int   kMaxVisibleRows = 7;
-	static constexpr float kEmptyH         = 44.f;
+	static constexpr float kWidthDip = 620.f;
+
+	static constexpr AnimId AppearId() { return AnimId::Make("spot.appear", 0); }
+	static constexpr AnimId HeightId() { return AnimId::Make("spot.height", 0); }
+	static constexpr AnimId ScrollId() { return AnimId::Make("spot.scroll", 0); }
 
 	static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 	LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -144,6 +161,7 @@ private:
 	Rect    SearchBarDip() const;
 	float   DesiredHeightDip() const;
 	void    UpdateWindowBounds();
+	void    UpdateWindowBounds(float heightDip);
 	void    RefreshResults();
 	void    MoveSelection(int delta);
 	void    LaunchResultAt(int index);
@@ -165,6 +183,10 @@ private:
 	std::vector<AppSearchResult>   results_;
 	int                            selectedIndex_{0};
 	int                            scrollOffset_{0};
+	float                          scrollPosPx_{0.f};
+	float                          heightDip_{0.f};
+	float                          appearT_{1.f};
+	int                            lastW_{0}, lastH_{0}, lastX_{0}, lastY_{0};
 	int                            hoveredRow_{-1};
 	bool                           trackingMouse_{false};
 	bool                           visible_{false};
@@ -269,10 +291,21 @@ void SpotlightWindow::Show()
 	ime_.ClearPreedit();
 	selectedIndex_ = 0;
 	scrollOffset_  = 0;
+	scrollPosPx_   = 0.f;
 	hoveredRow_    = -1;
 
 	if (desktopShell_) desktopShell_->RefreshRunningWindows();
 	RefreshResults();
+
+	// GNOME overview entrance: the card fades in and drifts up 8px over
+	// 250ms EASE_OUT_QUAD. Height/scroll start at their targets — the motion
+	// comes from the appearance tween, not from geometric popping.
+	anim_.RestartTween(AppearId(), 0.f);
+	// surviving tracks from a previous session restart exactly at the fresh
+	// target state instead of gliding in from a stale height/scroll position
+	anim_.RestartTween(HeightId(), DesiredHeightDip());
+	anim_.RestartTween(ScrollId(), 0.f);
+	lastW_ = lastH_ = lastX_ = lastY_ = 0; // force one SetWindowPos
 	UpdateWindowBounds();
 
 	visible_ = true;
@@ -299,18 +332,21 @@ void SpotlightWindow::Hide(bool restorePrevFocus)
 
 Rect SpotlightWindow::SearchBarDip() const
 {
-	return {kPadX, kPadY, kWidthDip - kPadX * 2.f, kSearchBarH};
+	return {kSpotlightPadX, kSpotlightPadY, kWidthDip - kSpotlightPadX * 2.f, kSpotlightEntryHeight};
 }
 
 float SpotlightWindow::DesiredHeightDip() const
 {
 	if (results_.empty())
-		return kPadY * 2.f + kSearchBarH + kListGap + kEmptyH;
-	int rows = (std::min)(kMaxVisibleRows, static_cast<int>(results_.size()));
-	return kPadY * 2.f + kSearchBarH + kListGap + rows * kRowH + (rows - 1) * kRowGap;
+		return kSpotlightPadY * 2.f + kSpotlightEntryHeight + kSpotlightListGap + kSpotlightEmptyH;
+	int rows = (std::min)(kSpotlightMaxRows, static_cast<int>(results_.size()));
+	return kSpotlightPadY * 2.f + kSpotlightEntryHeight + kSpotlightListGap
+		+ rows * kSpotlightRowHeight + (rows - 1) * kSpotlightRowGap;
 }
 
-void SpotlightWindow::UpdateWindowBounds()
+// Resize/reposition to an explicit DIP height. Called every frame while the
+// height tween is in flight, so it must be cheap when nothing changed.
+void SpotlightWindow::UpdateWindowBounds(float heightDip)
 {
 	if (!hwnd_) return;
 	UINT  dpi   = GetDpiForWindow(hwnd_);
@@ -319,13 +355,22 @@ void SpotlightWindow::UpdateWindowBounds()
 	const int sw = GetSystemMetrics(SM_CXSCREEN);
 	const int sh = GetSystemMetrics(SM_CYSCREEN);
 	const int w  = static_cast<int>(kWidthDip * scale + 0.5f);
-	const int h  = static_cast<int>(DesiredHeightDip() * scale + 0.5f);
+	const int h  = static_cast<int>(heightDip * scale + 0.5f);
 	const int x  = (sw - w) / 2;
 	const int y  = (std::max)(48, static_cast<int>(sh * 0.22f));
+
+	if (w == lastW_ && h == lastH_ && x == lastX_ && y == lastY_) return;
+	lastW_ = w; lastH_ = h; lastX_ = x; lastY_ = y;
 
 	SetWindowPos(hwnd_, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
 	d2d_.Resize(static_cast<UINT>((std::max)(1, w)), static_cast<UINT>((std::max)(1, h)));
 }
+
+void SpotlightWindow::UpdateWindowBounds()
+{
+	UpdateWindowBounds(DesiredHeightDip());
+}
+
 
 void SpotlightWindow::RefreshResults()
 {
@@ -348,8 +393,8 @@ void SpotlightWindow::MoveSelection(int delta)
 	selectedIndex_ = (std::clamp)(selectedIndex_ + delta, 0, count - 1);
 	if (selectedIndex_ < scrollOffset_)
 		scrollOffset_ = selectedIndex_;
-	else if (selectedIndex_ >= scrollOffset_ + kMaxVisibleRows)
-		scrollOffset_ = selectedIndex_ - kMaxVisibleRows + 1;
+	else if (selectedIndex_ >= scrollOffset_ + kSpotlightMaxRows)
+		scrollOffset_ = selectedIndex_ - kSpotlightMaxRows + 1;
 	InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -364,8 +409,10 @@ void SpotlightWindow::LaunchResultAt(int index)
 void SpotlightWindow::UpdateImeAnchor()
 {
 	if (!hwnd_) return;
-	constexpr float kFontSize = 16.5f;
-	float caret = kSpotlightTextOffset
+	constexpr float kFontSize = 16.f;
+	// entry-relative caret origin: exported entry constant minus the card padding
+	constexpr float kTextOffset = kSpotlightTextOffset - kSpotlightPadX;
+	float caret = kTextOffset
 		+ d2d_.MeasureTextWidth(searchQuery_, kFontSize)
 		+ d2d_.MeasureTextWidth(ime_.preedit, kFontSize);
 	ime_.UpdateAnchor(hwnd_, SearchBarDip(), caret, 22.f);
@@ -374,19 +421,21 @@ void SpotlightWindow::UpdateImeAnchor()
 int SpotlightWindow::HitTestRow(float xDip, float yDip) const
 {
 	if (results_.empty()) return -1;
-	Rect listArea{kPadX, kPadY + kSearchBarH + kListGap, kWidthDip - kPadX * 2.f, kMaxVisibleRows * (kRowH + kRowGap)};
-	if (xDip < listArea.x || xDip >= listArea.Right() || yDip < listArea.y) return -1;
+	const float viewportY = kSpotlightPadY + kSpotlightEntryHeight + kSpotlightListGap;
+	if (xDip < kSpotlightPadX || xDip >= kWidthDip - kSpotlightPadX || yDip < viewportY) return -1;
 
-	const float relY  = yDip - listArea.y;
-	const float step  = kRowH + kRowGap;
-	const int   vis   = static_cast<int>(relY / step);
-	const float inRow = relY - vis * step;
-	if (inRow >= kRowH) return -1;
-
-	const int idx = scrollOffset_ + vis;
-	if (vis < 0 || vis >= kMaxVisibleRows || idx >= static_cast<int>(results_.size())) return -1;
-	return idx;
+	// rows are laid out in client coordinates shifted by the ANIMATED scroll
+	// position, so the hit test must use the same value the pixels used.
+	const float relY  = yDip - viewportY + scrollPosPx_;
+	const float step  = kSpotlightRowHeight + kSpotlightRowGap;
+	const int   row   = static_cast<int>(relY / step);
+	if (row < 0) return -1;
+	const float inRow = relY - row * step;
+	if (inRow >= kSpotlightRowHeight) return -1;
+	if (row >= static_cast<int>(results_.size())) return -1;
+	return row;
 }
+
 
 void SpotlightWindow::RenderFrame()
 {
@@ -394,6 +443,15 @@ void SpotlightWindow::RenderFrame()
 
 	const float dt = clock_.Tick();
 	anim_.BeginFrame(dt);
+
+	// GNOME motion set, all driven from one place:
+	//  - appear: 250ms EASE_OUT_QUAD fade + 8px upward drift (overview.js)
+	//  - height: 250ms EASE_OUT_CUBIC window resize as results grow/shrink
+	//  - scroll: 250ms EASE_OUT_CUBIC continuous list position
+	appearT_     = anim_.TweenFloat(AppearId(), 1.f, 0.25f, ease::OutQuad);
+	heightDip_   = anim_.TweenFloat(HeightId(), DesiredHeightDip(), 0.25f, ease::OutCubic);
+	scrollPosPx_ = anim_.TweenFloat(ScrollId(), scrollOffset_ * (kSpotlightRowHeight + kSpotlightRowGap), 0.25f, ease::OutCubic);
+	UpdateWindowBounds((std::max)(heightDip_, 1.f));
 
 	RECT rc{};
 	GetClientRect(hwnd_, &rc);
@@ -406,19 +464,29 @@ void SpotlightWindow::RenderFrame()
 	if (d2d_.BeginFrame(hwnd_))
 	{
 		UiContext            ui{d2d_, anim_, input_};
-		SpotlightRenderState rs{searchQuery_, ime_.preedit, results_, selectedIndex_, scrollOffset_};
+		SpotlightRenderState rs{searchQuery_, ime_.preedit, results_, selectedIndex_, scrollOffset_, scrollPosPx_, appearT_};
 		clicked = RenderSpotlightContents(ui, bounds, rs, anim_.AnimationsEnabled());
 
 		UINT64 epoch = d2d_.epoch;
 		d2d_.EndFrame();
 		if (epoch != d2d_.epoch) InvalidateRect(hwnd_, nullptr, FALSE);
 	}
-
 	anim_.EndFrame();
 	input_.clicked = false;
 
-	if (clicked >= 0)
+	if (clicked == -2)
+	{
+		// trailing clear button inside the capsule entry
+		searchQuery_.clear();
+		ime_.ClearPreedit();
+		RefreshResults();
+		UpdateImeAnchor();
+		InvalidateRect(hwnd_, nullptr, FALSE);
+	}
+	else if (clicked >= 0)
+	{
 		LaunchResultAt(clicked);
+	}
 }
 
 void SpotlightWindow::RenderAnimatedFrame()
@@ -511,9 +579,10 @@ LRESULT SpotlightWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 			{
 				auto*  pos     = reinterpret_cast<const IMECHARPOSITION*>(lParam);
 				size_t charIdx = pos ? (std::min<size_t>)(pos->dwCharPos, ime_.preedit.size()) : 0;
+				constexpr float kFontSize = 16.f;
 				std::wstring_view prefix(ime_.preedit.data(), charIdx);
-				constexpr float kFontSize = 16.5f;
-				float offset = kSpotlightTextOffset
+				constexpr float kTextOffset = kSpotlightTextOffset - kSpotlightPadX;
+				float offset = kTextOffset
 					+ d2d_.MeasureTextWidth(searchQuery_, kFontSize)
 					+ d2d_.MeasureTextWidth(prefix, kFontSize);
 				if (ime_.HandleCharPositionRequest(hwnd, lParam, SearchBarDip(), offset, 22.f))
@@ -587,7 +656,7 @@ LRESULT SpotlightWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 			{
 				int delta = GET_WHEEL_DELTA_WPARAM(wParam);
 				int step  = delta > 0 ? -1 : 1;
-				int maxOff = (std::max)(0, static_cast<int>(results_.size()) - kMaxVisibleRows);
+				int maxOff = (std::max)(0, static_cast<int>(results_.size()) - kSpotlightMaxRows);
 				scrollOffset_ = (std::clamp)(scrollOffset_ + step, 0, maxOff);
 				InvalidateRect(hwnd, nullptr, FALSE);
 			}

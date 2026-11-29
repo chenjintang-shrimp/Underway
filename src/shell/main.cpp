@@ -597,7 +597,19 @@ static int RunSelfTest(bool hoverDash, bool spotlightMode)
 				if (state.d2d.BeginFrame(nullptr))
 				{
 					UiContext            ui{state.d2d, state.anim, state.input};
-					SpotlightRenderState rs{L"", L"", results, 0, 0};
+					// UNDERWAY_SELFTEST_STATE=mid renders a synthetic mid-animation
+					// frame (typed query, scrolled list, appear=0.6) so the layer-
+					// composited entrance path is pixel-verified offline too.
+					const bool midAnim = GetEnvironmentVariableW(L"UNDERWAY_SELFTEST_STATE", nullptr, 0) != 0;
+					const auto queryResults = midAnim ? state.catalog.Query(L"note", {}, 7) : results;
+					SpotlightRenderState rs{
+						midAnim ? std::wstring_view(L"note") : std::wstring_view(L""),
+						L"",
+						queryResults,
+						midAnim ? 2 : 0,
+						0,
+						midAnim ? 30.f : 0.f,
+						midAnim ? 0.6f : 1.f};
 					RenderSpotlightContents(ui, Rect::FromSize(static_cast<float>(kW), static_cast<float>(kH)), rs, false);
 					state.d2d.EndFrame();
 				}
