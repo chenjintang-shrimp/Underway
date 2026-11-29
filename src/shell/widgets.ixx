@@ -309,16 +309,20 @@ export bool DashAppIcon(UiContext& ui, Rect drawRect, Rect targetRect, uint64_t 
 		}
 	}
 
-	// GNOME-style running indicator tucked along the bottom edge of the tile:
-	// a 4.4 DIP dot that springs into a 12×3.6 DIP pill while the app owns
-	// the foreground.
+	// GNOME-style running indicator tucked into the 8 DIP band between the
+	// tile's bottom edge and the pill's bottom edge: a 4.4 DIP dot that
+	// springs into a 12×3.6 DIP pill while the app owns the foreground. The
+	// vertical centre sits 4 DIP below the tile so it never crowds the icon —
+	// anchoring it at the tile's bottom edge (like the legacy 2.2px dot) read
+	// as overlapping the glyph once the taller 3.6 DIP pill grew upwards.
 	float runT   = ui.anim.TweenFloat(AnimId::MakeKey("dash.running", animKey), isRunning ? 1.f : 0.f, kPillFadeSeconds, ease::OutCubic);
 	float focusW = ui.anim.SpringFloat(AnimId::MakeKey("dash.focusw", animKey), isFocused ? 12.f : 4.4f, SpringParams::Snappy());
 	if (runT > 0.01f)
 	{
-		const float cx     = drawRect.CenterX();
-		const float bottom = drawRect.Bottom() - 2.f;
-		Rect dot{cx - focusW * 0.5f, bottom - 3.6f * runT, focusW, 3.6f * runT};
+		const float cx = drawRect.CenterX();
+		const float cy = drawRect.Bottom() + 4.f;
+		const float h  = 3.6f * runT;
+		Rect dot{cx - focusW * 0.5f, cy - h * 0.5f, focusW, h};
 		d2d.FillRoundRect(dot, 1.8f, Gnome::kFg, 0.92f * runT);
 	}
 
