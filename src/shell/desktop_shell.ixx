@@ -35,8 +35,6 @@ private:
 	HWND                           desktopHwnd_{nullptr};
 	HWND                           spotlightHwnd_{nullptr};
 	UINT                           shellHookMsg_{0};
-	RECT                           savedWorkArea_{};
-	bool                           workAreaModified_{false};
 	bool                           shellRegistered_{false};
 	bool                           shellHookRegistered_{false};
 	std::vector<RunningWindowInfo> runningWindows_;
@@ -170,20 +168,6 @@ void DesktopShellController::Attach(HWND desktopHwnd, HWND spotlightHwnd, bool r
 			if (setTaskman)
 				setTaskman(desktopHwnd_);
 		}
-
-		if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &savedWorkArea_, 0))
-		{
-			UINT dpi = GetDpiForWindow(desktopHwnd_);
-			int  panelPx = MulDiv(32, static_cast<int>(dpi ? dpi : 96), 96);
-			RECT work{
-				0,
-				panelPx,
-				GetSystemMetrics(SM_CXSCREEN),
-				GetSystemMetrics(SM_CYSCREEN),
-			};
-			if (SystemParametersInfoW(SPI_SETWORKAREA, 0, &work, 0))
-				workAreaModified_ = true;
-		}
 	}
 
 	RefreshRunningWindows();
@@ -192,11 +176,6 @@ void DesktopShellController::Attach(HWND desktopHwnd, HWND spotlightHwnd, bool r
 void DesktopShellController::Shutdown()
 {
 	RemoveWinKeyHook();
-	if (workAreaModified_)
-	{
-		SystemParametersInfoW(SPI_SETWORKAREA, 0, &savedWorkArea_, 0);
-		workAreaModified_ = false;
-	}
 	if (shellHookRegistered_ && desktopHwnd_)
 	{
 		DeregisterShellHookWindow(desktopHwnd_);

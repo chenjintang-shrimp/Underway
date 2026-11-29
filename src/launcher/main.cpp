@@ -47,6 +47,92 @@ struct DesktopSwitchGuard
 	DesktopSwitchGuard& operator=(const DesktopSwitchGuard&) = delete;
 };
 
+// SPI_SETWORKAREA is session-global, NOT per-desktop: shrinking it on behalf
+// of the isolated desktop panel leaks straight back onto the user's normal
+// desktop if cleanup is skipped. The shell process can be killed by the job
+// object before its own restore runs (timeout path), so ownership lives here
+// in the launcher whose cleanup is RAII-guaranteed. A backup file additionally
+// self-heals crashes: next startup restores a leaked area before doing anything.
+struct WorkAreaGuard
+{
+	RECT         original{};
+	bool         modified{false};
+	std::wstring backupPath;
+
+	static std::wstring BackupFilePath()
+	{
+		wchar_t local[32768]{};
+		DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, static_cast<DWORD>(std::size(local)));
+		if (!n || n >= std::size(local)) return {};
+		return std::wstring(local) + L"\\Underway\\workarea.backup";
+	}
+
+	// If a backup file exists, a previous session died without restoring:
+	// put the work area back right now.
+	static void SelfHealLeakedArea()
+	{
+		std::wstring path = BackupFilePath();
+		if (path.empty()) return;
+		if (FILE* f = _wfopen(path.c_str(), L"rb"))
+		{
+			RECT saved{};
+			const bool ok = fread(&saved, sizeof(saved), 1, f) == 1;
+			fclose(f);
+			if (ok && saved.right > saved.left && saved.bottom > saved.top
+				&& saved.left >= 0 && saved.top >= 0
+				&& saved.right - saved.left <= 16384 && saved.bottom - saved.top <= 16384)
+			{
+				SystemParametersInfoW(SPI_SETWORKAREA, 0, &saved, 0);
+			}
+			DeleteFileW(path.c_str());
+		}
+	}
+
+	bool ReserveTopStrip(int panelPx)
+	{
+		if (panelPx <= 0 || !SystemParametersInfoW(SPI_GETWORKAREA, 0, &original, 0))
+			return false;
+		backupPath = BackupFilePath();
+		if (!backupPath.empty())
+		{
+			wchar_t dir[32768]{};
+			DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", dir, static_cast<DWORD>(std::size(dir)));
+			if (n && n < std::size(dir))
+			{
+				std::wstring under = std::wstring(dir) + L"\\Underway";
+				CreateDirectoryW(under.c_str(), nullptr);
+			}
+			if (FILE* f = _wfopen(backupPath.c_str(), L"wb"))
+			{
+				fwrite(&original, sizeof(original), 1, f);
+				fclose(f);
+			}
+		}
+		RECT work = original;
+		work.top += panelPx;
+		if (work.top >= work.bottom)
+			return false;
+		if (!SystemParametersInfoW(SPI_SETWORKAREA, 0, &work, 0))
+			return false;
+		modified = true;
+		return true;
+	}
+
+	~WorkAreaGuard()
+	{
+		if (modified)
+		{
+			SystemParametersInfoW(SPI_SETWORKAREA, 0, &original, 0);
+			modified = false;
+		}
+		if (!backupPath.empty())
+			DeleteFileW(backupPath.c_str());
+	}
+
+	WorkAreaGuard(const WorkAreaGuard&)            = delete;
+	WorkAreaGuard& operator=(const WorkAreaGuard&) = delete;
+	WorkAreaGuard()                                = default;
+};
 struct SessionCleanupGuard
 {
 	HDESK      newDesktop{};
@@ -57,6 +143,7 @@ struct SessionCleanupGuard
 	HANDLE     shellProcess{};
 	HANDLE     shellThread{};
 	bool       ctrlHandlerInstalled{false};
+
 
 	~SessionCleanupGuard()
 	{
@@ -127,6 +214,15 @@ int RunIsolatedShell(DWORD timeoutMs)
 	{
 		std::wcerr << L"[Underway] Missing shell executable: " << shellPath << L"\n";
 		return -1;
+	}
+
+	// Session-global work area ownership: self-heal leaks from crashed sessions,
+	// then reserve the shell panel strip for the duration of this one.
+	WorkAreaGuard::SelfHealLeakedArea();
+	WorkAreaGuard workArea;
+	{
+		UINT dpi = GetDpiForSystem();
+		workArea.ReserveTopStrip(MulDiv(32, static_cast<int>(dpi ? dpi : 96), 96));
 	}
 
 	SessionCleanupGuard session;
