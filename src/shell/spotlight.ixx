@@ -152,7 +152,6 @@ private:
 	static constexpr float kWidthDip = 620.f;
 
 	static constexpr AnimId AppearId() { return AnimId::Make("spot.appear", 0); }
-	static constexpr AnimId HeightId() { return AnimId::Make("spot.height", 0); }
 	static constexpr AnimId ScrollId() { return AnimId::Make("spot.scroll", 0); }
 
 	static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -184,7 +183,6 @@ private:
 	int                            selectedIndex_{0};
 	int                            scrollOffset_{0};
 	float                          scrollPosPx_{0.f};
-	float                          heightDip_{0.f};
 	float                          appearT_{1.f};
 	int                            lastW_{0}, lastH_{0}, lastX_{0}, lastY_{0};
 	int                            hoveredRow_{-1};
@@ -303,7 +301,6 @@ void SpotlightWindow::Show()
 	anim_.RestartTween(AppearId(), 0.f);
 	// surviving tracks from a previous session restart exactly at the fresh
 	// target state instead of gliding in from a stale height/scroll position
-	anim_.RestartTween(HeightId(), DesiredHeightDip());
 	anim_.RestartTween(ScrollId(), 0.f);
 	lastW_ = lastH_ = lastX_ = lastY_ = 0; // force one SetWindowPos
 	UpdateWindowBounds();
@@ -380,6 +377,11 @@ void SpotlightWindow::RefreshResults()
 	results_         = catalog_->Query(searchQuery_, wins, 40);
 	selectedIndex_   = results_.empty() ? -1 : 0;
 	scrollOffset_    = 0;
+	// A new result set invalidates any previous scroll position instantly —
+	// gliding back to the top while the list contents just changed reads as
+	// part of the same jelly bounce. RestartTween snaps both target and value.
+	anim_.RestartTween(ScrollId(), 0.f);
+	scrollPosPx_ = 0.f;
 }
 
 void SpotlightWindow::MoveSelection(int delta)
@@ -446,12 +448,14 @@ void SpotlightWindow::RenderFrame()
 
 	// GNOME motion set, all driven from one place:
 	//  - appear: 250ms EASE_OUT_QUAD fade + 8px upward drift (overview.js)
-	//  - height: 250ms EASE_OUT_CUBIC window resize as results grow/shrink
 	//  - scroll: 250ms EASE_OUT_CUBIC continuous list position
+	// Height follows input INSTANTLY (like macOS Spotlight): a 250ms tween on
+	// something that changes per keystroke reads as jelly, and worse, direct
+	// resizes racing the tween visibly bounce the window. Motion stays in the
+	// entrance and in list scrolling, never in geometry chasing the caret.
 	appearT_     = anim_.TweenFloat(AppearId(), 1.f, 0.25f, ease::OutQuad);
-	heightDip_   = anim_.TweenFloat(HeightId(), DesiredHeightDip(), 0.25f, ease::OutCubic);
 	scrollPosPx_ = anim_.TweenFloat(ScrollId(), scrollOffset_ * (kSpotlightRowHeight + kSpotlightRowGap), 0.25f, ease::OutCubic);
-	UpdateWindowBounds((std::max)(heightDip_, 1.f));
+	UpdateWindowBounds(DesiredHeightDip());
 
 	RECT rc{};
 	GetClientRect(hwnd_, &rc);
@@ -567,7 +571,6 @@ LRESULT SpotlightWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 			{
 				searchQuery_ += ev.committed;
 				RefreshResults();
-				UpdateWindowBounds();
 			}
 			UpdateImeAnchor();
 			InvalidateRect(hwnd, nullptr, FALSE);
@@ -612,7 +615,6 @@ LRESULT SpotlightWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 					{
 						searchQuery_.clear();
 						RefreshResults();
-						UpdateWindowBounds();
 						UpdateImeAnchor();
 						InvalidateRect(hwnd_, nullptr, FALSE);
 					}
@@ -634,7 +636,6 @@ LRESULT SpotlightWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 				{
 					searchQuery_.pop_back();
 					RefreshResults();
-					UpdateWindowBounds();
 					UpdateImeAnchor();
 					InvalidateRect(hwnd, nullptr, FALSE);
 				}
@@ -643,7 +644,6 @@ LRESULT SpotlightWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 			{
 				searchQuery_.push_back(ch);
 				RefreshResults();
-				UpdateWindowBounds();
 				UpdateImeAnchor();
 				InvalidateRect(hwnd, nullptr, FALSE);
 			}
