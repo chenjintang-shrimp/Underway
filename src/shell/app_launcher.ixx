@@ -2,6 +2,7 @@ module;
 #include <Windows.h>
 #include <shellapi.h>
 #include <TlHelp32.h>
+#include <ShlObj_core.h>
 #include <cwctype>
 #include <filesystem>
 #include <fstream>
@@ -103,26 +104,83 @@ std::wstring ResolveBestTerminal() { auto paths = TerminalCandidates(); return p
 LaunchResult LaunchAppWithDiagnostics(const std::wstring& exe, std::wstring_view args, DWORD probeMs, const std::wstring& workingDir)
 {
 	LaunchResult result; result.resolvedPath = exe;
-
-	// ShellExecuteEx is the correct shell launch primitive: it negotiates UAC
-	// elevation with the AppInfo service for requireAdministrator targets,
-	// honors highestAvailable manifests, and can execute non-binary targets
-	// (.bat/.cmd/.msc) that CreateProcessW flatly rejects with error 740/193.
 	std::wstring argCopy(args);
-	SHELLEXECUTEINFOW sei{sizeof(sei)};
-	sei.fMask        = SEE_MASK_NOCLOSEPROCESS;
-	sei.lpVerb       = nullptr; // default verb: UAC consent fires automatically when needed
-	sei.lpFile       = exe.c_str();
-	sei.lpParameters = argCopy.empty() ? nullptr : argCopy.c_str();
-	sei.lpDirectory  = workingDir.empty() ? nullptr : workingDir.c_str();
-	sei.nShow        = SW_SHOWNORMAL;
+	const wchar_t* cwd = workingDir.empty() ? nullptr : workingDir.c_str();
 
-	if (!ShellExecuteExW(&sei))
+	// Launch topology on custom desktops, established empirically:
+	//  - CreateProcess children inherit the CREATING THREAD's desktop → correct.
+	//  - ShellExecuteEx frequently delegates creation to a shell broker running
+	//    on the default desktop → child windows land there, INVISIBLE here.
+	//  - Elevated children are created by the AppInfo service on the INPUT
+	//    desktop → correct as long as the user is sitting on this desktop.
+	// Hence: CreateProcess first, ShellExecuteEx only when elevation or shell
+	// semantics genuinely require it.
+
+	std::wstring finalExe = exe;
+	std::wstring fileName = std::filesystem::path(exe).filename().wstring();
+	std::wstring lowerExt = std::filesystem::path(exe).extension().wstring();
+	for (auto& ch : lowerExt) ch = static_cast<wchar_t>(towlower(ch));
+	for (auto& ch : fileName) ch = static_cast<wchar_t>(towlower(ch));
+
+	// Non-binary shortcut targets cannot go through CreateProcess at all:
+	// re-express them as their host binary so desktop inheritance is preserved.
+	if (lowerExt == L".bat" || lowerExt == L".cmd")
 	{
-		result.win32Error = GetLastError();
+		argCopy = L"/c \"" + exe + L"\"" + (argCopy.empty() ? L"" : L" " + argCopy);
+		finalExe = ResolveSystemBinary(L"cmd.exe");
 	}
-	else
+	else if (lowerExt == L".msc")
 	{
+		argCopy = L"\"" + exe + L"\"" + (argCopy.empty() ? L"" : L" " + argCopy);
+		finalExe = ResolveSystemBinary(L"mmc.exe");
+	}
+	// Bare explorer.exe forwards to the shell singleton on the DEFAULT desktop
+	// and exits without opening anything here; a path argument forces a local
+	// folder window instead.
+	else if (fileName == L"explorer.exe" && argCopy.empty())
+	{
+		argCopy = L"shell:MyComputerFolder";
+	}
+
+	// Manifest sniff: decide whether elevation is genuinely required.
+	bool needsElevation = false;
+	bool isAdmin        = IsUserAnAdmin() != FALSE;
+	if (HMODULE mod = LoadLibraryExW(finalExe.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE))
+	{
+		if (HRSRC res = FindResourceW(mod, MAKEINTRESOURCEW(1), RT_MANIFEST))
+		{
+			if (HGLOBAL data = LoadResource(mod, res))
+			{
+				DWORD size = SizeofResource(mod, res);
+				if (const char* bytes = static_cast<const char*>(LockResource(data)))
+				{
+					std::string_view manifest(bytes, size);
+					if (manifest.find("requireAdministrator") != std::string_view::npos)
+						needsElevation = true;
+					else if (manifest.find("highestAvailable") != std::string_view::npos && isAdmin)
+						needsElevation = true;
+				}
+			}
+		}
+		FreeLibrary(mod);
+	}
+
+	std::wstring command = L"\"" + finalExe + L"\"";
+	if (!argCopy.empty()) { command += L' '; command += argCopy; }
+
+	auto launchElevated = [&]() -> bool {
+		SHELLEXECUTEINFOW sei{sizeof(sei)};
+		sei.fMask        = SEE_MASK_NOCLOSEPROCESS;
+		sei.lpVerb       = nullptr; // default verb: UAC consent fires automatically when needed
+		sei.lpFile       = finalExe.c_str();
+		sei.lpParameters = argCopy.empty() ? nullptr : argCopy.c_str();
+		sei.lpDirectory  = cwd;
+		sei.nShow        = SW_SHOWNORMAL;
+		if (!ShellExecuteExW(&sei))
+		{
+			result.win32Error = GetLastError();
+			return false;
+		}
 		result.launched = true;
 		if (sei.hProcess)
 		{
@@ -133,9 +191,40 @@ LaunchResult LaunchAppWithDiagnostics(const std::wstring& exe, std::wstring_view
 			}
 			CloseHandle(sei.hProcess);
 		}
+		return true;
+	};
+
+	if (needsElevation)
+	{
+		launchElevated();
+		Log(result); return result;
+	}
+
+	STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
+	if (!CreateProcessW(finalExe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, cwd, &si, &pi))
+	{
+		result.win32Error = GetLastError();
+		// Safety net: unusual or externally-mutated manifests that the sniff
+		// missed still get the proper UAC treatment instead of a dead error 740.
+		if (result.win32Error == ERROR_ELEVATION_REQUIRED)
+		{
+			result.win32Error = 0;
+			launchElevated();
+		}
+	}
+	else
+	{
+		result.launched = true;
+		if (probeMs && WaitForSingleObject(pi.hProcess, probeMs) == WAIT_OBJECT_0)
+		{
+			GetExitCodeProcess(pi.hProcess, &result.earlyExitCode);
+			result.launched = false;
+		}
+		CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
 	}
 	Log(result); return result;
 }
+
 
 bool ActivateWindow(HWND hwnd)
 {
