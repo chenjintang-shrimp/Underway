@@ -6,7 +6,7 @@ set_toolchains("clang-cl")
 
 target("Underway")
     set_kind("binary")
-    set_policy("windows.manifest.uac", "admin")
+    set_policy("windows.manifest.uac", "invoker")
     add_files("src/launcher/*.cpp")
     add_files("assets/underway.rc")
     add_defines("UNICODE","_UNICODE","NOMINMAX","_CRT_SECURE_NO_WARNINGS","WIN32_LEAN_AND_MEAN")
@@ -20,7 +20,7 @@ target("UnderwayShell")
     add_files("assets/shell_wallpapers.rc")
     add_defines("UNICODE","_UNICODE","NOMINMAX","_CRT_SECURE_NO_WARNINGS","WIN32_LEAN_AND_MEAN")
     add_ldflags("/subsystem:windows", {force = true})
-    add_syslinks("user32", "imm32", "d2d1", "d3d11", "dxgi", "dwmapi", "dwrite", "windowscodecs", "ole32", "shell32", "uuid")
+    add_syslinks("user32", "imm32", "d2d1", "d3d11", "dxgi", "dwmapi", "dwrite", "windowscodecs", "ole32", "shell32", "uuid", "advapi32")
 
 -- Pure-logic unit tests: color/layout/anim/shadow math only, no window or GPU.
 -- The shell modules are compiled into this target directly (each xmake target

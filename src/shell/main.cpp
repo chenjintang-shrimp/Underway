@@ -713,6 +713,25 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 		SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 
 	g_AppState->desktopShell.InstallWinKeyHook(hwnd);
+	{
+		bool elevated = false;
+		if (HANDLE token = nullptr; OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+		{
+			TOKEN_ELEVATION te{};
+			DWORD len = 0;
+			if (GetTokenInformation(token, TokenElevation, &te, sizeof(te), &len))
+				elevated = te.TokenIsElevated != 0;
+			CloseHandle(token);
+		}
+		wchar_t diag[256]{};
+		swprintf_s(diag, L"startup shellRegistered=%d hookRegistered=%d elevated=%d pinBottom=%d",
+			g_AppState->desktopShell.IsShellRegistered() ? 1 : 0,
+			g_AppState->desktopShell.IsShellHookRegistered() ? 1 : 0,
+			elevated ? 1 : 0,
+			pinBottom ? 1 : 0);
+		LogShellDiagnostic(diag);
+	}
+	ProbeElevationConsent();
 	RegisterHotKey(hwnd, 1, MOD_CONTROL | MOD_SHIFT | MOD_ALT | MOD_NOREPEAT, 'Q');
 	RegisterHotKey(hwnd, 2, MOD_ALT | MOD_NOREPEAT, VK_SPACE);
 

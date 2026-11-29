@@ -1,5 +1,6 @@
 module;
 #include <Windows.h>
+#include <shellapi.h>
 #include <cwctype>
 #include <filesystem>
 #include <fstream>
@@ -22,6 +23,11 @@ export LaunchResult LaunchAppWithDiagnostics(const std::wstring& exe, std::wstri
 export LaunchResult LaunchConhostApp(const std::wstring& consoleExe);
 export LaunchResult LaunchTerminal();
 export bool         ActivateWindow(HWND hwnd);
+export void         LogShellDiagnostic(std::wstring_view message);
+// Fires one ShellExecuteEx "runas" elevation request at a trivial target
+// (clip.exe) purely to exercise the AppInfo -> consent.exe pipeline; only
+// runs when UNDERWAY_PROBE_ELEVATION=1 is set, so it is inert in normal use.
+export void         ProbeElevationConsent();
 
 module :private;
 
@@ -44,6 +50,43 @@ static void Log(const LaunchResult& result)
 	SYSTEMTIME t{}; GetLocalTime(&t);
 	file << t.wYear << L'-' << t.wMonth << L'-' << t.wDay << L' ' << t.wHour << L':' << t.wMinute << L':' << t.wSecond
 		<< L" path=" << result.resolvedPath << L" launched=" << result.launched << L" error=" << result.win32Error << L" exit=" << result.earlyExitCode << L'\n';
+}
+
+void LogShellDiagnostic(std::wstring_view message)
+{
+	wchar_t local[32768]{};
+	DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, static_cast<DWORD>(std::size(local)));
+	if (!n || n >= std::size(local)) return;
+	std::error_code ec;
+	auto dir = std::filesystem::path(local) / L"Underway";
+	std::filesystem::create_directories(dir, ec);
+	std::wofstream file(dir / L"shell.log", std::ios::app);
+	SYSTEMTIME t{}; GetLocalTime(&t);
+	file << t.wYear << L'-' << t.wMonth << L'-' << t.wDay << L' ' << t.wHour << L':' << t.wMinute << L':' << t.wSecond
+		<< L" diag " << message << L'\n';
+}
+
+void ProbeElevationConsent()
+{
+	wchar_t flag[8]{};
+	if (!GetEnvironmentVariableW(L"UNDERWAY_PROBE_ELEVATION", flag, static_cast<DWORD>(std::size(flag))) || flag[0] != L'1')
+		return;
+
+	LogShellDiagnostic(L"elevation-probe: firing ShellExecuteEx runas clip.exe");
+	SHELLEXECUTEINFOW sei{sizeof(sei)};
+	sei.fMask  = SEE_MASK_NOCLOSEPROCESS;
+	sei.lpVerb = L"runas";
+	sei.lpFile = L"clip.exe";
+	sei.nShow  = SW_HIDE;
+	if (!ShellExecuteExW(&sei))
+	{
+		wchar_t msg[96]{};
+		swprintf_s(msg, L"elevation-probe: ShellExecuteEx failed error=%lu", GetLastError());
+		LogShellDiagnostic(msg);
+		return;
+	}
+	LogShellDiagnostic(L"elevation-probe: ShellExecuteEx accepted (consent pipeline engaged)");
+	if (sei.hProcess) CloseHandle(sei.hProcess);
 }
 
 std::wstring ResolveSystemBinary(std::wstring_view name)
@@ -86,21 +129,36 @@ std::wstring ResolveBestTerminal() { auto paths = TerminalCandidates(); return p
 LaunchResult LaunchAppWithDiagnostics(const std::wstring& exe, std::wstring_view args, DWORD probeMs, const std::wstring& workingDir)
 {
 	LaunchResult result; result.resolvedPath = exe;
-	std::wstring command = L"\"" + exe + L"\"";
-	if (!args.empty()) { command += L' '; command.append(args); }
-	const wchar_t* cwd = workingDir.empty() ? nullptr : workingDir.c_str();
-	STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
-	if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, cwd, &si, &pi))
+
+	// ShellExecuteEx is the correct shell launch primitive: it negotiates UAC
+	// elevation with the AppInfo service for requireAdministrator targets,
+	// honors highestAvailable manifests, and can execute non-binary targets
+	// (.bat/.cmd/.msc) that CreateProcessW flatly rejects with error 740/193.
+	std::wstring argCopy(args);
+	SHELLEXECUTEINFOW sei{sizeof(sei)};
+	sei.fMask        = SEE_MASK_NOCLOSEPROCESS;
+	sei.lpVerb       = nullptr; // default verb: UAC consent fires automatically when needed
+	sei.lpFile       = exe.c_str();
+	sei.lpParameters = argCopy.empty() ? nullptr : argCopy.c_str();
+	sei.lpDirectory  = workingDir.empty() ? nullptr : workingDir.c_str();
+	sei.nShow        = SW_SHOWNORMAL;
+
+	if (!ShellExecuteExW(&sei))
+	{
 		result.win32Error = GetLastError();
+	}
 	else
 	{
 		result.launched = true;
-		if (probeMs && WaitForSingleObject(pi.hProcess, probeMs) == WAIT_OBJECT_0)
+		if (sei.hProcess)
 		{
-			GetExitCodeProcess(pi.hProcess, &result.earlyExitCode);
-			result.launched = false;
+			if (probeMs && WaitForSingleObject(sei.hProcess, probeMs) == WAIT_OBJECT_0)
+			{
+				GetExitCodeProcess(sei.hProcess, &result.earlyExitCode);
+				result.launched = false;
+			}
+			CloseHandle(sei.hProcess);
 		}
-		CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
 	}
 	Log(result); return result;
 }

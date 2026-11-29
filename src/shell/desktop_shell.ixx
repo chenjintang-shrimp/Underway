@@ -26,6 +26,7 @@ public:
 	void RefreshRunningWindows();
 
 	bool IsShellRegistered() const { return shellRegistered_; }
+	bool IsShellHookRegistered() const { return shellHookRegistered_; }
 	bool HasActiveWindows() const { return !runningWindows_.empty(); }
 	const std::vector<RunningWindowInfo>& RunningWindows() const { return runningWindows_; }
 	bool IsExeRunning(std::wstring_view exePath) const;
