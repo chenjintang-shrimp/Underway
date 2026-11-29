@@ -149,6 +149,7 @@ export struct D2DContext
 	}
 
 	void DrawPowerGlyph(float cx, float cy, float size, unsigned rgb, float alpha = 0.92f, float stroke = 1.7f);
+	void DrawSwitchDesktopGlyph(float cx, float cy, float size, unsigned rgb, float alpha = 0.92f, float stroke = 1.6f);
 
 	bool DrawExeIcon(Rect rect, std::wstring_view exePath, float alpha = 1.f, int iconIndex = 0);
 	bool DrawFileIcon(Rect rect, std::wstring_view path, bool isDirectory, float alpha = 1.f);
@@ -1466,6 +1467,24 @@ void D2DContext::DrawPowerGlyph(float cx, float cy, float size, unsigned rgb, fl
 		D2D1::Point2F(cx, cy - r * 1.08f),
 		D2D1::Point2F(cx, cy + size * 0.02f),
 		brush, stroke, roundStroke.Get());
+}
+
+// Two overlapping panes — the GNOME symbolic language for switching between
+// workspaces/desktops. The front pane knocks the rear frame out with an
+// opaque fill so the pair reads as stacked windows, matching the opaque
+// #panel black both neighboring buttons sit on.
+void D2DContext::DrawSwitchDesktopGlyph(float cx, float cy, float size, unsigned rgb, float alpha, float stroke)
+{
+	if (!renderTarget) return;
+	const float w   = size * 0.52f;
+	const float h   = size * 0.40f;
+	const float r   = size * 0.09f;
+	const float off = size * 0.22f;
+	Rect back{cx - off * 0.5f - w * 0.5f, cy - off * 0.5f - h * 0.5f, w, h};
+	Rect front{cx + off * 0.5f - w * 0.5f, cy + off * 0.5f - h * 0.5f, w, h};
+	DrawRoundRect(back, r, rgb, alpha, stroke);
+	FillRoundRect(front, r, 0x000000, 1.f);
+	DrawRoundRect(front, r, rgb, alpha, stroke);
 }
 
 bool D2DContext::DrawExeIcon(Rect rect, std::wstring_view exePath, float alpha, int iconIndex)

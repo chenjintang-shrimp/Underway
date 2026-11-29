@@ -157,6 +157,22 @@ export bool PanelPowerButton(UiContext& ui, Rect rect)
 	return ui.input.IsClicked(rect);
 }
 
+
+// Monochrome symbolic suspend button on #panel: hop back to the user's own
+// desktop with the whole isolated session kept alive behind the curtain.
+export bool PanelSuspendButton(UiContext& ui, Rect rect)
+{
+	bool hovered = ui.input.IsHovered(rect);
+	bool pressed = ui.input.IsPressed(rect);
+	float radius = rect.h * 0.5f;
+
+	float overlay = OverlayAlpha(ui, AnimId::Make("panel.suspend", 0), hovered, pressed, 0.14f, 0.22f);
+	if (overlay > 0.003f)
+		ui.d2d.FillRoundRect(rect, radius, 0xFFFFFF, overlay);
+
+	ui.d2d.DrawSwitchDesktopGlyph(rect.CenterX(), rect.CenterY(), 14.f, Gnome::kFg, 0.92f, 1.6f);
+	return ui.input.IsClicked(rect);
+}
 export constexpr float kSearchEntryTextOffset = 40.f;
 
 // .search-entry (pill input, elevation shadow, gradient surface, focus ring tween)

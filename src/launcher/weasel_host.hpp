@@ -20,7 +20,11 @@ public:
 	WeaselHost& operator=(const WeaselHost&) = delete;
 	static WeaselInstallInfo ProbeInstall();
 	bool StartOnDesktop(const wchar_t* desktopFullName, HANDLE job);
+	bool SuspendToDefaultDesktop();
+	bool ResumeOnIsolatedDesktop();
 	void StopAndRestore();
+	bool IsActive() const { return active_; }
+	bool IsSuspended() const { return suspended_; }
 private:
 	WeaselInstallInfo info_;
 	std::wstring previousServer_;
@@ -29,4 +33,6 @@ private:
 	std::vector<BYTE> previousUserDir_;
 	DWORD previousUserDirType_{0};
 	bool hadUserDir_{false}, changedUserDir_{false}, previousStopped_{false}, unregisterOnExit_{false};
+	bool active_{false}, suspended_{false};
+	std::wstring desktopName_;
 };

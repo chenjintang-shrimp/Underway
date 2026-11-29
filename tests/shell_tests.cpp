@@ -16,6 +16,7 @@
 #include <fstream>
 #include <string>
 #include <vector>
+#include "common/session_state.hpp"
 
 import shell.layout;
 import shell.color;
@@ -690,6 +691,154 @@ void TestFileSearchHelpers()
 	}
 }
 
+void TestSessionStateMachine()
+{
+	using namespace underway;
+
+	// ---- Normal round trip: every step in both directions carries the exact
+	// action set, and nothing extra.
+	{
+		SessionStateMachine m;
+		CHECK(m.Mode() == SessionMode::ActiveIsolated);
+
+		auto s = m.Apply(SessionEvent::SuspendRequested);
+		CHECK(m.Mode() == SessionMode::SuspendedDefault);
+		CHECK(s.from == SessionMode::ActiveIsolated);
+		CHECK(s.to == SessionMode::SuspendedDefault);
+		CHECK(s.restoreWorkArea);
+		CHECK(s.suspendWeasel);
+		CHECK(s.switchToDefault);
+		CHECK(s.enableDefaultHostControls);
+		CHECK(!s.applyWorkArea);
+		CHECK(!s.resumeWeasel);
+		CHECK(!s.switchToIsolated);
+		CHECK(!s.disableDefaultHostControls);
+		CHECK(!s.notifyShellResumed);
+		CHECK(!s.notifyShellExit);
+		CHECK(!s.terminateSession);
+
+		auto r = m.Apply(SessionEvent::ResumeRequested);
+		CHECK(m.Mode() == SessionMode::ActiveIsolated);
+		CHECK(r.disableDefaultHostControls);
+		CHECK(r.applyWorkArea);
+		CHECK(r.resumeWeasel);
+		CHECK(r.switchToIsolated);
+		CHECK(r.notifyShellResumed);
+		CHECK(!r.restoreWorkArea);
+		CHECK(!r.suspendWeasel);
+		CHECK(!r.switchToDefault);
+		CHECK(!r.enableDefaultHostControls);
+		CHECK(!r.notifyShellExit);
+		CHECK(!r.terminateSession);
+	}
+
+	// ---- Idempotent no-ops: duplicate events in the wrong state produce an
+	// action-less transition that leaves the mode untouched.
+	{
+		SessionStateMachine m;
+		auto dupResume = m.Apply(SessionEvent::ResumeRequested);
+		CHECK(m.Mode() == SessionMode::ActiveIsolated);
+		CHECK(!dupResume.switchToIsolated && !dupResume.applyWorkArea
+			&& !dupResume.resumeWeasel && !dupResume.disableDefaultHostControls
+			&& !dupResume.terminateSession && dupResume.to == SessionMode::ActiveIsolated);
+
+		m.Apply(SessionEvent::SuspendRequested);
+		CHECK(m.Mode() == SessionMode::SuspendedDefault);
+		auto dupSuspend = m.Apply(SessionEvent::SuspendRequested);
+		CHECK(m.Mode() == SessionMode::SuspendedDefault);
+		CHECK(!dupSuspend.restoreWorkArea && !dupSuspend.suspendWeasel
+			&& !dupSuspend.switchToDefault && !dupSuspend.enableDefaultHostControls
+			&& dupSuspend.to == SessionMode::SuspendedDefault);
+	}
+
+	// ---- Rollback after a failed switch back to the isolated desktop: the
+	// session settles back into the suspended arrangement with the host
+	// controls re-armed so the user can retry.
+	{
+		SessionStateMachine m;
+		m.Apply(SessionEvent::SuspendRequested);
+		m.Apply(SessionEvent::ResumeRequested);
+		CHECK(m.Mode() == SessionMode::ActiveIsolated);
+
+		auto rb = m.RollbackResumeFailed();
+		CHECK(m.Mode() == SessionMode::SuspendedDefault);
+		CHECK(rb.suspendWeasel);
+		CHECK(rb.restoreWorkArea);
+		CHECK(rb.enableDefaultHostControls);
+		CHECK(!rb.switchToDefault);   // the input desktop never left the default desktop
+		CHECK(!rb.switchToIsolated);
+		CHECK(!rb.terminateSession);
+
+		// Rolling back twice is a no-op: the second call must not re-arm anything.
+		auto again = m.RollbackResumeFailed();
+		CHECK(!again.suspendWeasel && !again.restoreWorkArea && !again.enableDefaultHostControls);
+	}
+
+	// ---- Suspend rollback: a failed switch back to the default desktop
+	// re-anchors the session on the isolated desktop and asks the shell to
+	// re-arm its suspend hotkey.
+	{
+		SessionStateMachine m;
+		m.Apply(SessionEvent::SuspendRequested);
+		CHECK(m.Mode() == SessionMode::SuspendedDefault);
+
+		auto rb = m.RollbackSuspendFailed();
+		CHECK(m.Mode() == SessionMode::ActiveIsolated);
+		CHECK(rb.applyWorkArea);
+		CHECK(rb.resumeWeasel);
+		CHECK(rb.notifyShellResumed);
+		CHECK(!rb.restoreWorkArea);
+		CHECK(!rb.enableDefaultHostControls);
+		CHECK(!rb.terminateSession);
+	}
+
+	// ---- Termination from the isolated desktop: switch back, restore the
+	// work area, ask the shell to close gracefully.
+	{
+		SessionStateMachine m;
+		auto q = m.Apply(SessionEvent::QuitRequested);
+		CHECK(m.Mode() == SessionMode::Stopping);
+		CHECK(q.terminateSession);
+		CHECK(q.notifyShellExit);
+		CHECK(q.switchToDefault);
+		CHECK(q.restoreWorkArea);
+		CHECK(!q.disableDefaultHostControls); // host controls were never active
+
+		// Any further event while stopping is inert.
+		auto nop = m.Apply(SessionEvent::SuspendRequested);
+		CHECK(m.Mode() == SessionMode::Stopping);
+		CHECK(!nop.terminateSession && !nop.switchToDefault && !nop.restoreWorkArea);
+	}
+
+	// ---- Termination from the suspended arrangement: the work area is
+	// already restored and the input desktop already the default one, so the
+	// transition only disarms the host controls and asks the shell to quit.
+	for (SessionEvent ev : {SessionEvent::QuitRequested, SessionEvent::TimeoutExpired, SessionEvent::ShellExited})
+	{
+		SessionStateMachine m;
+		m.Apply(SessionEvent::SuspendRequested);
+		CHECK(m.Mode() == SessionMode::SuspendedDefault);
+
+		auto q = m.Apply(ev);
+		CHECK(m.Mode() == SessionMode::Stopping);
+		CHECK(q.terminateSession);
+		CHECK(q.disableDefaultHostControls);
+		CHECK(!q.switchToDefault);
+		CHECK(!q.restoreWorkArea);
+		CHECK(q.notifyShellExit == (ev == SessionEvent::QuitRequested));
+	}
+
+	// ---- Shell death while active still tears the session down symmetrically.
+	{
+		SessionStateMachine m;
+		auto t = m.Apply(SessionEvent::TimeoutExpired);
+		CHECK(m.Mode() == SessionMode::Stopping);
+		CHECK(t.switchToDefault);
+		CHECK(t.restoreWorkArea);
+		CHECK(!t.notifyShellExit);
+	}
+}
+
 int main()
 {
 	TestRect();
@@ -702,6 +851,7 @@ int main()
 	TestElevationPresets();
 	TestDashModel();
 	TestFileSearchHelpers();
+	TestSessionStateMachine();
 
 	std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
 	if (g_failures == 0)

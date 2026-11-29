@@ -225,6 +225,115 @@ bool WeaselHost::StartOnDesktop(const wchar_t* desktop, HANDLE job)
 	if (WaitForSingleObject(server_, 400) == WAIT_OBJECT_0)
 	{ std::wcerr << L"[Weasel] Server exited during startup.\n"; StopAndRestore(); return false; }
 	std::wcerr << L"[Weasel] Running on " << desktop << L": " << info_.serverExe << L"\n";
+	desktopName_ = desktop;
+	active_      = true;
+	return true;
+}
+
+// Move the Weasel session back onto the user's default desktop WITHOUT
+// touching the TSF registration: the isolated-desktop server instance shuts
+// down gracefully, the portable user directory flips back to what it was
+// before the session, and the default desktop gets its own server back if it
+// had one. WeaselSetup /u is intentionally NOT run here — it blocks for
+// seconds and needs elevation, which would make every round trip sluggish.
+bool WeaselHost::SuspendToDefaultDesktop()
+{
+	if (!active_ || suspended_)
+		return true;
+
+	if (server_)
+	{
+		const wchar_t* isolated = desktopName_.empty() ? L"WinSta0\\IsolatedDesktop" : desktopName_.c_str();
+		if (WaitForSingleObject(server_, 0) != WAIT_OBJECT_0 && !QuitServer(info_.serverExe, server_, isolated))
+		{
+			std::wcerr << L"[Weasel] Isolated server did not stop for suspend; forcing termination.\n";
+			TerminateProcess(server_, 1);
+			WaitForSingleObject(server_, 3000);
+		}
+		CloseHandle(server_);
+		server_ = nullptr;
+	}
+
+	if (changedUserDir_)
+	{
+		HKEY key{};
+		if (RegOpenKeyExW(HKEY_CURRENT_USER, kUserKey, 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS)
+		{
+			LONG status = hadUserDir_
+				? RegSetValueExW(key, L"RimeUserDir", 0, previousUserDirType_, previousUserDir_.data(), static_cast<DWORD>(previousUserDir_.size()))
+				: RegDeleteValueW(key, L"RimeUserDir");
+			if (status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND)
+				std::wcerr << L"[Weasel] Failed to hand RimeUserDir back on suspend: " << status << L"\n";
+			RegCloseKey(key);
+		}
+		changedUserDir_ = false;
+	}
+
+	if (previousStopped_ && !previousServer_.empty())
+	{
+		StartProcess(previousServer_, nullptr, L"WinSta0\\Default", nullptr, nullptr);
+		previousStopped_ = false;
+	}
+	suspended_ = true;
+	return true;
+}
+
+// Mirror image of the suspend: shut down whatever WeaselServer is serving the
+// default desktop right now, re-point the portable user directory at the
+// bundled profile and relaunch the server on the isolated desktop inside the
+// session job object.
+bool WeaselHost::ResumeOnIsolatedDesktop()
+{
+	if (!active_ || !suspended_)
+		return true;
+	if (desktopName_.empty())
+		return true;
+
+	std::wstring runningPath;
+	if (HANDLE running = FindServer(runningPath))
+	{
+		// The default desktop server we revived on suspend (or whatever the
+		// user started meanwhile) must yield again — one server per session.
+		previousServer_ = std::move(runningPath);
+		if (!QuitServer(previousServer_, running, L"WinSta0\\Default"))
+		{
+			std::wcerr << L"[Weasel] Default-desktop server did not stop for resume; forcing termination.\n";
+			TerminateProcess(running, 1);
+			WaitForSingleObject(running, 3000);
+		}
+		CloseHandle(running);
+		previousStopped_ = true;
+	}
+
+	if (info_.isBundledPortable && !info_.userDir.empty())
+	{
+		HKEY key{};
+		if (RegCreateKeyExW(HKEY_CURRENT_USER, kUserKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) == ERROR_SUCCESS)
+		{
+			LONG status = RegSetValueExW(key, L"RimeUserDir", 0, REG_SZ,
+				reinterpret_cast<const BYTE*>(info_.userDir.c_str()),
+				static_cast<DWORD>((info_.userDir.size() + 1) * sizeof(wchar_t)));
+			RegCloseKey(key);
+			if (status == ERROR_SUCCESS)
+				changedUserDir_ = true;
+		}
+	}
+
+	if (!serverJob_)
+		serverJob_ = CreateKillOnCloseJob();
+	if (!StartProcess(info_.serverExe, nullptr, desktopName_.c_str(), serverJob_, &server_))
+	{
+		std::wcerr << L"[Weasel] Failed to relaunch server on the isolated desktop.\n";
+		return false;
+	}
+	if (WaitForSingleObject(server_, 400) == WAIT_OBJECT_0)
+	{
+		std::wcerr << L"[Weasel] Server exited during resume startup.\n";
+		CloseHandle(server_);
+		server_ = nullptr;
+		return false;
+	}
+	suspended_ = false;
 	return true;
 }
 
@@ -232,7 +341,7 @@ void WeaselHost::StopAndRestore()
 {
 	if (server_)
 	{
-		if (WaitForSingleObject(server_, 0) != WAIT_OBJECT_0 && !QuitServer(info_.serverExe, server_, L"WinSta0\\IsolatedDesktop"))
+		if (WaitForSingleObject(server_, 0) != WAIT_OBJECT_0 && !QuitServer(info_.serverExe, server_, desktopName_.empty() ? L"WinSta0\\IsolatedDesktop" : desktopName_.c_str()))
 		{
 			std::wcerr << L"[Weasel] Server did not stop; forcing termination may risk user data.\n";
 			TerminateProcess(server_, 1); WaitForSingleObject(server_, 3000);
@@ -267,4 +376,6 @@ void WeaselHost::StopAndRestore()
 		StartProcess(previousServer_, nullptr, L"WinSta0\\Default", nullptr, nullptr);
 		previousStopped_ = false;
 	}
+	active_    = false;
+	suspended_ = false;
 }

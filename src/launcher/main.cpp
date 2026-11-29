@@ -1,12 +1,42 @@
 #include <Windows.h>
 #include "job_utils.hpp"
 #include "weasel_host.hpp"
+#include "default_desktop_host.hpp"
+#include "../common/session_ipc.hpp"
+#include "../common/session_state.hpp"
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <string>
 
 namespace
 {
+using underway::DefaultDesktopHost;
+using underway::HostRequest;
+using underway::SessionEvent;
+using underway::SessionMode;
+using underway::SessionStateMachine;
+using underway::SessionTransition;
+
+// File diagnostics mirrored after the shell's LogShellDiagnostic: the launcher
+// usually runs with a hidden or detached console, so stderr is unreliable
+// evidence. Every session lifecycle step lands in the same shell.log.
+void LogLauncherDiag(const std::wstring& message)
+{
+	wchar_t local[32768]{};
+	DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, static_cast<DWORD>(std::size(local)));
+	if (!n || n >= std::size(local)) return;
+	std::wstring path = std::wstring(local) + L"\\Underway\\shell.log";
+	if (FILE* f = _wfopen(path.c_str(), L"a+, ccs=UTF-8"))
+	{
+		SYSTEMTIME t{};
+		GetLocalTime(&t);
+		fwprintf(f, L"%u-%u-%u %u:%u:%u launcher %ls\n",
+			t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, message.c_str());
+		fclose(f);
+	}
+}
+
 HANDLE g_backEvent        = nullptr;
 HANDLE g_cleanupDoneEvent = nullptr;
 
@@ -53,10 +83,16 @@ struct DesktopSwitchGuard
 // object before its own restore runs (timeout path), so ownership lives here
 // in the launcher whose cleanup is RAII-guaranteed. A backup file additionally
 // self-heals crashes: next startup restores a leaked area before doing anything.
+//
+// Invariant: the backup file exists exactly while the system work area is in
+// the isolated-desktop arrangement. Suspending the session therefore restores
+// the original area and deletes the backup; resuming re-reads the CURRENT
+// original (the user may have moved the taskbar or changed resolution while
+// suspended) before re-applying the panel strip.
 struct WorkAreaGuard
 {
 	RECT         original{};
-	bool         modified{false};
+	bool         applied{false};
 	std::wstring backupPath;
 
 	static std::wstring BackupFilePath()
@@ -88,9 +124,11 @@ struct WorkAreaGuard
 		}
 	}
 
-	bool ReserveTopStrip(int panelPx)
+	bool ApplyIsolatedArea(int panelPx)
 	{
-		if (panelPx <= 0 || !SystemParametersInfoW(SPI_GETWORKAREA, 0, &original, 0))
+		if (applied || panelPx <= 0)
+			return applied;
+		if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &original, 0))
 			return false;
 		backupPath = BackupFilePath();
 		if (!backupPath.empty())
@@ -123,29 +161,38 @@ struct WorkAreaGuard
 			return false;
 		if (!SystemParametersInfoW(SPI_SETWORKAREA, 0, &work, 0))
 			return false;
-		modified = true;
+		applied = true;
 		return true;
+	}
+
+	void RestoreOriginalArea()
+	{
+		if (!applied)
+			return;
+		SystemParametersInfoW(SPI_SETWORKAREA, 0, &original, 0);
+		applied = false;
+		if (!backupPath.empty())
+			DeleteFileW(backupPath.c_str());
 	}
 
 	~WorkAreaGuard()
 	{
-		if (modified)
-		{
-			SystemParametersInfoW(SPI_SETWORKAREA, 0, &original, 0);
-			modified = false;
-		}
-		if (!backupPath.empty())
-			DeleteFileW(backupPath.c_str());
+		RestoreOriginalArea();
 	}
 
 	WorkAreaGuard(const WorkAreaGuard&)            = delete;
 	WorkAreaGuard& operator=(const WorkAreaGuard&) = delete;
 	WorkAreaGuard()                                = default;
 };
+
 struct SessionCleanupGuard
 {
 	HDESK      newDesktop{};
 	HANDLE     backEvent{};
+	HANDLE     suspendEvent{};
+	HANDLE     resumeEvent{};
+	HANDLE     resumedNotifyEvent{};
+	HANDLE     exitRequestEvent{};
 	HANDLE     cleanupDoneEvent{};
 	HANDLE     job{};
 	WeaselHost weasel{};
@@ -175,12 +222,29 @@ struct SessionCleanupGuard
 		g_backEvent        = nullptr;
 		g_cleanupDoneEvent = nullptr;
 		if (backEvent) CloseHandle(backEvent);
+		if (suspendEvent) CloseHandle(suspendEvent);
+		if (resumeEvent) CloseHandle(resumeEvent);
+		if (resumedNotifyEvent) CloseHandle(resumedNotifyEvent);
+		if (exitRequestEvent) CloseHandle(exitRequestEvent);
 		if (cleanupDoneEvent) CloseHandle(cleanupDoneEvent);
 	}
 
 	SessionCleanupGuard(const SessionCleanupGuard&)            = delete;
 	SessionCleanupGuard& operator=(const SessionCleanupGuard&) = delete;
 	SessionCleanupGuard()                                      = default;
+};
+
+struct SingleInstanceGuard
+{
+	HANDLE mutex{};
+
+	~SingleInstanceGuard()
+	{
+		if (mutex) CloseHandle(mutex);
+	}
+	SingleInstanceGuard(const SingleInstanceGuard&)            = delete;
+	SingleInstanceGuard& operator=(const SingleInstanceGuard&) = delete;
+	SingleInstanceGuard()                                      = default;
 };
 
 std::wstring GetSiblingShellPath()
@@ -214,6 +278,38 @@ DWORD ParseTimeoutMs(int argc, char** argv)
 	}
 	return INFINITE;
 }
+
+bool HasQuitFlag(int argc, char** argv)
+{
+	for (int i = 1; i < argc; ++i)
+	{
+		if (std::string(argv[i]) == "--quit")
+			return true;
+	}
+	return false;
+}
+
+// SwitchDesktop can transiently fail while the shell process on the new
+// desktop is still pumping its first input events; the failure leaves
+// GetLastError at 0, so the only actionable signal is retry.
+bool SwitchDesktopWithRetry(HDESK target, const char* what)
+{
+	for (int attempt = 0; attempt < 5; ++attempt)
+	{
+		if (SwitchDesktop(target))
+			return true;
+		std::cerr << "[Underway] SwitchDesktop(" << what << ") attempt " << (attempt + 1)
+			<< " failed: " << GetLastError() << "\n";
+		Sleep(250);
+	}
+	return false;
+}
+
+HANDLE CreateAutoEvent(const wchar_t* name)
+{
+	HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, name);
+	return ev;
+}
 } // namespace
 
 int RunIsolatedShell(DWORD timeoutMs)
@@ -229,9 +325,11 @@ int RunIsolatedShell(DWORD timeoutMs)
 	// then reserve the shell panel strip for the duration of this one.
 	WorkAreaGuard::SelfHealLeakedArea();
 	WorkAreaGuard workArea;
+	int           panelPx = 32;
 	{
 		UINT dpi = GetDpiForSystem();
-		workArea.ReserveTopStrip(MulDiv(32, static_cast<int>(dpi ? dpi : 96), 96));
+		panelPx  = MulDiv(32, static_cast<int>(dpi ? dpi : 96), 96);
+		workArea.ApplyIsolatedArea(panelPx);
 	}
 
 	SessionCleanupGuard session;
@@ -244,15 +342,29 @@ int RunIsolatedShell(DWORD timeoutMs)
 		return -2;
 	}
 
-	session.backEvent = CreateEventW(nullptr, TRUE, FALSE, L"Local\\UnderwayBackEvent");
+	session.backEvent = CreateEventW(nullptr, TRUE, FALSE, underway::ipc::kBackEvent);
 	if (!session.backEvent)
 		return -3;
 	ResetEvent(session.backEvent);
 
+	session.suspendEvent       = CreateAutoEvent(underway::ipc::kSuspendEvent);
+	session.resumeEvent        = CreateAutoEvent(underway::ipc::kResumeEvent);
+	session.resumedNotifyEvent = CreateAutoEvent(underway::ipc::kResumedNotifyEvent);
+	session.exitRequestEvent   = CreateAutoEvent(underway::ipc::kExitRequestEvent);
+
+	if (!session.suspendEvent || !session.resumeEvent || !session.resumedNotifyEvent || !session.exitRequestEvent)
+		return -3;
 	session.cleanupDoneEvent     = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 	g_backEvent                  = session.backEvent;
 	g_cleanupDoneEvent           = session.cleanupDoneEvent;
 	session.ctrlHandlerInstalled = SetConsoleCtrlHandler(OnConsoleCtrl, TRUE) != FALSE;
+
+	// The host window must be created while this thread is still attached to
+	// the default desktop so its hotkey and tray live where the user can reach
+	// them once suspended.
+	DefaultDesktopHost host;
+	if (!host.Create(GetModuleHandleW(nullptr)))
+		std::cerr << "[Underway] Host window creation failed; suspend/resume hotkey and tray will be unavailable.\n";
 
 	session.job = CreateKillOnCloseJob();
 	// UNDERWAY_NO_IME=1 skips the Weasel/ctfmon IME bootstrap entirely. The
@@ -301,39 +413,233 @@ int RunIsolatedShell(DWORD timeoutMs)
 
 	{
 		DesktopSwitchGuard switchGuard(hOldDesktop);
-		// SwitchDesktop can transiently fail while the shell process on the
-		// new desktop is still pumping its first input events; the failure
-		// leaves GetLastError at 0, so the only actionable signal is retry.
-		bool switched = false;
-		for (int attempt = 0; attempt < 5 && !switched; ++attempt)
-		{
-			if (SwitchDesktop(session.newDesktop))
-			{
-				switched = true;
-				break;
-			}
-			std::cerr << "[Underway] SwitchDesktop attempt " << (attempt + 1) << " failed: " << GetLastError() << "\n";
-			if (WaitForSingleObject(session.shellProcess, 0) == WAIT_OBJECT_0)
-				break;
-			Sleep(250);
-		}
-		if (!switched)
+		if (!SwitchDesktopWithRetry(session.newDesktop, "IsolatedDesktop"))
 		{
 			std::cerr << "[Underway] SwitchDesktop(IsolatedDesktop) failed permanently.\n";
 			return -6;
 		}
 		switchGuard.switched = true;
 
-		HANDLE waitHandles[2] = {session.backEvent, session.shellProcess};
-		WaitForMultipleObjects(2, waitHandles, FALSE, timeoutMs);
+
+		// Force thread message-queue creation even if host window creation
+		// failed above, so MsgWaitForMultipleObjects always has a queue object.
+		{
+			MSG boot{};
+			PeekMessageW(&boot, nullptr, 0, 0, PM_NOREMOVE);
+		}
+		SessionStateMachine machine;
+		const ULONGLONG     deadline = timeoutMs == INFINITE ? 0 : GetTickCount64() + timeoutMs;
+		bool                terminate = false;
+
+		// Executes one state transition in the canonical action order:
+		//   1. disableDefaultHostControls   2. notifyShellExit
+		//   3. work area                    4. weasel
+		//   5. input-desktop switch         6. enableDefaultHostControls
+		//   7. notifyShellResumed           8. terminateSession
+		// A failed switch replaces the remainder of the transition with the
+		// machine's symmetric rollback, at most once per direction.
+		auto executeTransition = [&](const SessionTransition& t) -> int
+		{
+			// Returns 0 when nothing failed, 1 when switchToIsolated failed,
+			// 2 when switchToDefault failed during a suspend.
+			if (t.disableDefaultHostControls)
+				host.LeaveSuspendedUi();
+			if (t.notifyShellExit && session.exitRequestEvent)
+				SetEvent(session.exitRequestEvent);
+			if (t.applyWorkArea)
+				workArea.ApplyIsolatedArea(panelPx);
+			if (t.restoreWorkArea)
+				workArea.RestoreOriginalArea();
+			if (t.resumeWeasel)
+				session.weasel.ResumeOnIsolatedDesktop();
+			if (t.suspendWeasel)
+				session.weasel.SuspendToDefaultDesktop();
+
+			int failure = 0;
+			if (t.switchToIsolated && !SwitchDesktopWithRetry(session.newDesktop, "IsolatedDesktop"))
+				failure = 1;
+			if (!failure && t.switchToDefault && !SwitchDesktopWithRetry(hOldDesktop, "Default"))
+				failure = 2;
+
+			if (!failure)
+			{
+				if (t.enableDefaultHostControls)
+				{
+					host.EnterSuspendedUi();
+					wchar_t buf[128]{};
+					swprintf_s(buf, L"suspended: host hotkey=%d tray=%d",
+						host.HotkeyActive() ? 1 : 0, host.TrayVisible() ? 1 : 0);
+					LogLauncherDiag(buf);
+				}
+				if (t.notifyShellResumed && session.resumedNotifyEvent)
+				{
+					SetEvent(session.resumedNotifyEvent);
+					LogLauncherDiag(L"resumed: back on the isolated desktop");
+				}
+			}
+			return failure;
+		};
+
+		LogLauncherDiag(L"session loop started");
+		while (!terminate)
+		{
+			DWORD waitMs = INFINITE;
+			if (deadline)
+			{
+				const ULONGLONG now = GetTickCount64();
+				if (now >= deadline)
+					waitMs = 0;
+				else if (deadline - now < INFINITE)
+					waitMs = static_cast<DWORD>(deadline - now);
+			}
+
+			HANDLE waits[4] = {session.backEvent, session.suspendEvent, session.resumeEvent, session.shellProcess};
+			DWORD  w        = MsgWaitForMultipleObjects(4, waits, FALSE, waitMs, QS_ALLINPUT);
+
+			SessionEvent ev{};
+			bool         haveEvent = false;
+
+			if (w == WAIT_OBJECT_0)
+			{
+				ev = SessionEvent::QuitRequested;
+				haveEvent = true;
+				LogLauncherDiag(L"event QuitRequested (backEvent)");
+			}
+			else if (w == WAIT_OBJECT_0 + 1)
+			{
+				ev = SessionEvent::SuspendRequested;
+				haveEvent = true;
+				LogLauncherDiag(L"event SuspendRequested");
+			}
+			else if (w == WAIT_OBJECT_0 + 2)
+			{
+				ev = SessionEvent::ResumeRequested;
+				haveEvent = true;
+				LogLauncherDiag(L"event ResumeRequested");
+			}
+			else if (w == WAIT_OBJECT_0 + 3)
+			{
+				ev = SessionEvent::ShellExited;
+				haveEvent = true;
+				LogLauncherDiag(L"event ShellExited");
+			}
+			else if (w == WAIT_TIMEOUT)
+			{
+				ev = SessionEvent::TimeoutExpired;
+				haveEvent = true;
+				LogLauncherDiag(L"event TimeoutExpired");
+			}
+			else if (w == WAIT_OBJECT_0 + 4)
+			{
+				// Drain the queue so the host window procedure can latch its
+				// pending request, then translate the latch into a session event.
+				MSG msg{};
+				bool quitPosted = false;
+				while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+				{
+					if (msg.message == WM_QUIT)
+						quitPosted = true;
+					TranslateMessage(&msg);
+					DispatchMessageW(&msg);
+				}
+				HostRequest req = host.TakePendingRequest();
+				if (quitPosted || req == HostRequest::Quit)
+				{
+					ev = SessionEvent::QuitRequested;
+					haveEvent = true;
+					LogLauncherDiag(L"event QuitRequested (host window)");
+				}
+				else if (req == HostRequest::Resume)
+				{
+					ev = SessionEvent::ResumeRequested;
+					haveEvent = true;
+					LogLauncherDiag(L"event ResumeRequested (host window)");
+				}
+			}
+
+			if (!haveEvent)
+				continue;
+
+			SessionTransition t = machine.Apply(ev);
+			bool rollbackUsed[2] = {false, false};
+			for (;;)
+			{
+				int failure = executeTransition(t);
+				if (failure == 1 && !rollbackUsed[0])
+				{
+					// The input desktop never left the default one: rewind
+					// work area, Weasel and host controls back into the
+					// suspended arrangement and stay suspended.
+					rollbackUsed[0] = true;
+					std::cerr << "[Underway] Resume switch failed; rolling back to the suspended state.\n";
+					t = machine.RollbackResumeFailed();
+					if (!t.suspendWeasel && !t.restoreWorkArea && !t.enableDefaultHostControls)
+						break;
+					continue;
+				}
+				if (failure == 2 && !rollbackUsed[1] && machine.Mode() == SessionMode::SuspendedDefault)
+				{
+					// The suspend could not hand the display back: re-anchor
+					// the session on the isolated desktop and let the shell
+					// re-arm its suspend hotkey.
+					rollbackUsed[1] = true;
+					std::cerr << "[Underway] Suspend switch failed; staying on the isolated desktop.\n";
+					t = machine.RollbackSuspendFailed();
+					if (!t.applyWorkArea && !t.resumeWeasel && !t.notifyShellResumed)
+						break;
+					continue;
+				}
+				break;
+			}
+
+			if (machine.Mode() == SessionMode::Stopping)
+				terminate = true;
+		}
 		// switchGuard destructor switches back to hOldDesktop here before session unwinds
 	}
 
+	host.Destroy();
 	return 0;
 }
 
 int main(int argc, char** argv)
 {
-	DWORD timeoutMs = ParseTimeoutMs(argc, argv);
+	DWORD timeoutMs  = ParseTimeoutMs(argc, argv);
+	bool  quitFlag   = HasQuitFlag(argc, argv);
+
+	SingleInstanceGuard instance;
+	instance.mutex = CreateMutexW(nullptr, FALSE, underway::ipc::kSingleInstanceMutex);
+	if (instance.mutex && GetLastError() != ERROR_ALREADY_EXISTS && quitFlag)
+	{
+		std::cout << "[Underway] No session is running.\n";
+		return 0;
+	}
+	if (instance.mutex && GetLastError() == ERROR_ALREADY_EXISTS)
+	{
+		// A live session already owns this user session: forward the request
+		// instead of nesting a second isolated desktop.
+		if (quitFlag)
+		{
+			if (HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, underway::ipc::kBackEvent))
+			{
+				SetEvent(ev);
+				CloseHandle(ev);
+				std::cout << "[Underway] Quit request forwarded to the running session.\n";
+				return 0;
+			}
+			std::cerr << "[Underway] The running session does not accept quit requests.\n";
+			return 1;
+		}
+		if (HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, underway::ipc::kResumeEvent))
+		{
+			SetEvent(ev);
+			CloseHandle(ev);
+			std::cout << "[Underway] Session already running; returning to the isolated desktop.\n";
+			return 0;
+		}
+		std::cerr << "[Underway] Session already running but unreachable.\n";
+		return 1;
+	}
+
 	return RunIsolatedShell(timeoutMs);
 }

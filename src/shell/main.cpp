@@ -8,6 +8,7 @@
 #include <wincodec.h>
 #include <wrl/client.h>
 #include "../common/resource.h"
+#include "../common/session_ipc.hpp"
 #include <algorithm>
 #include <cwchar>
 #include <filesystem>
@@ -39,6 +40,10 @@ struct AppState
 	SpotlightWindow        spotlight;
 	DashWindow             dash;
 	HANDLE                 hBackEvent = nullptr;
+	HANDLE                 hSuspendEvent      = nullptr;
+	HANDLE                 hResumedEvent      = nullptr;
+	HANDLE                 hExitRequestEvent  = nullptr;
+	bool                   suspendHotkeyRegistered = false;
 	int                    hovered        = -1;
 	int                    wallpaperIndex = 0;
 	int                    wallpaperFrom  = 0;
@@ -106,6 +111,7 @@ struct ShellLayout
 	Rect activitiesPill;
 	Rect clockPill;
 	Rect searchPill;
+	Rect suspendPill;
 	Rect powerPill;
 };
 
@@ -123,6 +129,7 @@ static ShellLayout MakeLayout(float pixelWidth, float pixelHeight, float dpi)
 		auto row         = RowLayout::Inside(L.topBar, 6.f, 4.f);
 		L.activitiesPill = row.NextLeft(70.f);
 		L.powerPill      = row.NextRight(36.f, 4.f);
+		L.suspendPill    = row.NextRight(32.f, 4.f);
 		L.searchPill     = row.NextRight(32.f);
 		L.clockPill      = L.topBar.Center(168.f, 24.f);
 	}
@@ -143,6 +150,7 @@ static int HitTest(const ShellLayout& L, float x, float y)
 	if (L.activitiesPill.Contains(x, y)) return 101;
 	if (L.clockPill.Contains(x, y)) return 102;
 	if (L.searchPill.Contains(x, y)) return 103;
+	if (L.suspendPill.Contains(x, y)) return 104;
 	return -1;
 }
 
@@ -181,9 +189,79 @@ static bool SystemAnimationsEnabled()
 	return enabled != FALSE;
 }
 
+// --- suspend/resume session wiring -----------------------------------------
+//
+// The toggle hotkey table is shared across the whole window station, so the
+// shell registers the chord ONLY while it owns the isolated desktop and the
+// launcher registers it while suspended on the default desktop. The launcher
+// flips ownership through the IPC events opened in WM_CREATE; running the
+// shell standalone (plain debugging) leaves every handle null and the whole
+// pipeline degrades to no-ops.
+
+static constexpr int kHotkeySuspendId = 3;
+
+static void RegisterSuspendHotKey(HWND hwnd)
+{
+	if (!g_AppState || !g_AppState->hSuspendEvent || g_AppState->suspendHotkeyRegistered)
+		return;
+	g_AppState->suspendHotkeyRegistered =
+		RegisterHotKey(hwnd, kHotkeySuspendId, underway::ipc::kToggleModifiers, underway::ipc::kToggleVk) != FALSE;
+	if (!g_AppState->suspendHotkeyRegistered)
+		LogShellDiagnostic(L"suspend hotkey registration failed");
+}
+
+static void UnregisterSuspendHotKey(HWND hwnd)
+{
+	if (!g_AppState || !g_AppState->suspendHotkeyRegistered)
+		return;
+	UnregisterHotKey(hwnd, kHotkeySuspendId);
+	g_AppState->suspendHotkeyRegistered = false;
+}
+
+static void TriggerSuspend(HWND hwnd)
+{
+	if (!g_AppState || !g_AppState->hSuspendEvent)
+		return;
+	// Hide the overlay before the screenshot-worthy transition, then release
+	// the hotkey slot BEFORE signaling so the launcher can register the same
+	// chord on the default desktop without a collision window.
+	if (g_AppState->spotlight.IsVisible())
+		g_AppState->spotlight.Hide(false);
+	UnregisterSuspendHotKey(hwnd);
+	SetEvent(g_AppState->hSuspendEvent);
+}
+
+static void HandleResumedFromDefault(HWND hwnd)
+{
+	if (!g_AppState)
+		return;
+	RegisterSuspendHotKey(hwnd);
+	g_AppState->desktopShell.RefreshRunningWindows();
+	g_AppState->dash.OnWindowsChanged();
+	if (g_AppState->pinBottom && !GetForegroundWindow() && !g_AppState->spotlight.IsVisible())
+		SetForegroundWindow(hwnd);
+	InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// Non-blocking drain of the two shell-side session events. Called at the top
+// of every animated frame and after every idle wait so a resume or a graceful
+// exit request is never queued behind rendering work.
+static void PollSessionEvents(HWND hwnd)
+{
+	if (!g_AppState)
+		return;
+	if (g_AppState->hResumedEvent
+		&& WaitForSingleObject(g_AppState->hResumedEvent, 0) == WAIT_OBJECT_0)
+		HandleResumedFromDefault(hwnd);
+	if (g_AppState->hExitRequestEvent
+		&& WaitForSingleObject(g_AppState->hExitRequestEvent, 0) == WAIT_OBJECT_0)
+		PostMessageW(hwnd, WM_CLOSE, 0, 0);
+}
+
 struct FrameActions
 {
 	bool exitClicked     = false;
+	bool suspendClicked  = false;
 	bool switchWallpaper = false;
 	bool toggleSpotlight = false;
 };
@@ -263,6 +341,8 @@ static FrameActions RenderShellFrame(HWND hwnd)
 		}
 		if (PanelSearchButton(ui, layout.searchPill))
 			actions.toggleSpotlight = true;
+		if (PanelSuspendButton(ui, layout.suspendPill))
+			actions.suspendClicked = true;
 		if (PanelPowerButton(ui, layout.powerPill))
 			actions.exitClicked = true;
 
@@ -280,6 +360,7 @@ static void HandleFrameActions(HWND hwnd, const FrameActions& actions)
 {
 	if (!g_AppState) return;
 	if (actions.exitClicked) PostMessageW(hwnd, WM_CLOSE, 0, 0);
+	if (actions.suspendClicked) TriggerSuspend(hwnd);
 	if (actions.switchWallpaper) ToggleWallpaper(hwnd);
 	if (actions.toggleSpotlight) g_AppState->spotlight.Toggle();
 }
@@ -318,10 +399,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 			state->pinBottom      = cs && cs->lpCreateParams != nullptr;
 			state->wallpaperIndex = LoadWallpaperIndex();
 			state->wallpaperFrom  = state->wallpaperIndex;
-			state->hBackEvent     = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\UnderwayBackEvent");
+			state->hBackEvent        = OpenEventW(EVENT_MODIFY_STATE, FALSE, underway::ipc::kBackEvent);
+			state->hSuspendEvent     = OpenEventW(EVENT_MODIFY_STATE, FALSE, underway::ipc::kSuspendEvent);
+			state->hResumedEvent     = OpenEventW(SYNCHRONIZE, FALSE, underway::ipc::kResumedNotifyEvent);
+			state->hExitRequestEvent = OpenEventW(SYNCHRONIZE, FALSE, underway::ipc::kExitRequestEvent);
 			if (FAILED(state->d2d.InitIndependent(g_ForceD2D10)))
 			{
 				if (state->hBackEvent) CloseHandle(state->hBackEvent);
+				if (state->hSuspendEvent) CloseHandle(state->hSuspendEvent);
+				if (state->hResumedEvent) CloseHandle(state->hResumedEvent);
+				if (state->hExitRequestEvent) CloseHandle(state->hExitRequestEvent);
 				delete state;
 				return -1;
 			}
@@ -459,6 +546,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 		case WM_HOTKEY:
 			if (wParam == 1) SendMessageW(hwnd, WM_CLOSE, 0, 0);
 			else if (wParam == 2 && g_AppState) g_AppState->spotlight.Toggle();
+			else if (wParam == kHotkeySuspendId) TriggerSuspend(hwnd);
 			return 0;
 
 		case WM_CLOSE:
@@ -470,12 +558,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 			KillTimer(hwnd, 1);
 			UnregisterHotKey(hwnd, 1);
 			UnregisterHotKey(hwnd, 2);
+			UnregisterHotKey(hwnd, kHotkeySuspendId);
 			if (g_AppState)
 			{
 				g_AppState->dash.Destroy();
 				g_AppState->desktopShell.Shutdown();
 				g_AppState->spotlight.Destroy();
 				if (g_AppState->hBackEvent) CloseHandle(g_AppState->hBackEvent);
+				if (g_AppState->hSuspendEvent) CloseHandle(g_AppState->hSuspendEvent);
+				if (g_AppState->hResumedEvent) CloseHandle(g_AppState->hResumedEvent);
+				if (g_AppState->hExitRequestEvent) CloseHandle(g_AppState->hExitRequestEvent);
 				delete g_AppState;
 				g_AppState = nullptr;
 			}
@@ -809,7 +901,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 	}
 	RegisterHotKey(hwnd, 1, MOD_CONTROL | MOD_SHIFT | MOD_ALT | MOD_NOREPEAT, 'Q');
 	RegisterHotKey(hwnd, 2, MOD_ALT | MOD_NOREPEAT, VK_SPACE);
-
+	RegisterSuspendHotKey(hwnd);
 
 	for (;;)
 	{
@@ -819,6 +911,34 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 
 		if (!deskAnim && !spotAnim && !dashAnim)
 		{
+			// Idle: sleep inside a single kernel wait that wakes for window
+			// messages AND for the launcher telling us the input desktop is
+			// back (resume) or that the session is shutting down.
+			HANDLE waits[2] = {};
+			int    count    = 0;
+			if (g_AppState && g_AppState->hResumedEvent)     waits[count++] = g_AppState->hResumedEvent;
+			if (g_AppState && g_AppState->hExitRequestEvent) waits[count++] = g_AppState->hExitRequestEvent;
+
+			if (count > 0)
+			{
+				MsgWaitForMultipleObjects(static_cast<DWORD>(count), waits, FALSE, INFINITE, QS_ALLINPUT);
+				// Drain whatever combination of input and session events woke us.
+				MSG  msg{};
+				BOOL sawQuit = FALSE;
+				while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+				{
+					if (msg.message == WM_QUIT) sawQuit = TRUE;
+					TranslateMessage(&msg);
+					DispatchMessageW(&msg);
+				}
+				if (sawQuit) break;
+				if (!g_AppState) break;
+				PollSessionEvents(hwnd);
+				// A WM_CLOSE posted by the exit request is dispatched on the
+				// next pass through the loop's input branch.
+				continue;
+			}
+
 			MSG  msg{};
 			BOOL r = GetMessageW(&msg, nullptr, 0, 0);
 			if (r == 0 || r == -1) break;
@@ -826,6 +946,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 			DispatchMessageW(&msg);
 			continue;
 		}
+
+		// Animated: session events are polled once per frame so a resume or a
+		// graceful exit request never waits behind rendering work.
+		PollSessionEvents(hwnd);
 
 		MSG msg{};
 		while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))

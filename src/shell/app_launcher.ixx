@@ -151,7 +151,9 @@ LaunchResult LaunchAppWithDiagnostics(const std::wstring& exe, std::wstring_view
 	bool isAdmin        = IsUserAnAdmin() != FALSE;
 	if (HMODULE mod = LoadLibraryExW(finalExe.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE))
 	{
-		if (HRSRC res = FindResourceW(mod, MAKEINTRESOURCEW(1), RT_MANIFEST))
+		// MAKEINTRESOURCEW(24) spelled out: newer clang builds lose the -DUNICODE
+		// expansion of RT_MANIFEST inside module units, resolving it to LPSTR.
+		if (HRSRC res = FindResourceW(mod, MAKEINTRESOURCEW(1), MAKEINTRESOURCEW(24)))
 		{
 			if (HGLOBAL data = LoadResource(mod, res))
 			{
