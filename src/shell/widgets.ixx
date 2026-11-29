@@ -471,7 +471,7 @@ export bool DrawSpotlightSearchBar(UiContext& ui, Rect rect,
 export bool SpotlightResultRow(UiContext& ui, Rect rect, int rowIndex,
 	std::wstring_view iconPath, int iconIndex, std::wstring_view fallbackExe,
 	std::wstring_view title, std::wstring_view subtitle, std::wstring_view badge,
-	bool selected, bool isRunning)
+	bool selected, bool isRunning, bool useShellFileIcon = false, bool isDirectory = false)
 {
 	auto& d2d     = ui.d2d;
 	bool  hovered = ui.input.IsHovered(rect);
@@ -493,7 +493,6 @@ export bool SpotlightResultRow(UiContext& ui, Rect rect, int rowIndex,
 	if (useShellFileIcon)
 		iconDrawn = d2d.DrawFileIcon(iconBox, fallbackExe, isDirectory);
 	if (!iconDrawn && !d2d.DrawExeIcon(iconBox, iconPath, 1.f, iconIndex))
-	if (!d2d.DrawExeIcon(iconBox, iconPath, 1.f, iconIndex))
 	{
 		if (fallbackExe == iconPath || fallbackExe.empty() || !d2d.DrawExeIcon(iconBox, fallbackExe, 1.f, 0))
 		{

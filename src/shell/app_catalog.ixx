@@ -538,6 +538,8 @@ void AppCatalog::Launch(const AppItem& item)
 		return;
 	}
 	if (item.kind == AppSourceKind::RunningWindow && item.windowHwnd)
+	{
+		ActivateWindow(item.windowHwnd);
 		return;
 	}
 	if (item.useBestTerminal)

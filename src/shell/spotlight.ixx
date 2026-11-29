@@ -4,6 +4,7 @@ module;
 #include <dwmapi.h>
 #include <imm.h>
 #include <algorithm>
+#include <cstdint>
 #include <cwctype>
 #include <filesystem>
 #include <string>
@@ -21,6 +22,7 @@ import shell.ime;
 import shell.catalog;
 import shell.desktop;
 import shell.apps;
+import shell.file_search;
 
 export struct SpotlightRenderState
 {
@@ -181,6 +183,7 @@ private:
 	void    UpdateWindowBounds();
 	void    UpdateWindowBounds(float heightDip);
 	void    RefreshResults();
+	void    OnSearchResults(uint64_t gen);
 	void    MoveSelection(int delta);
 	void    LaunchResultAt(int index);
 	void    UpdateImeAnchor();
@@ -199,6 +202,11 @@ private:
 	ImeController                  ime_;
 	std::wstring                   searchQuery_;
 	std::vector<AppSearchResult>   results_;
+	WindowsSearchWorker            searchWorker_;
+	std::vector<AppSearchResult>   syncResults_;
+	uint64_t                       searchGen_{0};
+	bool                           pathMode_{false};
+	bool                           userNavigated_{false};
 	int                            selectedIndex_{0};
 	int                            scrollOffset_{0};
 	float                          scrollPosPx_{0.f};
@@ -247,6 +255,41 @@ void ForceForeground(HWND hwnd)
 		AttachThreadInput(curThread, fgThread, FALSE);
 	}
 }
+// Converts a file-search hit (path browse or index) into a result row. The
+// score only orders relative to other file rows when merged — sync catalog
+// results always outrank file hits.
+AppSearchResult FileEntryToResult(const FileSearchEntry& entry, int score)
+{
+	AppSearchResult r{};
+	r.item.kind     = entry.isDirectory ? AppSourceKind::Folder : AppSourceKind::File;
+	r.item.title    = entry.name;
+	r.item.exePath  = entry.fullPath;
+	r.item.subtitle = ShortenDisplayPath(entry.parentDir);
+	r.item.id       = (entry.isDirectory ? L"folder:" : L"file:") + entry.fullPath;
+	r.score         = score;
+	r.isRunning     = false;
+	return r;
+}
+
+// Reads CF_UNICODETEXT clipboard text with line breaks stripped (paths and
+// one-liners are the only sensible paste payloads in a search box).
+std::wstring ClipboardText()
+{
+	std::wstring out;
+	if (!OpenClipboard(nullptr)) return out;
+	if (HANDLE h = GetClipboardData(CF_UNICODETEXT))
+	{
+		if (const wchar_t* text = static_cast<const wchar_t*>(GlobalLock(h)))
+		{
+			for (const wchar_t* p = text; *p; ++p)
+				if (*p != L'\r' && *p != L'\n')
+					out += *p;
+			GlobalUnlock(h);
+		}
+	}
+	CloseClipboard();
+	return out;
+}
 } // namespace
 
 bool SpotlightWindow::Create(
@@ -281,6 +324,7 @@ bool SpotlightWindow::Create(
 
 void SpotlightWindow::Destroy()
 {
+	searchWorker_.Stop();
 	if (hwnd_)
 	{
 		DestroyWindow(hwnd_);
@@ -335,6 +379,10 @@ void SpotlightWindow::Show()
 void SpotlightWindow::Hide(bool restorePrevFocus)
 {
 	if (!hwnd_ || !visible_) return;
+	// Hiding invalidates every pending async batch: a fresh generation with
+	// an empty query cancels the in-flight search without posting results.
+	++searchGen_;
+	searchWorker_.Request(searchGen_, L"");
 	visible_ = false;
 	ime_.ClearPreedit();
 	input_.mouseDown = false;
@@ -648,6 +696,7 @@ LRESULT SpotlightWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 			DwmSetWindowAttribute(hwnd, kDwmwaUseImmersiveDarkMode, &dark, sizeof(dark));
 			DwmSetWindowAttribute(hwnd, kDwmwaWindowCornerPreference, &corner, sizeof(corner));
 			DwmSetWindowAttribute(hwnd, kDwmwaBorderColor, &border, sizeof(border));
+			searchWorker_.Start(hwnd);
 			return 0;
 		}
 
