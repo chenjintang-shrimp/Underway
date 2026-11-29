@@ -360,6 +360,24 @@ export constexpr float kSpotlightRowRadius    = 16.f;  // base_border_radius x 2
 export constexpr float kSpotlightTextOffset   = 58.f;  // text x origin inside entry (pad+inset+glass+gap)
 export constexpr float kSpotlightClearWidth   = 36.f;  // trailing clear-button hit zone
 
+// Width of the text region inside the spotlight capsule entry: the full
+// entry minus the horizontal inset (16x2), the leading glass slot (16+14)
+// and the trailing clear zone while typing (kSpotlightClearWidth-4).
+export float SpotlightEntryTextWidth(float entryWidth)
+{
+	return (std::max)(0.f, entryWidth - 32.f - 30.f - (kSpotlightClearWidth - 4.f));
+}
+
+// Horizontal scroll offset that keeps the caret-end of a long query visible.
+// Shared verbatim by the renderer (clipping shift) and the IME anchor math.
+export float SpotlightEntryScrollX(D2DContext& d2d, std::wstring_view query, std::wstring_view preedit, float innerWidth)
+{
+	constexpr float kFontSize = 16.f;
+	const float queryW   = d2d.MeasureTextWidth(query, kFontSize);
+	const float preeditW = d2d.MeasureTextWidth(preedit, kFontSize);
+	return (std::max)(0.f, queryW + preeditW + 4.f - innerWidth);
+}
+
 // GNOME .search-entry: capsule shell, symbolic glass leading, trailing clear
 // button while typing, blinking-free caret (system caret on Win32 is
 // application-drawn here). Returns true when the clear button was clicked.
@@ -416,6 +434,13 @@ export bool DrawSpotlightSearchBar(UiContext& ui, Rect rect,
 	}
 	else
 	{
+		// Long paths/queries scroll horizontally: the clip keeps ink inside
+		// the capsule text region, the translate chases the caret end. The
+		// scroll formula is shared verbatim with the IME anchor math.
+		const float scrollX = SpotlightEntryScrollX(d2d, query, preedit, inner.w);
+		auto clip      = d2d.PushClip(inner, false);
+		auto translate = scrollX > 0.f ? d2d.PushTranslate(-scrollX, 0.f) : ScopedTransform();
+
 		d2d.DrawLabel(inner, query, kFontSize, Gnome::kFg, 0.98f,
 			TextAlign::Left, FontWeight::Regular);
 		float queryW = d2d.MeasureTextWidth(query, kFontSize);
@@ -425,7 +450,7 @@ export bool DrawSpotlightSearchBar(UiContext& ui, Rect rect,
 		if (!preedit.empty() && comp.w > 0.f)
 		{
 			d2d.DrawLabel(comp, preedit, kFontSize, Gnome::kFg, 0.98f, TextAlign::Left, FontWeight::Regular);
-			float pw = (std::min)(comp.w, d2d.MeasureTextWidth(preedit, kFontSize));
+			float pw = (std::min)(comp.w + scrollX, d2d.MeasureTextWidth(preedit, kFontSize));
 			d2d.DrawLine(comp.x, textY + 11.f, comp.x + pw, textY + 11.f, Gnome::kAccent, 1.f, 1.5f);
 		}
 		else if (preedit.empty())
@@ -464,6 +489,10 @@ export bool SpotlightResultRow(UiContext& ui, Rect rect, int rowIndex,
 
 	Rect inner   = rect.Inset(12.f, 6.f);
 	Rect iconBox = inner.TakeLeft(32.f, 14.f).Center(32.f, 32.f);
+	bool iconDrawn = false;
+	if (useShellFileIcon)
+		iconDrawn = d2d.DrawFileIcon(iconBox, fallbackExe, isDirectory);
+	if (!iconDrawn && !d2d.DrawExeIcon(iconBox, iconPath, 1.f, iconIndex))
 	if (!d2d.DrawExeIcon(iconBox, iconPath, 1.f, iconIndex))
 	{
 		if (fallbackExe == iconPath || fallbackExe.empty() || !d2d.DrawExeIcon(iconBox, fallbackExe, 1.f, 0))

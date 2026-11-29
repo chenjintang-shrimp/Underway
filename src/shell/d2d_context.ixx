@@ -3,6 +3,9 @@
 //
 module;
 #include <Windows.h>
+#include <shellapi.h>
+#include <commctrl.h>
+#include <commoncontrols.h>
 #include <d2d1.h>
 #include <d2d1_1.h>
 #include <d3d11.h>
@@ -16,6 +19,8 @@ module;
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwctype>
+#include <filesystem>
 #include <numbers>
 #include <string>
 #include <string_view>
@@ -146,8 +151,8 @@ export struct D2DContext
 	void DrawPowerGlyph(float cx, float cy, float size, unsigned rgb, float alpha = 0.92f, float stroke = 1.7f);
 
 	bool DrawExeIcon(Rect rect, std::wstring_view exePath, float alpha = 1.f, int iconIndex = 0);
+	bool DrawFileIcon(Rect rect, std::wstring_view path, bool isDirectory, float alpha = 1.f);
 	bool DrawSvgWallpaperCover(Rect rect, UINT resourceId, float alpha = 1.f);
-
 	float MeasureTextWidth(std::wstring_view text, float fontSize, FontWeight weight = FontWeight::Regular);
 
 	// Tier 1 soft shadows (pure D2D 1.0 nine-slice). The mask bitmap carries
@@ -184,6 +189,11 @@ private:
 		Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
 		bool                                tried{false};
 	};
+	struct ShellIconEntry
+	{
+		int                                 sysIconIndex{-1};
+		Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
+	};
 	struct SvgWallpaperEntry
 	{
 		UINT                                id;
@@ -209,6 +219,7 @@ private:
 	std::vector<FormatEntry>       formats;
 	std::vector<IconEntry>         icons;
 	std::vector<SvgWallpaperEntry> svgWallpapers;
+	std::vector<ShellIconEntry>    shellIcons;
 	std::vector<GradientCacheEntry> gradientCache;
 	std::uint64_t                  gradientClock{0};
 	ShadowPatchCache               shadowCache;
@@ -234,6 +245,7 @@ private:
 	bool                  DrawShadowWithCache(Rect base, float radius, const ShadowSpec& spec);
 	IDWriteTextFormat*    Format(float size, FontWeight weight, TextAlign align);
 	ID2D1Bitmap*          IconBitmap(std::wstring_view exePath, int iconIndex = 0);
+	ID2D1Bitmap*          ShellFileIconBitmap(std::wstring_view path, bool isDirectory);
 	ID2D1Bitmap*          SvgWallpaperBitmap(UINT resourceId, float w, float h);
 	void                  DiscardTarget();
 };
@@ -863,6 +875,7 @@ void D2DContext::ReleaseDeviceResources()
 	solidBrush.Reset();
 	gradientCache.clear();
 	icons.clear();
+	shellIcons.clear();
 	svgWallpapers.clear();
 	shadowCache.Reset();
 	layerPool.clear();
@@ -1282,6 +1295,85 @@ ID2D1Bitmap* D2DContext::IconBitmap(std::wstring_view exePath, int iconIndex)
 	return result;
 }
 
+// File/folder icons via the system image list. Bitmaps are cached by system
+// icon index, so every file sharing a type icon reuses ONE bitmap — no
+// per-row VRAM allocation. .exe/.ico/.lnk hit the real file (embedded art);
+// documents and directories use attribute-only lookups so rendering never
+// pays per-file disk I/O for types that share a generic icon.
+ID2D1Bitmap* D2DContext::ShellFileIconBitmap(std::wstring_view path, bool isDirectory)
+{
+	if (!renderTarget || !wicFactory) return nullptr;
+
+	std::wstring pathCopy(path);
+	std::wstring lowerExt;
+	if (!isDirectory)
+	{
+		lowerExt = std::filesystem::path(pathCopy).extension().wstring();
+		for (auto& ch : lowerExt) ch = static_cast<wchar_t>(towlower(ch));
+	}
+
+	// Real-file lookup for types whose icon is embedded per-file.
+	bool realLookup = false;
+	if (!isDirectory && (lowerExt == L".exe" || lowerExt == L".ico" || lowerExt == L".lnk"))
+	{
+		DWORD attrs = GetFileAttributesW(pathCopy.c_str());
+		realLookup  = attrs != INVALID_FILE_ATTRIBUTES;
+	}
+
+	SHFILEINFOW sfi{};
+	UINT flags = SHGFI_SYSICONINDEX;
+	if (!realLookup)
+		flags |= SHGFI_USEFILEATTRIBUTES;
+	DWORD attrs = isDirectory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+	if (!SHGetFileInfoW(pathCopy.c_str(), attrs, &sfi, sizeof(sfi), flags))
+		return nullptr;
+
+	for (auto& entry : shellIcons)
+		if (entry.sysIconIndex == sfi.iIcon) return entry.bitmap.Get();
+
+	ShellIconEntry entry{};
+	entry.sysIconIndex = sfi.iIcon;
+
+	HICON hIcon = nullptr;
+	Microsoft::WRL::ComPtr<IImageList> imgList;
+	if (SUCCEEDED(SHGetImageList(SHIL_EXTRALARGE, IID_PPV_ARGS(&imgList))) && imgList)
+		imgList->GetIcon(sfi.iIcon, ILD_TRANSPARENT, &hIcon);
+
+	SHFILEINFOW sfiIcon{};
+	if (!hIcon)
+	{
+		UINT iconFlags = SHGFI_ICON | SHGFI_LARGEICON;
+		if (!realLookup) iconFlags |= SHGFI_USEFILEATTRIBUTES;
+		if (SHGetFileInfoW(pathCopy.c_str(), attrs, &sfiIcon, sizeof(sfiIcon), iconFlags))
+			hIcon = sfiIcon.hIcon;   // owned by us: DestroyIcon below either way
+	}
+
+	if (hIcon)
+	{
+		Microsoft::WRL::ComPtr<IWICBitmap> wicBmp;
+		if (SUCCEEDED(wicFactory->CreateBitmapFromHICON(hIcon, &wicBmp)))
+		{
+			Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+			if (SUCCEEDED(wicFactory->CreateFormatConverter(&converter)) &&
+				SUCCEEDED(converter->Initialize(
+					wicBmp.Get(),
+					GUID_WICPixelFormat32bppPBGRA,
+					WICBitmapDitherTypeNone,
+					nullptr,
+					0.f,
+					WICBitmapPaletteTypeCustom)))
+			{
+				renderTarget->CreateBitmapFromWicBitmap(converter.Get(), nullptr, entry.bitmap.GetAddressOf());
+			}
+		}
+		DestroyIcon(hIcon);
+	}
+
+	ID2D1Bitmap* result = entry.bitmap.Get();
+	shellIcons.push_back(std::move(entry));
+	return result;
+}
+
 ID2D1Bitmap* D2DContext::SvgWallpaperBitmap(UINT resourceId, float w, float h)
 {
 	if (!d2dFactory || !renderTarget || w <= 0.f || h <= 0.f) return nullptr;
@@ -1379,6 +1471,14 @@ void D2DContext::DrawPowerGlyph(float cx, float cy, float size, unsigned rgb, fl
 bool D2DContext::DrawExeIcon(Rect rect, std::wstring_view exePath, float alpha, int iconIndex)
 {
 	auto* bmp = IconBitmap(exePath, iconIndex);
+	if (!bmp || !renderTarget) return false;
+	renderTarget->DrawBitmap(bmp, rect, alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+	return true;
+}
+
+bool D2DContext::DrawFileIcon(Rect rect, std::wstring_view path, bool isDirectory, float alpha)
+{
+	auto* bmp = ShellFileIconBitmap(path, isDirectory);
 	if (!bmp || !renderTarget) return false;
 	renderTarget->DrawBitmap(bmp, rect, alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
 	return true;

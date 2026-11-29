@@ -12,6 +12,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -21,6 +23,7 @@ import shell.anim;
 import shell.shadow;
 import shell.catalog;
 import shell.dash_model;
+import shell.file_search;
 
 namespace
 {
@@ -539,6 +542,154 @@ void TestDashModel()
 	}
 }
 
+void TestFileSearchHelpers()
+{
+	// ---- IsPathQuery -------------------------------------------------------
+	CHECK(IsPathQuery(L"D:\\"));
+	CHECK(IsPathQuery(L"c:/temp"));
+	CHECK(IsPathQuery(L"D:"));
+	CHECK(IsPathQuery(L"~"));
+	CHECK(IsPathQuery(L"~\\Desktop"));
+	CHECK(!IsPathQuery(L"notepad"));
+	CHECK(!IsPathQuery(L"\\\\server\\share"));
+	CHECK(!IsPathQuery(L""));
+
+	// ---- ExpandUserPath ----------------------------------------------------
+	CHECK(ExpandUserPath(L"D:/Temp") == L"D:\\Temp");
+	{
+		wchar_t profile[32768]{};
+		DWORD n = GetEnvironmentVariableW(L"USERPROFILE", profile, static_cast<DWORD>(std::size(profile)));
+		CHECK(n > 0);
+		if (n > 0)
+		{
+			CHECK(ExpandUserPath(L"~") == std::wstring(profile));
+			CHECK(ExpandUserPath(L"~\\Desktop") == std::wstring(profile) + L"\\Desktop");
+			CHECK(ExpandUserPath(L"~/Desktop") == std::wstring(profile) + L"\\Desktop");
+		}
+	}
+
+	// ---- ExpandAssocCommand -------------------------------------------------
+	{
+		std::wstring exe, args;
+		CHECK(ExpandAssocCommand(L"\"C:\\Program Files\\VS Code\\Code.exe\" \"%1\"", L"D:\\doc.pdf", exe, args));
+		CHECK(exe == L"C:\\Program Files\\VS Code\\Code.exe");
+		CHECK(args == L"\"D:\\doc.pdf\"");
+
+		CHECK(ExpandAssocCommand(L"%SystemRoot%\\system32\\NOTEPAD.EXE %1", L"D:\\a.txt", exe, args));
+		CHECK(exe.find(L"SystemRoot") == std::wstring::npos);
+		CHECK(args == L"\"D:\\a.txt\"");
+
+		CHECK(ExpandAssocCommand(L"C:\\tools\\app.exe \"%L\" %*", L"D:\\b.txt", exe, args));
+		CHECK(args.find(L"%*") == std::wstring::npos);
+		CHECK(args.find(L"\"\"") == std::wstring::npos);
+		CHECK(args == L"\"D:\\b.txt\"");
+
+		CHECK(ExpandAssocCommand(L"C:\\tools\\viewer.exe", L"D:\\c.png", exe, args));
+		CHECK(exe == L"C:\\tools\\viewer.exe");
+		CHECK(args == L"\"D:\\c.png\"");
+
+		// Unquoted exe path containing spaces: corrected at the .exe boundary.
+		CHECK(ExpandAssocCommand(L"C:\\Program Files\\App Dir\\tool.exe %1", L"D:\\d.txt", exe, args));
+		CHECK(exe == L"C:\\Program Files\\App Dir\\tool.exe");
+		CHECK(args == L"\"D:\\d.txt\"");
+	}
+
+	// ---- ShortenDisplayPath -------------------------------------------------
+	{
+		wchar_t profile[32768]{};
+		DWORD n = GetEnvironmentVariableW(L"USERPROFILE", profile, static_cast<DWORD>(std::size(profile)));
+		if (n > 0)
+		{
+			std::wstring homePath = std::wstring(profile) + L"\\Documents";
+			std::wstring shortened = ShortenDisplayPath(homePath);
+			CHECK(shortened.starts_with(L"~"));
+		}
+		std::wstring longPath = L"D:\\alpha\\beta\\gamma\\delta\\epsilon\\zeta\\final_folder";
+		std::wstring shortened = ShortenDisplayPath(longPath, 46);
+		CHECK(shortened.size() <= 46);
+		CHECK(shortened.find(L"...\\") != std::wstring::npos);
+		CHECK(shortened.starts_with(L"D:\\"));
+		// Short paths pass through untouched.
+		CHECK(ShortenDisplayPath(L"C:\\Windows") == L"C:\\Windows");
+	}
+
+	// ---- QueryPathDirectory -------------------------------------------------
+	{
+		wchar_t tempBuf[32768]{};
+		DWORD n = GetEnvironmentVariableW(L"TEMP", tempBuf, static_cast<DWORD>(std::size(tempBuf)));
+		CHECK(n > 0);
+		if (n > 0)
+		{
+			std::error_code ec;
+			std::filesystem::path root = std::filesystem::path(tempBuf) / L"underway_fstest";
+			std::filesystem::remove_all(root, ec);
+			std::filesystem::create_directories(root / L"docs", ec);
+			std::filesystem::create_directories(root / L"docutils", ec);
+			{
+				std::ofstream(root / L"document.txt", std::ios::binary) << "x";
+				std::ofstream(root / L"reader.exe", std::ios::binary) << "x";
+				std::ofstream(root / L"doc_hidden.txt", std::ios::binary) << "x";
+				std::ofstream(root / L"unrelated.bin", std::ios::binary) << "x";
+			}
+			SetFileAttributesW((root / L"doc_hidden.txt").c_str(), FILE_ATTRIBUTE_HIDDEN);
+
+			// Empty filter lists everything directly under the base directory.
+			auto all = QueryPathDirectory(root.wstring() + L"\\", 32);
+			CHECK(all.size() == 6);
+
+			// Prefix filter: only doc* entries survive.
+			auto hits = QueryPathDirectory(root.wstring() + L"\\doc", 32);
+			CHECK(!hits.empty());
+			for (const auto& hit : hits)
+			{
+				std::wstring lowerName = hit.name;
+				for (auto& ch : lowerName) ch = static_cast<wchar_t>(towlower(ch));
+				CHECK(lowerName.starts_with(L"doc"));
+				CHECK(hit.parentDir == root.wstring());
+				CHECK(!hit.fromIndex);
+			}
+			// Directories must never trail behind same-scored files.
+			size_t firstFile = hits.size();
+			size_t lastDir   = 0;
+			for (size_t i = 0; i < hits.size(); ++i)
+			{
+				if (hits[i].isDirectory) lastDir = i;
+				else if (firstFile == hits.size()) firstFile = i;
+			}
+			CHECK(lastDir < firstFile);
+			// The hidden file must rank after its non-hidden prefix twin.
+			int hiddenIdx = -1, visibleIdx = -1;
+			for (size_t i = 0; i < hits.size(); ++i)
+			{
+				if (hits[i].name == L"doc_hidden.txt") hiddenIdx = static_cast<int>(i);
+				if (hits[i].name == L"document.txt")   visibleIdx = static_cast<int>(i);
+			}
+			CHECK(hiddenIdx >= 0 && visibleIdx >= 0);
+			CHECK(hiddenIdx > visibleIdx);
+			// Directory entries carry no extension; files lowercase theirs.
+			for (const auto& hit : hits)
+			{
+				if (hit.isDirectory) CHECK(hit.extension.empty());
+				else if (hit.name == L"document.txt") CHECK(hit.extension == L".txt");
+			}
+
+			// Nonexistent directory degrades to an empty list, no throw.
+			auto missing = QueryPathDirectory(root.wstring() + L"\\no_such_dir_xyz\\", 32);
+			CHECK(missing.empty());
+
+			std::filesystem::remove_all(root, ec);
+		}
+	}
+
+	// ---- BuildWindowsSearchSql ----------------------------------------------
+	{
+		std::wstring sql = BuildWindowsSearchSql(L"O'Reilly", 12);
+		CHECK(!sql.empty());
+		CHECK(sql.find(L"O''Reilly") != std::wstring::npos);
+		CHECK(sql.find(L"TOP 12") != std::wstring::npos);
+	}
+}
+
 int main()
 {
 	TestRect();
@@ -550,6 +701,7 @@ int main()
 	TestShadowMath();
 	TestElevationPresets();
 	TestDashModel();
+	TestFileSearchHelpers();
 
 	std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
 	if (g_failures == 0)

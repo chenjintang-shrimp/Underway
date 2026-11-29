@@ -3,6 +3,9 @@ module;
 #include <shellapi.h>
 #include <TlHelp32.h>
 #include <ShlObj_core.h>
+#include <ShlObj.h>
+#include <shlwapi.h>
+#include <wrl/client.h>
 #include <cwctype>
 #include <filesystem>
 #include <fstream>
@@ -11,7 +14,8 @@ module;
 #include <vector>
 
 export module shell.apps;
-
+export import shell.log;
+import shell.file_search;
 export struct LaunchResult
 {
 	bool launched{false};
@@ -22,10 +26,16 @@ export struct LaunchResult
 export std::wstring ResolveSystemBinary(std::wstring_view name);
 export std::wstring ResolveBestTerminal();
 export LaunchResult LaunchAppWithDiagnostics(const std::wstring& exe, std::wstring_view args = {}, DWORD probeMs = 0, const std::wstring& workingDir = {});
-export LaunchResult LaunchConhostApp(const std::wstring& consoleExe);
-export LaunchResult LaunchTerminal();
+export LaunchResult LaunchConhostApp(const std::wstring& consoleExe, const std::wstring& workingDir = {});
+export LaunchResult LaunchTerminal(const std::wstring& workingDir = {});
 export bool         ActivateWindow(HWND hwnd);
-export void         LogShellDiagnostic(std::wstring_view message);
+
+// Opens a file or folder on the CURRENT desktop: directories through a local
+// explorer.exe CreateProcess, .lnk through IShellLinkW resolution, documents
+// through their registry association — all parented by CreateProcess so the
+// window never escapes to the default desktop. openInTerminal instead starts
+// the terminal with the folder (or the file's parent) as working directory.
+export LaunchResult LaunchFileOrFolderOnDesktop(const std::wstring& path, bool openInTerminal = false);
 
 module :private;
 
@@ -50,23 +60,17 @@ static void Log(const LaunchResult& result)
 		<< L" path=" << result.resolvedPath << L" launched=" << result.launched << L" error=" << result.win32Error << L" exit=" << result.earlyExitCode << L'\n';
 }
 
-void LogShellDiagnostic(std::wstring_view message)
-{
-	wchar_t local[32768]{};
-	DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, static_cast<DWORD>(std::size(local)));
-	if (!n || n >= std::size(local)) return;
-	std::error_code ec;
-	auto dir = std::filesystem::path(local) / L"Underway";
-	std::filesystem::create_directories(dir, ec);
-	std::wofstream file(dir / L"shell.log", std::ios::app);
-	SYSTEMTIME t{}; GetLocalTime(&t);
-	file << t.wYear << L'-' << t.wMonth << L'-' << t.wDay << L' ' << t.wHour << L':' << t.wMinute << L':' << t.wSecond
-		<< L" diag " << message << L'\n';
-}
 
 std::wstring ResolveSystemBinary(std::wstring_view name)
 {
 	wchar_t dir[MAX_PATH]{}; UINT n = GetSystemDirectoryW(dir, MAX_PATH);
+	return n && n < MAX_PATH ? (std::filesystem::path(dir) / name).wstring() : std::wstring(name);
+}
+
+// explorer.exe lives in the Windows root directory, not System32.
+static std::wstring ResolveWindowsBinary(std::wstring_view name)
+{
+	wchar_t dir[MAX_PATH]{}; UINT n = GetWindowsDirectoryW(dir, MAX_PATH);
 	return n && n < MAX_PATH ? (std::filesystem::path(dir) / name).wstring() : std::wstring(name);
 }
 
@@ -234,15 +238,15 @@ bool ActivateWindow(HWND hwnd)
 	return SetForegroundWindow(hwnd) != FALSE;
 }
 
-LaunchResult LaunchConhostApp(const std::wstring& consoleExe)
+LaunchResult LaunchConhostApp(const std::wstring& consoleExe, const std::wstring& workingDir)
 {
 	// Invoking conhost.exe explicitly bypasses Windows 11 Default Terminal (wt.exe) delegation
 	std::wstring conhost = ResolveSystemBinary(L"conhost.exe");
 	std::wstring args    = L"\"" + consoleExe + L"\"";
-	return LaunchAppWithDiagnostics(conhost, args, 0);
+	return LaunchAppWithDiagnostics(conhost, args, 0, workingDir);
 }
 
-LaunchResult LaunchTerminal()
+LaunchResult LaunchTerminal(const std::wstring& workingDir)
 {
 	LaunchResult result;
 	for (const auto& path : TerminalCandidates())
@@ -250,10 +254,117 @@ LaunchResult LaunchTerminal()
 		std::wstring lower = path;
 		for (auto& ch : lower) ch = static_cast<wchar_t>(towlower(ch));
 		if (lower.ends_with(L"\\cmd.exe") || lower.ends_with(L"\\powershell.exe"))
-			result = LaunchConhostApp(path);
+			result = LaunchConhostApp(path, workingDir);
 		else
-			result = LaunchAppWithDiagnostics(path, {}, 400);
+			result = LaunchAppWithDiagnostics(path, {}, 400, workingDir);
 		if (result.launched) break;
+	}
+	return result;
+}
+
+LaunchResult LaunchFileOrFolderOnDesktop(const std::wstring& path, bool openInTerminal)
+{
+	LaunchResult result;
+	result.resolvedPath = path;
+	if (path.empty()) return result;
+
+	std::error_code ec;
+	std::filesystem::path fsPath(path);
+	const bool isDir = std::filesystem::is_directory(fsPath, ec);
+	ec.clear();
+	const std::wstring parentDir = fsPath.parent_path().wstring();
+
+	if (openInTerminal)
+	{
+		return LaunchTerminal(isDir ? path : parentDir);
+	}
+
+	std::wstring lowerExt = fsPath.extension().wstring();
+	for (auto& ch : lowerExt) ch = static_cast<wchar_t>(towlower(ch));
+
+	// 1. Directories: a path argument forces explorer.exe to open a LOCAL
+	//    folder window on the creating thread's desktop instead of forwarding
+	//    to the default-desktop shell singleton.
+	if (isDir)
+		return LaunchAppWithDiagnostics(ResolveWindowsBinary(L"explorer.exe"), L"\"" + path + L"\"");
+
+	// 2. Shortcuts: resolve through IShellLinkW so the REAL target goes
+	//    through the CreateProcess path with desktop inheritance.
+	if (lowerExt == L".lnk")
+	{
+		Microsoft::WRL::ComPtr<IShellLinkW> shellLink;
+		Microsoft::WRL::ComPtr<IPersistFile> persistFile;
+		if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&shellLink))) &&
+			SUCCEEDED(shellLink.As(&persistFile)) &&
+			SUCCEEDED(persistFile->Load(path.c_str(), STGM_READ)))
+		{
+			wchar_t target[32768]{};
+			if (SUCCEEDED(shellLink->GetPath(target, static_cast<int>(std::size(target)), nullptr, SLGP_RAWPATH)) && target[0])
+			{
+				wchar_t argsBuf[4096]{};
+				wchar_t workBuf[4096]{};
+				shellLink->GetArguments(argsBuf, static_cast<int>(std::size(argsBuf)));
+				shellLink->GetWorkingDirectory(workBuf, static_cast<int>(std::size(workBuf)));
+
+				auto expand = [](const wchar_t* src) -> std::wstring {
+					if (!src[0]) return {};
+					DWORD needed = ExpandEnvironmentStringsW(src, nullptr, 0);
+					if (!needed) return src;
+					std::wstring dst(needed, L'\0');
+					ExpandEnvironmentStringsW(src, dst.data(), needed);
+					if (!dst.empty() && dst.back() == L'\0') dst.pop_back();
+					return dst;
+				};
+
+				std::wstring targetExe = expand(target);
+				std::wstring linkArgs  = expand(argsBuf);
+				std::wstring linkWork  = expand(workBuf);
+				if (!targetExe.empty())
+					return LaunchAppWithDiagnostics(targetExe, linkArgs, 0, linkWork);
+			}
+		}
+		LogShellDiagnostic(L"lnk resolution failed: " + path);
+		return result;
+	}
+
+	// 3. Directly executable types.
+	if (lowerExt == L".exe" || lowerExt == L".com" || lowerExt == L".bat" ||
+		lowerExt == L".cmd" || lowerExt == L".msc")
+	{
+		return LaunchAppWithDiagnostics(path, {}, 0, parentDir);
+	}
+
+	// 4. Documents: the registry association command template expanded into
+	//    a concrete exe + command line, still CreateProcess-parented.
+	if (!lowerExt.empty())
+	{
+		wchar_t cmdBuf[2048]{};
+		DWORD   cch = static_cast<DWORD>(std::size(cmdBuf));
+		if (SUCCEEDED(AssocQueryStringW(ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_COMMAND,
+				lowerExt.c_str(), L"open", cmdBuf, &cch)))
+		{
+			std::wstring exe, args;
+			if (ExpandAssocCommand(cmdBuf, path, exe, args) && std::filesystem::exists(exe, ec))
+				return LaunchAppWithDiagnostics(exe, args, 0, parentDir);
+		}
+	}
+
+	// Last resort: shell association fallback. Documented to land the child
+	// on the wrong (default) desktop in some topologies — logged so failures
+	// are diagnosable, but strictly better than not opening at all.
+	SHELLEXECUTEINFOW sei{sizeof(sei)};
+	sei.lpVerb  = L"open";
+	sei.lpFile  = path.c_str();
+	sei.nShow   = SW_SHOWNORMAL;
+	if (ShellExecuteExW(&sei))
+	{
+		result.launched = true;
+		LogShellDiagnostic(L"shellexec fallback used for document: " + path);
+	}
+	else
+	{
+		result.win32Error = GetLastError();
+		LogShellDiagnostic(L"open failed entirely for: " + path);
 	}
 	return result;
 }

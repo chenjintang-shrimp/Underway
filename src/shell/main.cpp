@@ -554,19 +554,51 @@ static int RunSelfTest(bool hoverDash, bool spotlightMode)
 				if (state.d2d.BeginFrame(nullptr))
 				{
 					UiContext            ui{state.d2d, state.anim, state.input};
-					// UNDERWAY_SELFTEST_STATE=mid renders a synthetic mid-animation
-					// frame (typed query, scrolled list, appear=0.6) so the layer-
-					// composited entrance path is pixel-verified offline too.
-					const bool midAnim = GetEnvironmentVariableW(L"UNDERWAY_SELFTEST_STATE", nullptr, 0) != 0;
-					const auto queryResults = midAnim ? state.catalog.Query(L"note", {}, 7) : results;
-					SpotlightRenderState rs{
-						midAnim ? std::wstring_view(L"note") : std::wstring_view(L""),
-						L"",
-						queryResults,
-						midAnim ? 2 : 0,
-						0,
-						midAnim ? 30.f : 0.f,
-						midAnim ? 0.6f : 1.f};
+				// UNDERWAY_SELFTEST_STATE=mid renders a synthetic mid-animation
+				// frame (typed query, scrolled list, appear=0.6) so the layer-
+				// composited entrance path is pixel-verified offline too.
+				// UNDERWAY_SELFTEST_STATE=files appends a real folder row and a
+				// real file row: native SHGetFileInfo icons, folded subtitles
+				// and the Folder/extension badges become pixel-verifiable.
+				wchar_t stateBuf[32]{};
+				DWORD stateLen = GetEnvironmentVariableW(L"UNDERWAY_SELFTEST_STATE", stateBuf, 32);
+				const std::wstring_view selftestState(stateBuf, stateLen < 32 ? stateLen : 0);
+				const bool midAnim   = !selftestState.empty() && selftestState != L"files";
+				const bool filesMode = selftestState == L"files";
+				auto queryResults = midAnim ? state.catalog.Query(L"note", {}, 7) : results;
+				if (filesMode)
+				{
+					// Inserted at the HEAD: the render caps at 7 visible rows,
+					// so trailing additions would fall outside the viewport.
+					std::vector<AppSearchResult> fileRows;
+					AppItem folder{};
+					folder.kind     = AppSourceKind::Folder;
+					folder.title    = L"Windows";
+					folder.exePath  = L"C:\\Windows";
+					folder.subtitle = L"C:\\";
+					folder.id       = L"folder:C:\\Windows";
+					fileRows.push_back({std::move(folder), 1, false});
+
+					AppItem file{};
+					file.kind     = AppSourceKind::File;
+					file.title    = L"notepad.exe";
+					file.exePath  = L"C:\\Windows\\notepad.exe";
+					file.subtitle = L"C:\\Windows";
+					file.id       = L"file:C:\\Windows\\notepad.exe";
+					fileRows.push_back({std::move(file), 1, false});
+
+					queryResults.insert(queryResults.begin(),
+						std::make_move_iterator(fileRows.begin()),
+						std::make_move_iterator(fileRows.end()));
+				}
+				SpotlightRenderState rs{
+					midAnim ? std::wstring_view(L"note") : std::wstring_view(L""),
+					L"",
+					queryResults,
+					midAnim ? 2 : 0,
+					0,
+					midAnim ? 30.f : 0.f,
+					midAnim ? 0.6f : 1.f};
 					RenderSpotlightContents(ui, Rect::FromSize(static_cast<float>(kW), static_cast<float>(kH)), rs, false);
 					state.d2d.EndFrame();
 				}

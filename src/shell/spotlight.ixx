@@ -4,6 +4,7 @@ module;
 #include <dwmapi.h>
 #include <imm.h>
 #include <algorithm>
+#include <cwctype>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -19,6 +20,7 @@ import shell.ui;
 import shell.ime;
 import shell.catalog;
 import shell.desktop;
+import shell.apps;
 
 export struct SpotlightRenderState
 {
@@ -106,18 +108,35 @@ export int RenderSpotlightContents(
 				const auto& match = s.results[static_cast<size_t>(idx)];
 				const auto& item  = match.item;
 
-				std::wstring subtitle = std::filesystem::path(item.exePath).filename().wstring();
+				// File/folder rows carry their own folded parent path as the
+				// subtitle; app rows fall back to the exe filename as before.
+				std::wstring subtitle = item.subtitle.empty()
+					? std::filesystem::path(item.exePath).filename().wstring()
+					: item.subtitle;
 				std::wstring badge;
 				if (item.kind == AppSourceKind::RunningWindow)
 					badge = L"Window";
 				else if (item.kind == AppSourceKind::Custom)
 					badge = L"Custom";
+				else if (item.kind == AppSourceKind::Folder)
+					badge = L"Folder";
+				else if (item.kind == AppSourceKind::File)
+				{
+					// Uppercased extension without the dot (PDF/MD/CPP);
+					// extensionless or overlong names read as a plain FILE.
+					std::wstring ext = std::filesystem::path(item.exePath).extension().wstring();
+					if (!ext.empty() && ext[0] == L'.') ext.erase(ext.begin());
+					for (auto& ch : ext) ch = static_cast<wchar_t>(std::towupper(ch));
+					badge = (!ext.empty() && ext.size() <= 6) ? ext : L"File";
+				}
 
+				const bool fileKind = item.kind == AppSourceKind::File || item.kind == AppSourceKind::Folder;
 				if (SpotlightResultRow(
 					ui, rowRect, idx,
 					item.EffectiveIconPath(), item.iconIndex, item.exePath,
 					item.title, subtitle, badge,
-					idx == s.selectedIndex, match.isRunning))
+					idx == s.selectedIndex, match.isRunning,
+					fileKind, item.kind == AppSourceKind::Folder))
 				{
 					clickedIndex = idx;
 				}
@@ -372,9 +391,39 @@ void SpotlightWindow::UpdateWindowBounds()
 void SpotlightWindow::RefreshResults()
 {
 	if (!catalog_) return;
-	const std::vector<RunningWindowInfo> emptyWins;
-	const auto& wins = desktopShell_ ? desktopShell_->RunningWindows() : emptyWins;
-	results_         = catalog_->Query(searchQuery_, wins, 40);
+	userNavigated_ = false;
+	++searchGen_;
+	pathMode_ = IsPathQuery(searchQuery_);
+
+	if (pathMode_)
+	{
+		// Path browse is fully synchronous: directory enumeration is cheap
+		// (scan-capped) and the async index knows nothing about partial paths.
+		searchWorker_.Request(searchGen_, L"");
+		syncResults_.clear();
+		results_.clear();
+		auto entries = QueryPathDirectory(searchQuery_, 40);
+		int score = 400;
+		for (const auto& entry : entries)
+			results_.push_back(FileEntryToResult(entry, score--));
+	}
+	else
+	{
+		const std::vector<RunningWindowInfo> emptyWins;
+		const auto& wins = desktopShell_ ? desktopShell_->RunningWindows() : emptyWins;
+		syncResults_ = catalog_->Query(searchQuery_, wins, 40);
+		results_     = syncResults_;
+
+		// Queries of 2+ trimmed characters fire the async index search; the
+		// debounced worker merges results back through WM_APP_SEARCH_RESULTS.
+		size_t first = searchQuery_.find_first_not_of(L" \t");
+		size_t len   = first == std::wstring::npos ? 0 : searchQuery_.size() - first;
+		if (len >= 2)
+			searchWorker_.Request(searchGen_, searchQuery_);
+		else
+			searchWorker_.Request(searchGen_, L"");
+	}
+
 	selectedIndex_   = results_.empty() ? -1 : 0;
 	scrollOffset_    = 0;
 	// A new result set invalidates any previous scroll position instantly —
@@ -382,6 +431,65 @@ void SpotlightWindow::RefreshResults()
 	// part of the same jelly bounce. RestartTween snaps both target and value.
 	anim_.RestartTween(ScrollId(), 0.f);
 	scrollPosPx_ = 0.f;
+}
+
+void SpotlightWindow::OnSearchResults(uint64_t gen)
+{
+	if (gen != searchGen_ || !visible_ || pathMode_) return;
+	std::vector<FileSearchEntry> fileHits;
+	if (!searchWorker_.TakeResults(searchGen_, fileHits))
+		return;
+
+	// Preserve the user's keyboard-driven selection across the rebuild:
+	// re-find the row by its stable path identity after merging.
+	std::wstring selectedId;
+	if (userNavigated_ && selectedIndex_ >= 0 && selectedIndex_ < static_cast<int>(results_.size()))
+		selectedId = results_[static_cast<size_t>(selectedIndex_)].item.exePath;
+
+	// File hits append below the sync catalog results, deduplicated by path
+	// (case-insensitive): an exe the catalog already offers must not appear
+	// twice just because the index also knows it.
+	int score = 1;
+	for (const auto& r : syncResults_)
+		score = (std::min)(score, r.score - 1);
+
+	results_ = syncResults_;
+	for (const auto& hit : fileHits)
+	{
+		bool dup = false;
+		for (const auto& r : syncResults_)
+		{
+			if (!r.item.exePath.empty() &&
+				_wcsicmp(r.item.exePath.c_str(), hit.fullPath.c_str()) == 0)
+			{
+				dup = true;
+				break;
+			}
+		}
+		if (!dup)
+			results_.push_back(FileEntryToResult(hit, score));
+	}
+
+	if (userNavigated_ && !selectedId.empty())
+	{
+		for (size_t i = 0; i < results_.size(); ++i)
+		{
+			if (_wcsicmp(results_[i].item.exePath.c_str(), selectedId.c_str()) == 0)
+			{
+				selectedIndex_ = static_cast<int>(i);
+				break;
+			}
+		}
+		if (!results_.empty())
+			selectedIndex_ = (std::clamp)(selectedIndex_, 0, static_cast<int>(results_.size()) - 1);
+	}
+	else
+	{
+		selectedIndex_ = results_.empty() ? -1 : 0;
+	}
+
+	UpdateWindowBounds();
+	InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void SpotlightWindow::MoveSelection(int delta)
@@ -411,12 +519,18 @@ void SpotlightWindow::LaunchResultAt(int index)
 void SpotlightWindow::UpdateImeAnchor()
 {
 	if (!hwnd_) return;
-	constexpr float kFontSize = 16.f;
 	// entry-relative caret origin: exported entry constant minus the card padding
 	constexpr float kTextOffset = kSpotlightTextOffset - kSpotlightPadX;
+	// The text region scrolls horizontally when the query outgrows it; the
+	// caret/IME anchor must ride the SAME offset as the rendered pixels. The
+	// formula lives in shell.ui so renderer and anchor can never drift apart.
+	const float innerWidth = SpotlightEntryTextWidth(SearchBarDip().w);
+	const float scrollX    = SpotlightEntryScrollX(d2d_, searchQuery_, ime_.preedit, innerWidth);
+	constexpr float kFontSize = 16.f;
 	float caret = kTextOffset
 		+ d2d_.MeasureTextWidth(searchQuery_, kFontSize)
-		+ d2d_.MeasureTextWidth(ime_.preedit, kFontSize);
+		+ d2d_.MeasureTextWidth(ime_.preedit, kFontSize)
+		- scrollX;
 	ime_.UpdateAnchor(hwnd_, SearchBarDip(), caret, 22.f);
 }
 
@@ -588,6 +702,9 @@ LRESULT SpotlightWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 				float offset = kTextOffset
 					+ d2d_.MeasureTextWidth(searchQuery_, kFontSize)
 					+ d2d_.MeasureTextWidth(prefix, kFontSize);
+				// Composition-window anchor rides the same horizontal scroll
+				// as the rendered text region.
+				offset -= SpotlightEntryScrollX(d2d_, searchQuery_, ime_.preedit, SpotlightEntryTextWidth(SearchBarDip().w));
 				if (ime_.HandleCharPositionRequest(hwnd, lParam, SearchBarDip(), offset, 22.f))
 					return TRUE;
 			}
@@ -602,14 +719,47 @@ LRESULT SpotlightWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 			switch (wParam)
 			{
 				case VK_UP:
+					userNavigated_ = true;
 					MoveSelection(-1);
 					return 0;
 				case VK_DOWN:
+					userNavigated_ = true;
 					MoveSelection(1);
 					return 0;
+				case VK_TAB:
+					// Descend into the selected folder: replace the query with
+					// the folder path so RefreshResults enumerates its children.
+					if (pathMode_ && selectedIndex_ >= 0 &&
+						selectedIndex_ < static_cast<int>(results_.size()))
+					{
+						const auto& item = results_[static_cast<size_t>(selectedIndex_)].item;
+						if (item.kind == AppSourceKind::Folder)
+						{
+							searchQuery_ = item.exePath;
+							if (!searchQuery_.ends_with(L"\\"))
+								searchQuery_ += L'\\';
+							RefreshResults();
+							UpdateImeAnchor();
+							InvalidateRect(hwnd, nullptr, FALSE);
+						}
+					}
+					return 0;
 				case VK_RETURN:
+				{
+					const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+					if (shift && selectedIndex_ >= 0 && selectedIndex_ < static_cast<int>(results_.size()))
+					{
+						const auto& item = results_[static_cast<size_t>(selectedIndex_)].item;
+						if (item.kind == AppSourceKind::File || item.kind == AppSourceKind::Folder)
+						{
+							Hide(false);
+							LaunchFileOrFolderOnDesktop(item.exePath, true);
+							return 0;
+						}
+					}
 					LaunchResultAt(selectedIndex_);
 					return 0;
+				}
 				case VK_ESCAPE:
 					if (!searchQuery_.empty())
 					{
@@ -640,7 +790,22 @@ LRESULT SpotlightWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 					InvalidateRect(hwnd, nullptr, FALSE);
 				}
 			}
-			else if (ch >= 32 && searchQuery_.size() < 64)
+			else if (ch == 22)
+			{
+				// Ctrl+V: paste paths/text stripped of line breaks, capped at
+				// the input limit. Clipboard failures stay silent by design.
+				std::wstring pasted = ClipboardText();
+				if (!pasted.empty())
+				{
+					searchQuery_ += pasted;
+					if (searchQuery_.size() > 260)
+						searchQuery_.resize(260);
+					RefreshResults();
+					UpdateImeAnchor();
+					InvalidateRect(hwnd, nullptr, FALSE);
+				}
+			}
+			else if (ch >= 32 && searchQuery_.size() < 260)
 			{
 				searchQuery_.push_back(ch);
 				RefreshResults();
@@ -737,6 +902,10 @@ LRESULT SpotlightWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 			EndPaint(hwnd, &ps);
 			return 0;
 		}
+
+		case WM_APP_SEARCH_RESULTS:
+			OnSearchResults(static_cast<uint64_t>(wParam));
+			return 0;
 
 		default:
 			return DefWindowProcW(hwnd, msg, wParam, lParam);

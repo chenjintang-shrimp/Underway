@@ -26,6 +26,8 @@ export enum class AppSourceKind
 	StartMenu,
 	Custom,
 	RunningWindow,
+	File,
+	Folder,
 };
 
 export struct RunningWindowInfo
@@ -53,6 +55,7 @@ export struct AppItem
 	bool          useConhost{false};
 	bool          useBestTerminal{false};
 	bool          pinnedToDash{false};
+	std::wstring  subtitle;           // secondary line, only File/Folder results fill it
 
 	std::wstring_view EffectiveIconPath() const
 	{
@@ -529,9 +532,12 @@ std::vector<AppSearchResult> AppCatalog::Query(
 
 void AppCatalog::Launch(const AppItem& item)
 {
-	if (item.kind == AppSourceKind::RunningWindow && item.windowHwnd)
+	if (item.kind == AppSourceKind::File || item.kind == AppSourceKind::Folder)
 	{
-		ActivateWindow(item.windowHwnd);
+		LaunchFileOrFolderOnDesktop(item.exePath, false);
+		return;
+	}
+	if (item.kind == AppSourceKind::RunningWindow && item.windowHwnd)
 		return;
 	}
 	if (item.useBestTerminal)
