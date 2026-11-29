@@ -255,7 +255,12 @@ int RunIsolatedShell(DWORD timeoutMs)
 	session.ctrlHandlerInstalled = SetConsoleCtrlHandler(OnConsoleCtrl, TRUE) != FALSE;
 
 	session.job = CreateKillOnCloseJob();
-	session.weasel.StartOnDesktop(L"WinSta0\\IsolatedDesktop", session.job);
+	// UNDERWAY_NO_IME=1 skips the Weasel/ctfmon IME bootstrap entirely. The
+	// TSF registration path can block for 15+ seconds in a broken state and
+	// starve SwitchDesktop, so experiments that do not exercise text input
+	// should prefer the skip.
+	if (GetEnvironmentVariableW(L"UNDERWAY_NO_IME", nullptr, 0) == 0)
+		session.weasel.StartOnDesktop(L"WinSta0\\IsolatedDesktop", session.job);
 
 	std::wstring cmdLine       = L"\"" + shellPath + L"\" --wallpaper";
 	wchar_t      desktopName[] = L"WinSta0\\IsolatedDesktop";
@@ -296,9 +301,25 @@ int RunIsolatedShell(DWORD timeoutMs)
 
 	{
 		DesktopSwitchGuard switchGuard(hOldDesktop);
-		if (!SwitchDesktop(session.newDesktop))
+		// SwitchDesktop can transiently fail while the shell process on the
+		// new desktop is still pumping its first input events; the failure
+		// leaves GetLastError at 0, so the only actionable signal is retry.
+		bool switched = false;
+		for (int attempt = 0; attempt < 5 && !switched; ++attempt)
 		{
-		std::cerr << "[Underway] SwitchDesktop(IsolatedDesktop) failed: " << GetLastError() << "\n";
+			if (SwitchDesktop(session.newDesktop))
+			{
+				switched = true;
+				break;
+			}
+			std::cerr << "[Underway] SwitchDesktop attempt " << (attempt + 1) << " failed: " << GetLastError() << "\n";
+			if (WaitForSingleObject(session.shellProcess, 0) == WAIT_OBJECT_0)
+				break;
+			Sleep(250);
+		}
+		if (!switched)
+		{
+			std::cerr << "[Underway] SwitchDesktop(IsolatedDesktop) failed permanently.\n";
 			return -6;
 		}
 		switchGuard.switched = true;

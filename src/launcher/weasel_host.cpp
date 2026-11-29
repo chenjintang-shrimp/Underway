@@ -65,7 +65,15 @@ bool RunSetupCommand(const std::wstring& setupExe, const wchar_t* args)
 	DWORD wait = WaitForSingleObject(proc, 15000);
 	DWORD exitCode = 1;
 	if (wait == WAIT_OBJECT_0) GetExitCodeProcess(proc, &exitCode);
-	else std::wcerr << L"[Weasel] Setup command timed out: " << args << L"\n";
+	else
+	{
+		// A timed-out setup process is abandoned mid-registration in a state
+		// we can no longer reason about; every leaked instance keeps hanging
+		// the next registration attempt, so reap it instead of waiting on
+		// the timeout again next launch.
+		std::wcerr << L"[Weasel] Setup command timed out: " << args << L"\n";
+		TerminateProcess(proc, 1);
+	}
 	CloseHandle(proc);
 	return wait == WAIT_OBJECT_0 && exitCode == 0;
 }
