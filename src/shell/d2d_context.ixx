@@ -7,6 +7,7 @@ module;
 #include <d2d1_1.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include <dcomp.h>
 #include <dwrite.h>
 #include <wincodec.h>
 #include <wrl/client.h>
@@ -63,15 +64,35 @@ export struct D2DContext
 	Microsoft::WRL::ComPtr<ID2D1Bitmap1>        targetBitmap;
 	Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> hwndTarget;
 
+	// --- transparent-surface device objects (independent #dash window) ---
+	// Composition path (D2D 1.1): the swapchain is premultiplied-alpha and
+	// bound to a DirectComposition visual rooted at the window. Layered
+	// fallback (pure D2D 1.0): an ID2D1DCRenderTarget drawing into a 32bpp
+	// top-down DIB section, pushed to the window with UpdateLayeredWindow.
+	Microsoft::WRL::ComPtr<IDCompositionDevice>   dcompDevice;
+	Microsoft::WRL::ComPtr<IDCompositionTarget>   dcompTarget;
+	Microsoft::WRL::ComPtr<IDCompositionVisual>   dcompVisual;
+	Microsoft::WRL::ComPtr<ID2D1DCRenderTarget>   dcTarget;
+	HDC                                           dibDC{nullptr};
+	HBITMAP                                       dibBitmap{nullptr};
+	HBITMAP                                       dibOldBitmap{nullptr};
+	void*                                         dibBits{nullptr};
+	UINT                                          dibWidth{0};
+	UINT                                          dibHeight{0};
+
 	UINT64 epoch{1};
 	float  currentDpi{96.f};
 	bool   forceD2D10{false};
 	bool   externalTarget{false};
+	// Opt-in transparent surface mode: HWNDs created with WS_EX_NOREDIRECTIONBITMAP
+	// (composition) or WS_EX_LAYERED (D2D 1.0 fallback) show per-pixel alpha.
+	bool   transparentSurface{false};
+	bool   usingLayeredDc{false};
 	// True while the hardware VSync swapchain path is active; false in the
 	// pure D2D 1.0 Hwnd fallback (used by main.cpp for DwmFlush frame pacing).
 	bool   usingSwapChain{false};
 
-	HRESULT InitIndependent(bool preferD2D10 = false);
+	HRESULT InitIndependent(bool preferD2D10 = false, bool transparent = false);
 	HRESULT EnsureTarget(HWND hwnd);
 	void    AdoptExternalTarget(ID2D1RenderTarget* rt);
 	void    Resize(UINT width, UINT height);
@@ -201,6 +222,8 @@ private:
 
 	HRESULT               BindSwapChainTarget(HWND hwnd);
 	HRESULT               CreateHwndFallback(HWND hwnd);
+	HRESULT               CreateLayeredDcTarget(HWND hwnd);
+	void                  ReleaseLayeredDcResources();
 	void                  ReleaseDeviceResources();
 	ID2D1SolidColorBrush* SolidBrush(const Color& c);
 	ID2D1Brush*           ResolveBrush(const Paint& paint, Rect bounds);
@@ -454,10 +477,10 @@ static std::vector<D2D1_GRADIENT_STOP> NormalizeStops(const std::vector<Gradient
 		out.push_back({s.offset, static_cast<D2D1_COLOR_F>(s.color)});
 	return out;
 }
-
-HRESULT D2DContext::InitIndependent(bool preferD2D10)
+HRESULT D2DContext::InitIndependent(bool preferD2D10, bool transparent)
 {
-	forceD2D10 = preferD2D10;
+	forceD2D10         = preferD2D10;
+	transparentSurface = transparent;
 
 	if (!preferD2D10)
 	{
@@ -584,11 +607,16 @@ HRESULT D2DContext::EnsureTarget(HWND hwnd)
 {
 	if (externalTarget) return renderTarget ? S_OK : E_UNEXPECTED;
 	if (usingSwapChain && swapChain && d2dContext && targetBitmap) return S_OK;
-	if (!usingSwapChain && hwndTarget && renderTarget) return S_OK;
-	if (!d2dFactory) return E_UNEXPECTED;
+	if (usingLayeredDc && dcTarget && renderTarget) return S_OK;
+	if (!usingSwapChain && !usingLayeredDc && hwndTarget && renderTarget) return S_OK;
 
 	boundHwnd = hwnd;
 	renderTarget.Reset();
+	// Pure D2D 1.0 transparent fallback never enters the swapchain chain at
+	// all: a DC render target over a 32bpp DIB is the whole device story.
+	if (forceD2D10 && transparentSurface)
+		return CreateLayeredDcTarget(hwnd);
+
 
 	if (!forceD2D10 && d2dFactory1)
 	{
@@ -656,9 +684,41 @@ HRESULT D2DContext::EnsureTarget(HWND hwnd)
 							desc.BufferCount        = 2;
 							desc.Scaling            = DXGI_SCALING_STRETCH;
 							desc.SwapEffect         = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-							desc.AlphaMode          = DXGI_ALPHA_MODE_IGNORE;
+							desc.AlphaMode          = transparentSurface ? DXGI_ALPHA_MODE_PREMULTIPLIED : DXGI_ALPHA_MODE_IGNORE;
 
-							if (SUCCEEDED(dxgiFactory->CreateSwapChainForHwnd(d3dDevice.Get(), hwnd, &desc, nullptr, nullptr, swapChain.GetAddressOf())))
+							if (transparentSurface)
+							{
+								// DirectComposition path: the premultiplied swapchain is
+								// bound to a visual rooted at the window instead of being
+								// presented to it, so DWM composes per-pixel alpha.
+								bool dcompReady =
+									SUCCEEDED(DCompositionCreateDevice(
+										dxgiDevice.Get(),
+										__uuidof(IDCompositionDevice),
+										reinterpret_cast<void**>(dcompDevice.GetAddressOf()))) &&
+									SUCCEEDED(dcompDevice->CreateTargetForHwnd(hwnd, TRUE, dcompTarget.GetAddressOf())) &&
+									SUCCEEDED(dcompDevice->CreateVisual(dcompVisual.GetAddressOf()));
+
+								if (dcompReady && SUCCEEDED(dxgiFactory->CreateSwapChainForComposition(
+									d3dDevice.Get(), &desc, nullptr, swapChain.GetAddressOf())))
+								{
+									if (SUCCEEDED(dcompVisual->SetContent(swapChain.Get())) &&
+										SUCCEEDED(dcompTarget->SetRoot(dcompVisual.Get())) &&
+										SUCCEEDED(dcompDevice->Commit()) &&
+										SUCCEEDED(BindSwapChainTarget(hwnd)))
+									{
+										swapchainReady = true;
+									}
+								}
+
+								if (!swapchainReady)
+								{
+									dcompVisual.Reset();
+									dcompTarget.Reset();
+									dcompDevice.Reset();
+								}
+							}
+							else if (SUCCEEDED(dxgiFactory->CreateSwapChainForHwnd(d3dDevice.Get(), hwnd, &desc, nullptr, nullptr, swapChain.GetAddressOf())))
 							{
 								dxgiFactory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
 								swapchainReady = SUCCEEDED(BindSwapChainTarget(hwnd));
@@ -676,12 +736,104 @@ HRESULT D2DContext::EnsureTarget(HWND hwnd)
 		if (d2dContext) d2dContext->SetTarget(nullptr);
 		targetBitmap.Reset();
 		swapChain.Reset();
+		dcompVisual.Reset();
+		dcompTarget.Reset();
+		dcompDevice.Reset();
 		d2dContext.Reset();
 		d2dDevice.Reset();
 		d3dDevice.Reset();
 	}
 
+	// Transparent-surface mode must never silently degrade into an opaque
+	// HWND target: when the composition path failed, the correct fallback
+	// is the D2D 1.0 layered-DC renderer, not the classic HWND one.
+	if (transparentSurface)
+		return CreateLayeredDcTarget(hwnd);
+
 	return CreateHwndFallback(hwnd);
+}
+
+HRESULT D2DContext::CreateLayeredDcTarget(HWND hwnd)
+{
+	if (!d2dFactory) return E_UNEXPECTED;
+
+	ReleaseLayeredDcResources();
+
+	RECT rc{};
+	GetClientRect(hwnd, &rc);
+	UINT w = static_cast<UINT>((std::max)(1L, rc.right - rc.left));
+	UINT h = static_cast<UINT>((std::max)(1L, rc.bottom - rc.top));
+
+	float dpi = static_cast<float>(GetDpiForWindow(hwnd));
+	currentDpi = dpi;
+
+	HDC screenDC = GetDC(nullptr);
+	if (!screenDC) return E_UNEXPECTED;
+	dibDC = CreateCompatibleDC(screenDC);
+	ReleaseDC(nullptr, screenDC);
+	if (!dibDC) return E_UNEXPECTED;
+
+	// 32bpp BI_RGB memory layout is little-endian BGRA — exactly what
+	// DXGI_FORMAT_B8G8R8A8_UNORM expects. Negative height: top-down rows.
+	BITMAPINFO bmi{};
+	bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+	bmi.bmiHeader.biWidth       = static_cast<LONG>(w);
+	bmi.bmiHeader.biHeight      = -static_cast<LONG>(h);
+	bmi.bmiHeader.biPlanes      = 1;
+	bmi.bmiHeader.biBitCount    = 32;
+	bmi.bmiHeader.biCompression = BI_RGB;
+
+	dibBitmap = CreateDIBSection(dibDC, &bmi, DIB_RGB_COLORS, &dibBits, nullptr, 0);
+	if (!dibBitmap || !dibBits)
+	{
+		ReleaseLayeredDcResources();
+		return E_UNEXPECTED;
+	}
+	dibOldBitmap = static_cast<HBITMAP>(SelectObject(dibDC, dibBitmap));
+	dibWidth     = w;
+	dibHeight    = h;
+
+	// ID2D1DCRenderTarget is a first-class D2D 1.0 citizen; every drawing
+	// primitive in this context stays inside the 1.0 contract. Unlike the
+	// HWND factory this one takes the properties by pointer.
+	D2D1_RENDER_TARGET_PROPERTIES dcProps = D2D1::RenderTargetProperties(
+		D2D1_RENDER_TARGET_TYPE_DEFAULT,
+		D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+		dpi, dpi);
+	HRESULT hr = d2dFactory->CreateDCRenderTarget(&dcProps, dcTarget.GetAddressOf());
+	if (FAILED(hr))
+	{
+		ReleaseLayeredDcResources();
+		return hr;
+	}
+
+	dcTarget->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+	renderTarget   = dcTarget;
+	usingLayeredDc = true;
+	usingSwapChain = false;
+	return S_OK;
+}
+
+void D2DContext::ReleaseLayeredDcResources()
+{
+	dcTarget.Reset();
+	if (dibDC && dibBitmap && dibOldBitmap)
+		SelectObject(dibDC, dibOldBitmap);
+	dibOldBitmap = nullptr;
+	if (dibBitmap)
+	{
+		DeleteObject(dibBitmap);
+		dibBitmap = nullptr;
+	}
+	if (dibDC)
+	{
+		DeleteDC(dibDC);
+		dibDC = nullptr;
+	}
+	dibBits   = nullptr;
+	dibWidth  = 0;
+	dibHeight = 0;
+	usingLayeredDc = false;
 }
 
 void D2DContext::AdoptExternalTarget(ID2D1RenderTarget* rt)
@@ -690,10 +842,14 @@ void D2DContext::AdoptExternalTarget(ID2D1RenderTarget* rt)
 	if (d2dContext) d2dContext->SetTarget(nullptr);
 	targetBitmap.Reset();
 	swapChain.Reset();
+	dcompVisual.Reset();
+	dcompTarget.Reset();
+	dcompDevice.Reset();
 	d2dContext.Reset();
 	d2dDevice.Reset();
 	d3dDevice.Reset();
 	hwndTarget.Reset();
+	ReleaseLayeredDcResources();
 
 	renderTarget    = rt;
 	externalTarget  = rt != nullptr;
@@ -719,10 +875,14 @@ void D2DContext::DiscardTarget()
 	if (d2dContext) d2dContext->SetTarget(nullptr);
 	targetBitmap.Reset();
 	swapChain.Reset();
+	dcompVisual.Reset();
+	dcompTarget.Reset();
+	dcompDevice.Reset();
 	d2dContext.Reset();
 	d2dDevice.Reset();
 	d3dDevice.Reset();
 	hwndTarget.Reset();
+	ReleaseLayeredDcResources();
 	renderTarget.Reset();
 	usingSwapChain = false;
 	++epoch;
@@ -732,10 +892,17 @@ void D2DContext::Resize(UINT width, UINT height)
 {
 	if (externalTarget || width == 0 || height == 0) return;
 
-	if (hwndTarget && !usingSwapChain)
+	if (hwndTarget && !usingSwapChain && !usingLayeredDc)
 	{
 		if (FAILED(hwndTarget->Resize(D2D1::SizeU(width, height))))
 			DiscardTarget();
+		return;
+	}
+	if (usingLayeredDc)
+	{
+		// The DIB section itself owns the backing store; recreate everything
+		// at the new size on the next frame (resize is one-shot for the dash).
+		DiscardTarget();
 		return;
 	}
 	if (!swapChain || !d2dContext) return;
@@ -758,8 +925,8 @@ void D2DContext::SetDpi(float dpi)
 	currentDpi = dpi;
 	if (d2dContext && usingSwapChain)
 		d2dContext->SetDpi(dpi, dpi);
-	else if (hwndTarget)
-		// The D2D 1.0 HWND target freezes its DPI at creation; recreate it.
+	else if (hwndTarget || usingLayeredDc)
+		// The D2D 1.0 HWND/DC targets freeze their DPI at creation; recreate.
 		DiscardTarget();
 }
 
@@ -767,6 +934,16 @@ bool D2DContext::BeginFrame(HWND hwnd)
 {
 	if (!externalTarget && FAILED(EnsureTarget(hwnd))) return false;
 	if (!renderTarget) return false;
+	if (usingLayeredDc && dcTarget)
+	{
+		// The DIB is reused across frames: clear it explicitly, then hand the
+		// memory DC to Direct2D for this frame's command stream.
+		if (dibBits && dibWidth && dibHeight)
+			std::memset(dibBits, 0, static_cast<size_t>(dibWidth) * dibHeight * 4);
+		RECT rc{};
+		GetClientRect(hwnd ? hwnd : boundHwnd, &rc);
+		if (FAILED(dcTarget->BindDC(dibDC, &rc))) return false;
+	}
 	renderTarget->BeginDraw();
 	return true;
 }
@@ -787,7 +964,27 @@ void D2DContext::EndFrame()
 		// SyncInterval = 1 enforces hardware VSync via DXGI Flip Model
 		hr = swapChain->Present(1, 0);
 		if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
+		{
 			DiscardTarget();
+			return;
+		}
+		if (transparentSurface && dcompDevice)
+			dcompDevice->Commit();
+		return;
+	}
+
+	if (usingLayeredDc && dcTarget && boundHwnd && dibBits)
+	{
+		// Push the premultiplied BGRA frame into the layered window. The
+		// window position itself is driven by SetWindowPos (slide animation),
+		// so the ULW destination point is left untouched.
+		SIZE  size{static_cast<LONG>(dibWidth), static_cast<LONG>(dibHeight)};
+		POINT srcPt{0, 0};
+		BLENDFUNCTION blend{};
+		blend.BlendOp             = AC_SRC_OVER;
+		blend.SourceConstantAlpha = 255;
+		blend.AlphaFormat         = AC_SRC_ALPHA;
+		UpdateLayeredWindow(boundHwnd, nullptr, nullptr, &size, dibDC, &srcPt, 0, &blend, ULW_ALPHA);
 	}
 }
 

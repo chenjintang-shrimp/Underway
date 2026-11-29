@@ -25,6 +25,7 @@ import shell.apps;
 import shell.catalog;
 import shell.desktop;
 import shell.spotlight;
+import shell.dash;
 
 struct AppState
 {
@@ -35,6 +36,7 @@ struct AppState
 	AppCatalog             catalog;
 	DesktopShellController desktopShell;
 	SpotlightWindow        spotlight;
+	DashWindow             dash;
 	HANDLE                 hBackEvent = nullptr;
 	int                    hovered        = -1;
 	int                    wallpaperIndex = 0;
@@ -104,21 +106,16 @@ struct ShellLayout
 	Rect clockPill;
 	Rect searchPill;
 	Rect powerPill;
-
-	// #dash bottom dock
-	Rect              dashBg;
-	std::vector<Rect> dashApps;
-	Rect              dashSep;
-	Rect              dashPower;
 };
 
-static ShellLayout MakeLayout(float pixelWidth, float pixelHeight, float dpi, size_t dashCount)
+static ShellLayout MakeLayout(float pixelWidth, float pixelHeight, float dpi)
 {
 	float scale = 96.f / (dpi > 0.f ? dpi : 96.f);
 	ShellLayout L{};
 	L.screen = Rect::FromSize(pixelWidth * scale, pixelHeight * scale);
 
-	// 1. GNOME #panel: 32px full-width black top bar
+	// GNOME #panel: 32px full-width black top bar. The #dash dock is no
+	// longer part of this surface: it lives in its own transparent window.
 	Rect work = L.screen;
 	L.topBar  = work.TakeTop(32.f);
 	{
@@ -128,35 +125,15 @@ static ShellLayout MakeLayout(float pixelWidth, float pixelHeight, float dpi, si
 		L.searchPill     = row.NextRight(32.f);
 		L.clockPill      = L.topBar.Center(168.f, 24.f);
 	}
-
-	// 2. GNOME #dash: centered flat matte pill at bottom (4 core pinned apps + power)
-	constexpr float kDashTile = 56.f;
-	constexpr float kDashGap  = 8.f;
-	constexpr float kDashPadX = 12.f;
-	constexpr float kDashSepW = 10.f;
-	const float tileCount = static_cast<float>(dashCount + 1);
-	const float gapCount  = static_cast<float>(dashCount);
-	float dashW = kDashPadX * 2.f + kDashTile * tileCount + kDashGap * gapCount + kDashSepW + 4.f;
-	Rect  dashZone = work.TakeBottom(96.f);
-	L.dashBg = dashZone.Center((std::min)(dashW, work.w - 32.f), 72.f);
-	{
-		auto row = RowLayout::Inside(L.dashBg, kDashPadX, 8.f);
-		L.dashApps.reserve(dashCount);
-		for (size_t i = 0; i < dashCount; ++i)
-			L.dashApps.push_back(row.NextLeft(kDashTile, kDashGap));
-		Rect sepSlot = row.NextLeft(kDashSepW, 4.f);
-		L.dashSep    = sepSlot.Center(1.5f, 40.f);
-		L.dashPower  = row.NextLeft(kDashTile);
-	}
 	return L;
 }
 
-static ShellLayout MakeLayout(HWND hwnd, size_t dashCount)
+static ShellLayout MakeLayout(HWND hwnd)
 {
 	RECT client{};
 	GetClientRect(hwnd, &client);
 	return MakeLayout(static_cast<float>(client.right), static_cast<float>(client.bottom),
-		static_cast<float>(GetDpiForWindow(hwnd)), dashCount);
+		static_cast<float>(GetDpiForWindow(hwnd)));
 }
 
 static int HitTest(const ShellLayout& L, float x, float y)
@@ -165,9 +142,6 @@ static int HitTest(const ShellLayout& L, float x, float y)
 	if (L.activitiesPill.Contains(x, y)) return 101;
 	if (L.clockPill.Contains(x, y)) return 102;
 	if (L.searchPill.Contains(x, y)) return 103;
-	if (L.dashPower.Contains(x, y)) return 200;
-	for (size_t i = 0; i < L.dashApps.size(); ++i)
-		if (L.dashApps[i].Contains(x, y)) return 210 + static_cast<int>(i);
 	return -1;
 }
 
@@ -178,7 +152,7 @@ static void UpdateMouse(HWND hwnd, LPARAM lParam)
 	state.input.mouseX = static_cast<float>(GET_X_LPARAM(lParam)) * scale;
 	state.input.mouseY = static_cast<float>(GET_Y_LPARAM(lParam)) * scale;
 
-	auto layout  = MakeLayout(hwnd, state.catalog.DashItems().size());
+	auto layout  = MakeLayout(hwnd);
 	int  hovered = HitTest(layout, state.input.mouseX, state.input.mouseY);
 	if (hovered != state.hovered)
 	{
@@ -211,16 +185,14 @@ struct FrameActions
 	bool exitClicked     = false;
 	bool switchWallpaper = false;
 	bool toggleSpotlight = false;
-	int  dashLaunchIndex = -1;
 };
 
 static FrameActions RenderShellFrame(HWND hwnd)
 {
 	FrameActions actions{};
-	auto&        state     = *g_AppState;
-	auto&        d2d       = state.d2d;
-	auto&        input     = state.input;
-	const auto&  dashItems = state.catalog.DashItems();
+	auto&        state = *g_AppState;
+	auto&        d2d   = state.d2d;
+	auto&        input = state.input;
 
 	const float dt = state.clock.Tick();
 	state.anim.BeginFrame(dt);
@@ -238,8 +210,7 @@ static FrameActions RenderShellFrame(HWND hwnd)
 		auto layout = MakeLayout(
 			static_cast<float>(rc.right - rc.left),
 			static_cast<float>(rc.bottom - rc.top),
-			frameDpi,
-			dashItems.size());
+			frameDpi);
 		UiContext ui{d2d, state.anim, input};
 
 		// 1. Embedded SVG desktop wallpaper + gradient scrim
@@ -294,19 +265,6 @@ static FrameActions RenderShellFrame(HWND hwnd)
 		if (PanelPowerButton(ui, layout.powerPill))
 			actions.exitClicked = true;
 
-		// 3. #dash floating pill (core pinned apps + running dots)
-		DrawDashSurface(ui, layout.dashBg);
-		for (size_t i = 0; i < dashItems.size() && i < layout.dashApps.size(); ++i)
-		{
-			const auto& item      = dashItems[i];
-			const bool  isRunning = state.desktopShell.IsExeRunning(item.exePath);
-			if (DashAppIcon(ui, layout.dashApps[i], static_cast<int>(i), item.EffectiveIconPath(), item.title, isRunning))
-				actions.dashLaunchIndex = static_cast<int>(i);
-		}
-		d2d.FillRect(layout.dashSep, 0xFFFFFF, 0.16f);
-		if (DashPowerButton(ui, layout.dashPower))
-			actions.exitClicked = true;
-
 		UINT64 epoch = d2d.epoch;
 		d2d.EndFrame();
 		if (hwnd && epoch != d2d.epoch) InvalidateRect(hwnd, nullptr, FALSE);
@@ -323,18 +281,15 @@ static void HandleFrameActions(HWND hwnd, const FrameActions& actions)
 	if (actions.exitClicked) PostMessageW(hwnd, WM_CLOSE, 0, 0);
 	if (actions.switchWallpaper) ToggleWallpaper(hwnd);
 	if (actions.toggleSpotlight) g_AppState->spotlight.Toggle();
-	if (actions.dashLaunchIndex >= 0)
-	{
-		const auto& dash = g_AppState->catalog.DashItems();
-		if (static_cast<size_t>(actions.dashLaunchIndex) < dash.size())
-			AppCatalog::Launch(dash[static_cast<size_t>(actions.dashLaunchIndex)]);
-	}
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
 	if (g_AppState && g_AppState->desktopShell.HandleMessage(msg, wParam, lParam))
 	{
+		// Shell hook events and the coalesced WinEvent notification both land
+		// here: the window list is fresh again, so re-evaluate Intellihide.
+		g_AppState->dash.OnWindowsChanged();
 		if (g_AppState->pinBottom && !GetForegroundWindow() && !g_AppState->spotlight.IsVisible())
 			SetForegroundWindow(hwnd);
 		InvalidateRect(hwnd, nullptr, FALSE);
@@ -516,6 +471,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 			UnregisterHotKey(hwnd, 2);
 			if (g_AppState)
 			{
+				g_AppState->dash.Destroy();
 				g_AppState->desktopShell.Shutdown();
 				g_AppState->spotlight.Destroy();
 				if (g_AppState->hBackEvent) CloseHandle(g_AppState->hBackEvent);
@@ -573,7 +529,7 @@ static int RunSelfTest(bool hoverDash, bool spotlightMode)
 			return 10;
 		g_AppState = &state;
 
-		Microsoft::WRL::ComPtr<IWICBitmap>       wicBitmap;
+		Microsoft::WRL::ComPtr<IWICBitmap>        wicBitmap;
 		Microsoft::WRL::ComPtr<ID2D1RenderTarget> wicTarget;
 		HRESULT hr = state.d2d.wicFactory->CreateBitmap(kW, kH,
 			GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnDemand, wicBitmap.GetAddressOf());
@@ -619,16 +575,51 @@ static int RunSelfTest(bool hoverDash, bool spotlightMode)
 			}
 			else if (hoverDash)
 			{
-				auto probeLayout = MakeLayout(static_cast<float>(kW), static_cast<float>(kH), 96.f, state.catalog.DashItems().size());
-				if (probeLayout.dashApps.size() > 1)
+				// The independent dock, rendered exactly like its live window:
+				// fully transparent canvas, pill + shadow are the only ink.
+				// Hover parks over the second tile and 30 spring frames settle
+				// the hover state; running dots are seeded deterministically
+				// for the pinned entries so the idle dot path is verified too.
 				{
-					state.input.mouseX = probeLayout.dashApps[1].CenterX();
-					state.input.mouseY = probeLayout.dashApps[1].CenterY();
+					const auto& pinned = state.catalog.DashItems();
+					std::vector<RunningWindowInfo> fakeWindows;
+					for (size_t i : {size_t(0), size_t(2)})
+					{
+						if (i >= pinned.size()) break;
+						RunningWindowInfo w{};
+						w.hwnd     = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1000 + i));
+						w.title    = pinned[i].title;
+						w.exePath  = pinned[i].exePath;
+						w.boundsPx = RECT{0, 0, 400, 300};
+						fakeWindows.push_back(std::move(w));
+					}
+					state.desktopShell.SetRunningWindowsForTesting(std::move(fakeWindows));
+				}
+				Rect pillRect{
+					(static_cast<float>(kW) - DashPillWidthDip(state.catalog.DashItems().size())) * 0.5f,
+					static_cast<float>(kH) - kDashRestingGap - kDashPillHeight,
+					DashPillWidthDip(state.catalog.DashItems().size()),
+					kDashPillHeight};
+				if (state.catalog.DashItems().size() > 1)
+				{
+					Rect secondTile = RowLayout::Inside(pillRect, kDashPadX, 8.f).NextLeft(kDashTile, kDashGap);
+					secondTile.x += kDashTile + kDashGap;
+					state.input.mouseX = secondTile.CenterX();
+					state.input.mouseY = secondTile.CenterY();
 				}
 				for (int frame = 0; frame < 30; ++frame)
 				{
 					Sleep(16);
-					RenderShellFrame(nullptr);
+					const float dt = state.clock.Tick();
+					state.anim.BeginFrame(dt);
+					if (state.d2d.BeginFrame(nullptr))
+					{
+						state.d2d.Clear(0, 0.f);
+						UiContext ui{state.d2d, state.anim, state.input};
+						RenderDashContents(ui, pillRect, state.catalog.DashItems(), &state.desktopShell);
+						state.d2d.EndFrame();
+					}
+					state.anim.EndFrame();
 				}
 				rc = WriteWicPng(state.d2d.wicFactory.Get(), wicBitmap.Get(), L"selftest_hover.png");
 				if (rc == 0) wprintf(L"selftest-hover: wrote selftest_hover.png (%ux%u)\n", kW, kH);
@@ -713,6 +704,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 		return -2;
 	}
 
+
 	g_AppState->spotlight.Create(
 		hInstance,
 		g_AppState->catalog,
@@ -720,11 +712,27 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 		g_ForceD2D10,
 		SystemAnimationsEnabled());
 
-	g_AppState->desktopShell.Attach(hwnd, g_AppState->spotlight.Handle(), pinBottom);
+
+	if (!g_AppState->dash.Create(
+		hInstance,
+		hwnd,
+		g_AppState->catalog,
+		g_AppState->desktopShell,
+		g_ForceD2D10,
+		SystemAnimationsEnabled()))
+	{
+		LogShellDiagnostic(L"dash window creation failed");
+	}
+
+
+	g_AppState->desktopShell.Attach(hwnd, g_AppState->spotlight.Handle(), g_AppState->dash.Handle(), pinBottom);
 	if (pinBottom && !g_AppState->desktopShell.IsShellRegistered())
 		SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 
-	g_AppState->desktopShell.InstallWinKeyHook(hwnd);
+	// Input hooks: Win-key tap targets the desktop host window, the bottom
+	// edge mouse probe posts its state changes straight into the dash window.
+	g_AppState->desktopShell.InstallInputHooks(hwnd, g_AppState->dash.Handle());
+	g_AppState->dash.OnWindowsChanged();
 	{
 		bool elevated = false;
 		if (HANDLE token = nullptr; OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
@@ -746,12 +754,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 	RegisterHotKey(hwnd, 1, MOD_CONTROL | MOD_SHIFT | MOD_ALT | MOD_NOREPEAT, 'Q');
 	RegisterHotKey(hwnd, 2, MOD_ALT | MOD_NOREPEAT, VK_SPACE);
 
+
 	for (;;)
 	{
 		const bool deskAnim = g_AppState && g_AppState->anim.HasActiveAnimations();
 		const bool spotAnim = g_AppState && g_AppState->spotlight.HasActiveAnimations();
+		const bool dashAnim = g_AppState && g_AppState->dash.HasActiveAnimations();
 
-		if (!deskAnim && !spotAnim)
+		if (!deskAnim && !spotAnim && !dashAnim)
 		{
 			MSG  msg{};
 			BOOL r = GetMessageW(&msg, nullptr, 0, 0);
@@ -781,11 +791,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 		}
 		if (g_AppState && g_AppState->spotlight.HasActiveAnimations())
 			g_AppState->spotlight.RenderAnimatedFrame();
+		if (g_AppState && g_AppState->dash.HasActiveAnimations())
+			g_AppState->dash.RenderAnimatedFrame();
 
 		QueryPerformanceCounter(&t1);
 		QueryPerformanceFrequency(&freq);
 		const float frameMs = 1000.f * static_cast<float>(t1.QuadPart - t0.QuadPart) / static_cast<float>(freq.QuadPart);
-		if (frameMs < 2.f && (g_AppState && (g_AppState->anim.HasActiveAnimations() || g_AppState->spotlight.HasActiveAnimations())))
+		if (frameMs < 2.f && (g_AppState && (g_AppState->anim.HasActiveAnimations() || g_AppState->spotlight.HasActiveAnimations() || g_AppState->dash.HasActiveAnimations())))
 		{
 			if (FAILED(DwmFlush()))
 				Sleep(14);

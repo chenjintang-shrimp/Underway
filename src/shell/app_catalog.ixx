@@ -33,7 +33,9 @@ export struct RunningWindowInfo
 	HWND         hwnd{nullptr};
 	std::wstring title;
 	std::wstring exePath;
+	RECT         boundsPx{};      // DWM visible frame rect in screen pixels
 	bool         active{false};
+	bool         minimized{false};
 };
 
 export struct AppItem
