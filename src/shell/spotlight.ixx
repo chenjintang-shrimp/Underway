@@ -1,0 +1,675 @@
+module;
+#include <Windows.h>
+#include <windowsx.h>
+#include <dwmapi.h>
+#include <imm.h>
+#include <algorithm>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <variant>
+#include <vector>
+
+export module shell.spotlight;
+import shell.layout;
+import shell.color;
+import shell.d2d;
+import shell.anim;
+import shell.ui;
+import shell.ime;
+import shell.catalog;
+import shell.desktop;
+
+export struct SpotlightRenderState
+{
+	std::wstring_view                   query;
+	std::wstring_view                   preedit;
+	const std::vector<AppSearchResult>& results;
+	int                                 selectedIndex{0};
+	int                                 scrollOffset{0};
+};
+
+// Pure render helper shared by live SpotlightWindow and --selftest-spotlight.
+export int RenderSpotlightContents(
+	UiContext& ui,
+	Rect bounds,
+	const SpotlightRenderState& s,
+	bool animationsEnabled = true)
+{
+	auto& d2d = ui.d2d;
+	(void)animationsEnabled;
+
+	// Clean dark card background; outer corners and drop shadow come natively
+	// from Win11 DWMWA_WINDOW_CORNER_PREFERENCE.
+	Color top = Color::FromHex(0x28282E);
+	Color bot = Color::FromHex(0x1E1E23);
+	LinearGradient cardBg = LinearGradient::Vertical(top, bot);
+	d2d.FillRect(bounds, Paint{cardBg});
+	d2d.FillRect({bounds.x, bounds.y, bounds.w, 1.f}, 0xFFFFFF, 0.08f);
+
+	auto col       = ColumnLayout::Inside(bounds, 12.f, 10.f);
+	Rect searchBar = col.NextTop(52.f, 6.f);
+	DrawSpotlightSearchBar(ui, searchBar, s.query, s.preedit);
+
+	if (s.results.empty())
+	{
+		Rect emptyRect = col.NextTop(44.f);
+		d2d.DrawLabel(emptyRect, L"No matching apps or windows", 13.5f, Gnome::kFgMuted, 0.88f,
+			TextAlign::Center, FontWeight::Regular);
+		return -1;
+	}
+
+	constexpr int   kMaxVisible = 7;
+	constexpr float kRowH       = 48.f;
+	constexpr float kRowGap     = 2.f;
+
+	const int total = static_cast<int>(s.results.size());
+	const int start = (std::clamp)(s.scrollOffset, 0, (std::max)(0, total - 1));
+	const int count = (std::min)(kMaxVisible, total - start);
+
+	int clickedIndex = -1;
+	for (int i = 0; i < count; ++i)
+	{
+		const int idx = start + i;
+		Rect rowRect  = col.NextTop(kRowH, i + 1 < count ? kRowGap : 0.f);
+		const auto& match = s.results[static_cast<size_t>(idx)];
+		const auto& item  = match.item;
+
+		std::wstring subtitle;
+		std::wstring badge;
+		if (item.kind == AppSourceKind::RunningWindow)
+		{
+			subtitle = std::filesystem::path(item.exePath).filename().wstring();
+			badge    = idx == s.selectedIndex ? L"Switch ↵" : L"Window";
+		}
+		else
+		{
+			subtitle = std::filesystem::path(item.exePath).filename().wstring();
+			if (idx == s.selectedIndex)
+				badge = L"Open ↵";
+			else if (item.kind == AppSourceKind::StartMenu)
+				badge = L"App";
+			else if (item.kind == AppSourceKind::Custom)
+				badge = L"Custom";
+			else if (item.kind == AppSourceKind::PinnedDefault)
+				badge = L"Pinned";
+		}
+
+		if (SpotlightResultRow(
+			ui, rowRect, idx,
+			item.EffectiveIconPath(), item.iconIndex, item.exePath,
+			item.title, subtitle, badge,
+			idx == s.selectedIndex, match.isRunning))
+		{
+			clickedIndex = idx;
+		}
+	}
+	return clickedIndex;
+}
+
+export class SpotlightWindow
+{
+public:
+	bool Create(
+		HINSTANCE hInstance,
+		AppCatalog& catalog,
+		DesktopShellController& desktopShell,
+		bool forceD2D10,
+		bool animationsEnabled);
+
+	void Destroy();
+	void Toggle();
+	void Show();
+	void Hide(bool restorePrevFocus);
+
+	HWND Handle() const { return hwnd_; }
+	bool IsVisible() const { return visible_; }
+	bool HasActiveAnimations() const { return visible_ && anim_.HasActiveAnimations(); }
+	void RenderAnimatedFrame();
+
+private:
+	static constexpr float kWidthDip       = 620.f;
+	static constexpr float kPadX           = 12.f;
+	static constexpr float kPadY           = 10.f;
+	static constexpr float kSearchBarH     = 52.f;
+	static constexpr float kListGap        = 6.f;
+	static constexpr float kRowH           = 48.f;
+	static constexpr float kRowGap         = 2.f;
+	static constexpr int   kMaxVisibleRows = 7;
+	static constexpr float kEmptyH         = 44.f;
+
+	static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+	LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+	Rect    SearchBarDip() const;
+	float   DesiredHeightDip() const;
+	void    UpdateWindowBounds();
+	void    RefreshResults();
+	void    MoveSelection(int delta);
+	void    LaunchResultAt(int index);
+	void    UpdateImeAnchor();
+	int     HitTestRow(float xDip, float yDip) const;
+	void    RenderFrame();
+
+	HWND                    hwnd_{nullptr};
+	HWND                    prevForeground_{nullptr};
+	AppCatalog*             catalog_{nullptr};
+	DesktopShellController* desktopShell_{nullptr};
+
+	D2DContext                     d2d_;
+	Animator                       anim_;
+	FrameClock                     clock_;
+	UiInput                        input_;
+	ImeController                  ime_;
+	std::wstring                   searchQuery_;
+	std::vector<AppSearchResult>   results_;
+	int                            selectedIndex_{0};
+	int                            scrollOffset_{0};
+	int                            hoveredRow_{-1};
+	bool                           trackingMouse_{false};
+	bool                           visible_{false};
+	bool                           forceD2D10_{false};
+};
+
+module :private;
+
+namespace
+{
+bool IsImeOrWeaselWindow(HWND hwnd)
+{
+	if (!hwnd) return false;
+	LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+	if (ex & WS_EX_NOACTIVATE) return true;
+
+	wchar_t cls[128]{};
+	if (GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls))))
+	{
+		std::wstring_view sv(cls);
+		if (sv.find(L"Weasel") != std::wstring_view::npos ||
+			sv.find(L"IME") != std::wstring_view::npos ||
+			sv.find(L"MSCTFIME") != std::wstring_view::npos)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+void ForceForeground(HWND hwnd)
+{
+	if (SetForegroundWindow(hwnd)) return;
+	HWND fg = GetForegroundWindow();
+	if (!fg || fg == hwnd) return;
+	DWORD fgThread  = GetWindowThreadProcessId(fg, nullptr);
+	DWORD curThread = GetCurrentThreadId();
+	if (fgThread && fgThread != curThread && AttachThreadInput(curThread, fgThread, TRUE))
+	{
+		SetForegroundWindow(hwnd);
+		AttachThreadInput(curThread, fgThread, FALSE);
+	}
+}
+} // namespace
+
+bool SpotlightWindow::Create(
+	HINSTANCE hInstance,
+	AppCatalog& catalog,
+	DesktopShellController& desktopShell,
+	bool forceD2D10,
+	bool animationsEnabled)
+{
+	catalog_      = &catalog;
+	desktopShell_ = &desktopShell;
+	forceD2D10_   = forceD2D10;
+	anim_.SetAnimationsEnabled(animationsEnabled);
+
+	WNDCLASSEXW wc{sizeof(wc)};
+	wc.style         = CS_HREDRAW | CS_VREDRAW;
+	wc.lpfnWndProc   = StaticWndProc;
+	wc.hInstance     = hInstance;
+	wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
+	wc.lpszClassName = L"UnderwaySpotlightWnd";
+	RegisterClassExW(&wc);
+
+	hwnd_ = CreateWindowExW(
+		WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+		wc.lpszClassName,
+		L"Underway Spotlight",
+		WS_POPUP,
+		0, 0, 620, 120,
+		nullptr, nullptr, hInstance, this);
+	return hwnd_ != nullptr;
+}
+
+void SpotlightWindow::Destroy()
+{
+	if (hwnd_)
+	{
+		DestroyWindow(hwnd_);
+		hwnd_ = nullptr;
+	}
+}
+
+void SpotlightWindow::Toggle()
+{
+	if (visible_) Hide(true);
+	else Show();
+}
+
+void SpotlightWindow::Show()
+{
+	if (!hwnd_) return;
+
+	HWND fg = GetForegroundWindow();
+	if (fg && fg != hwnd_ && !IsImeOrWeaselWindow(fg))
+		prevForeground_ = fg;
+	else if (!fg || fg == hwnd_)
+		prevForeground_ = nullptr;
+
+	searchQuery_.clear();
+	ime_.ClearPreedit();
+	selectedIndex_ = 0;
+	scrollOffset_  = 0;
+	hoveredRow_    = -1;
+
+	if (desktopShell_) desktopShell_->RefreshRunningWindows();
+	RefreshResults();
+	UpdateWindowBounds();
+
+	visible_ = true;
+	ShowWindow(hwnd_, SW_SHOW);
+	ForceForeground(hwnd_);
+	SetFocus(hwnd_);
+	UpdateImeAnchor();
+	InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void SpotlightWindow::Hide(bool restorePrevFocus)
+{
+	if (!hwnd_ || !visible_) return;
+	visible_ = false;
+	ime_.ClearPreedit();
+	input_.mouseDown = false;
+	input_.clicked   = false;
+	ShowWindow(hwnd_, SW_HIDE);
+
+	if (restorePrevFocus && prevForeground_ && IsWindow(prevForeground_))
+		ForceForeground(prevForeground_);
+	prevForeground_ = nullptr;
+}
+
+Rect SpotlightWindow::SearchBarDip() const
+{
+	return {kPadX, kPadY, kWidthDip - kPadX * 2.f, kSearchBarH};
+}
+
+float SpotlightWindow::DesiredHeightDip() const
+{
+	if (results_.empty())
+		return kPadY * 2.f + kSearchBarH + kListGap + kEmptyH;
+	int rows = (std::min)(kMaxVisibleRows, static_cast<int>(results_.size()));
+	return kPadY * 2.f + kSearchBarH + kListGap + rows * kRowH + (rows - 1) * kRowGap;
+}
+
+void SpotlightWindow::UpdateWindowBounds()
+{
+	if (!hwnd_) return;
+	UINT  dpi   = GetDpiForWindow(hwnd_);
+	float scale = static_cast<float>(dpi ? dpi : 96) / 96.f;
+
+	const int sw = GetSystemMetrics(SM_CXSCREEN);
+	const int sh = GetSystemMetrics(SM_CYSCREEN);
+	const int w  = static_cast<int>(kWidthDip * scale + 0.5f);
+	const int h  = static_cast<int>(DesiredHeightDip() * scale + 0.5f);
+	const int x  = (sw - w) / 2;
+	const int y  = (std::max)(48, static_cast<int>(sh * 0.22f));
+
+	SetWindowPos(hwnd_, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+	d2d_.Resize(static_cast<UINT>((std::max)(1, w)), static_cast<UINT>((std::max)(1, h)));
+}
+
+void SpotlightWindow::RefreshResults()
+{
+	if (!catalog_) return;
+	const std::vector<RunningWindowInfo> emptyWins;
+	const auto& wins = desktopShell_ ? desktopShell_->RunningWindows() : emptyWins;
+	results_         = catalog_->Query(searchQuery_, wins, 40);
+	selectedIndex_   = results_.empty() ? -1 : 0;
+	scrollOffset_    = 0;
+}
+
+void SpotlightWindow::MoveSelection(int delta)
+{
+	if (results_.empty())
+	{
+		selectedIndex_ = -1;
+		return;
+	}
+	int count      = static_cast<int>(results_.size());
+	selectedIndex_ = (std::clamp)(selectedIndex_ + delta, 0, count - 1);
+	if (selectedIndex_ < scrollOffset_)
+		scrollOffset_ = selectedIndex_;
+	else if (selectedIndex_ >= scrollOffset_ + kMaxVisibleRows)
+		scrollOffset_ = selectedIndex_ - kMaxVisibleRows + 1;
+	InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void SpotlightWindow::LaunchResultAt(int index)
+{
+	if (index < 0 || index >= static_cast<int>(results_.size())) return;
+	AppItem item = results_[static_cast<size_t>(index)].item;
+	Hide(false);
+	AppCatalog::Launch(item);
+}
+
+void SpotlightWindow::UpdateImeAnchor()
+{
+	if (!hwnd_) return;
+	constexpr float kFontSize = 16.5f;
+	float caret = kSpotlightTextOffset
+		+ d2d_.MeasureTextWidth(searchQuery_, kFontSize)
+		+ d2d_.MeasureTextWidth(ime_.preedit, kFontSize);
+	ime_.UpdateAnchor(hwnd_, SearchBarDip(), caret, 22.f);
+}
+
+int SpotlightWindow::HitTestRow(float xDip, float yDip) const
+{
+	if (results_.empty()) return -1;
+	Rect listArea{kPadX, kPadY + kSearchBarH + kListGap, kWidthDip - kPadX * 2.f, kMaxVisibleRows * (kRowH + kRowGap)};
+	if (xDip < listArea.x || xDip >= listArea.Right() || yDip < listArea.y) return -1;
+
+	const float relY  = yDip - listArea.y;
+	const float step  = kRowH + kRowGap;
+	const int   vis   = static_cast<int>(relY / step);
+	const float inRow = relY - vis * step;
+	if (inRow >= kRowH) return -1;
+
+	const int idx = scrollOffset_ + vis;
+	if (vis < 0 || vis >= kMaxVisibleRows || idx >= static_cast<int>(results_.size())) return -1;
+	return idx;
+}
+
+void SpotlightWindow::RenderFrame()
+{
+	if (!hwnd_ || !visible_) return;
+
+	const float dt = clock_.Tick();
+	anim_.BeginFrame(dt);
+
+	RECT rc{};
+	GetClientRect(hwnd_, &rc);
+	float dpi   = static_cast<float>(GetDpiForWindow(hwnd_));
+	float scale = 96.f / (dpi > 0.f ? dpi : 96.f);
+	Rect  bounds = Rect::FromSize(static_cast<float>(rc.right - rc.left) * scale,
+		static_cast<float>(rc.bottom - rc.top) * scale);
+
+	int clicked = -1;
+	if (d2d_.BeginFrame(hwnd_))
+	{
+		UiContext            ui{d2d_, anim_, input_};
+		SpotlightRenderState rs{searchQuery_, ime_.preedit, results_, selectedIndex_, scrollOffset_};
+		clicked = RenderSpotlightContents(ui, bounds, rs, anim_.AnimationsEnabled());
+
+		UINT64 epoch = d2d_.epoch;
+		d2d_.EndFrame();
+		if (epoch != d2d_.epoch) InvalidateRect(hwnd_, nullptr, FALSE);
+	}
+
+	anim_.EndFrame();
+	input_.clicked = false;
+
+	if (clicked >= 0)
+		LaunchResultAt(clicked);
+}
+
+void SpotlightWindow::RenderAnimatedFrame()
+{
+	RenderFrame();
+	if (hwnd_) ValidateRect(hwnd_, nullptr);
+}
+
+LRESULT CALLBACK SpotlightWindow::StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+	if (msg == WM_NCCREATE)
+	{
+		auto* cs   = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+		auto* self = static_cast<SpotlightWindow*>(cs->lpCreateParams);
+		SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+		if (self) self->hwnd_ = hwnd;
+	}
+	auto* self = reinterpret_cast<SpotlightWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+	if (self) return self->HandleMessage(hwnd, msg, wParam, lParam);
+	return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+LRESULT SpotlightWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+	switch (msg)
+	{
+		case WM_CREATE:
+		{
+			if (FAILED(d2d_.InitIndependent(forceD2D10_))) return -1;
+
+			// Native Win11 rounded corners, dark title/backdrop & crisp hairline border.
+			// Gracefully ignored on Windows 10.
+			constexpr DWORD kDwmwaUseImmersiveDarkMode     = 20;
+			constexpr DWORD kDwmwaWindowCornerPreference   = 33;
+			constexpr DWORD kDwmwaBorderColor              = 34;
+			constexpr DWORD kDwmwcpRound                   = 2;
+
+			BOOL     dark   = TRUE;
+			DWORD    corner = kDwmwcpRound;
+			COLORREF border = RGB(0x46, 0x46, 0x52);
+			DwmSetWindowAttribute(hwnd, kDwmwaUseImmersiveDarkMode, &dark, sizeof(dark));
+			DwmSetWindowAttribute(hwnd, kDwmwaWindowCornerPreference, &corner, sizeof(corner));
+			DwmSetWindowAttribute(hwnd, kDwmwaBorderColor, &border, sizeof(border));
+			return 0;
+		}
+
+		case WM_ERASEBKGND:
+			return 1;
+
+		case WM_SIZE:
+			d2d_.Resize(LOWORD(lParam), HIWORD(lParam));
+			return 0;
+
+		case WM_DPICHANGED:
+			d2d_.SetDpi(static_cast<float>(HIWORD(wParam)));
+			if (visible_) UpdateWindowBounds();
+			InvalidateRect(hwnd, nullptr, FALSE);
+			return 0;
+
+		case WM_ACTIVATE:
+			if (LOWORD(wParam) == WA_INACTIVE && visible_)
+			{
+				HWND next = reinterpret_cast<HWND>(lParam);
+				if (!IsImeOrWeaselWindow(next))
+					Hide(false);
+			}
+			return 0;
+
+		case WM_SETFOCUS:
+		case WM_IME_STARTCOMPOSITION:
+			UpdateImeAnchor();
+			return 0;
+
+		case WM_IME_COMPOSITION:
+		{
+			auto ev = ime_.HandleComposition(hwnd, lParam);
+			if (ev.hasCommit)
+			{
+				searchQuery_ += ev.committed;
+				RefreshResults();
+				UpdateWindowBounds();
+			}
+			UpdateImeAnchor();
+			InvalidateRect(hwnd, nullptr, FALSE);
+			return 0;
+		}
+
+		case WM_IME_REQUEST:
+			if (wParam == IMR_QUERYCHARPOSITION)
+			{
+				auto*  pos     = reinterpret_cast<const IMECHARPOSITION*>(lParam);
+				size_t charIdx = pos ? (std::min<size_t>)(pos->dwCharPos, ime_.preedit.size()) : 0;
+				std::wstring_view prefix(ime_.preedit.data(), charIdx);
+				constexpr float kFontSize = 16.5f;
+				float offset = kSpotlightTextOffset
+					+ d2d_.MeasureTextWidth(searchQuery_, kFontSize)
+					+ d2d_.MeasureTextWidth(prefix, kFontSize);
+				if (ime_.HandleCharPositionRequest(hwnd, lParam, SearchBarDip(), offset, 22.f))
+					return TRUE;
+			}
+			return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+		case WM_IME_ENDCOMPOSITION:
+			ime_.ClearPreedit();
+			InvalidateRect(hwnd, nullptr, FALSE);
+			return 0;
+
+		case WM_KEYDOWN:
+			switch (wParam)
+			{
+				case VK_UP:
+					MoveSelection(-1);
+					return 0;
+				case VK_DOWN:
+					MoveSelection(1);
+					return 0;
+				case VK_RETURN:
+					LaunchResultAt(selectedIndex_);
+					return 0;
+				case VK_ESCAPE:
+					if (!searchQuery_.empty())
+					{
+						searchQuery_.clear();
+						RefreshResults();
+						UpdateWindowBounds();
+						UpdateImeAnchor();
+						InvalidateRect(hwnd_, nullptr, FALSE);
+					}
+					else
+					{
+						Hide(true);
+					}
+					return 0;
+				default:
+					return DefWindowProcW(hwnd, msg, wParam, lParam);
+			}
+
+		case WM_CHAR:
+		{
+			auto ch = static_cast<wchar_t>(wParam);
+			if (ch == L'\b')
+			{
+				if (!searchQuery_.empty())
+				{
+					searchQuery_.pop_back();
+					RefreshResults();
+					UpdateWindowBounds();
+					UpdateImeAnchor();
+					InvalidateRect(hwnd, nullptr, FALSE);
+				}
+			}
+			else if (ch >= 32 && searchQuery_.size() < 64)
+			{
+				searchQuery_.push_back(ch);
+				RefreshResults();
+				UpdateWindowBounds();
+				UpdateImeAnchor();
+				InvalidateRect(hwnd, nullptr, FALSE);
+			}
+			return 0;
+		}
+
+		case WM_MOUSEWHEEL:
+		{
+			if (!results_.empty())
+			{
+				int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+				int step  = delta > 0 ? -1 : 1;
+				int maxOff = (std::max)(0, static_cast<int>(results_.size()) - kMaxVisibleRows);
+				scrollOffset_ = (std::clamp)(scrollOffset_ + step, 0, maxOff);
+				InvalidateRect(hwnd, nullptr, FALSE);
+			}
+			return 0;
+		}
+
+		case WM_MOUSEMOVE:
+		{
+			float scale = 96.f / static_cast<float>(GetDpiForWindow(hwnd));
+			input_.mouseX = static_cast<float>(GET_X_LPARAM(lParam)) * scale;
+			input_.mouseY = static_cast<float>(GET_Y_LPARAM(lParam)) * scale;
+			int row = HitTestRow(input_.mouseX, input_.mouseY);
+			if (row != hoveredRow_)
+			{
+				hoveredRow_ = row;
+				if (row >= 0) selectedIndex_ = row;
+				InvalidateRect(hwnd, nullptr, FALSE);
+			}
+			if (!trackingMouse_)
+			{
+				TRACKMOUSEEVENT tr{sizeof(tr), TME_LEAVE, hwnd, 0};
+				trackingMouse_ = TrackMouseEvent(&tr) != FALSE;
+			}
+			return 0;
+		}
+
+		case WM_MOUSELEAVE:
+			trackingMouse_ = false;
+			input_.mouseX = input_.mouseY = -1.f;
+			if (hoveredRow_ != -1)
+			{
+				hoveredRow_ = -1;
+				InvalidateRect(hwnd, nullptr, FALSE);
+			}
+			return 0;
+
+		case WM_LBUTTONDOWN:
+		{
+			float scale = 96.f / static_cast<float>(GetDpiForWindow(hwnd));
+			input_.mouseX    = static_cast<float>(GET_X_LPARAM(lParam)) * scale;
+			input_.mouseY    = static_cast<float>(GET_Y_LPARAM(lParam)) * scale;
+			input_.pressX    = input_.mouseX;
+			input_.pressY    = input_.mouseY;
+			input_.mouseDown = true;
+			SetCapture(hwnd);
+			int row = HitTestRow(input_.mouseX, input_.mouseY);
+			if (row >= 0) selectedIndex_ = row;
+			InvalidateRect(hwnd, nullptr, FALSE);
+			return 0;
+		}
+
+		case WM_LBUTTONUP:
+			if (input_.mouseDown)
+			{
+				float scale = 96.f / static_cast<float>(GetDpiForWindow(hwnd));
+				input_.mouseX    = static_cast<float>(GET_X_LPARAM(lParam)) * scale;
+				input_.mouseY    = static_cast<float>(GET_Y_LPARAM(lParam)) * scale;
+				input_.mouseDown = false;
+				input_.clicked   = true;
+				ReleaseCapture();
+				InvalidateRect(hwnd, nullptr, FALSE);
+			}
+			return 0;
+
+		case WM_CAPTURECHANGED:
+			if (input_.mouseDown)
+			{
+				input_.mouseDown = false;
+				InvalidateRect(hwnd, nullptr, FALSE);
+			}
+			return 0;
+
+		case WM_PAINT:
+		{
+			PAINTSTRUCT ps{};
+			BeginPaint(hwnd, &ps);
+			RenderFrame();
+			EndPaint(hwnd, &ps);
+			return 0;
+		}
+
+		default:
+			return DefWindowProcW(hwnd, msg, wParam, lParam);
+	}
+}

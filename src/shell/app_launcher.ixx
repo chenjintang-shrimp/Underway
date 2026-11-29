@@ -18,9 +18,10 @@ export struct LaunchResult
 
 export std::wstring ResolveSystemBinary(std::wstring_view name);
 export std::wstring ResolveBestTerminal();
-export LaunchResult LaunchAppWithDiagnostics(const std::wstring& exe, std::wstring_view args = {}, DWORD probeMs = 0);
+export LaunchResult LaunchAppWithDiagnostics(const std::wstring& exe, std::wstring_view args = {}, DWORD probeMs = 0, const std::wstring& workingDir = {});
 export LaunchResult LaunchConhostApp(const std::wstring& consoleExe);
 export LaunchResult LaunchTerminal();
+export bool         ActivateWindow(HWND hwnd);
 
 module :private;
 
@@ -82,13 +83,14 @@ static std::vector<std::wstring> TerminalCandidates()
 
 std::wstring ResolveBestTerminal() { auto paths = TerminalCandidates(); return paths.front(); }
 
-LaunchResult LaunchAppWithDiagnostics(const std::wstring& exe, std::wstring_view args, DWORD probeMs)
+LaunchResult LaunchAppWithDiagnostics(const std::wstring& exe, std::wstring_view args, DWORD probeMs, const std::wstring& workingDir)
 {
 	LaunchResult result; result.resolvedPath = exe;
 	std::wstring command = L"\"" + exe + L"\"";
 	if (!args.empty()) { command += L' '; command.append(args); }
+	const wchar_t* cwd = workingDir.empty() ? nullptr : workingDir.c_str();
 	STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
-	if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi))
+	if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, cwd, &si, &pi))
 		result.win32Error = GetLastError();
 	else
 	{
@@ -101,6 +103,14 @@ LaunchResult LaunchAppWithDiagnostics(const std::wstring& exe, std::wstring_view
 		CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
 	}
 	Log(result); return result;
+}
+
+bool ActivateWindow(HWND hwnd)
+{
+	if (!hwnd || !IsWindow(hwnd)) return false;
+	if (IsIconic(hwnd))
+		ShowWindow(hwnd, SW_RESTORE);
+	return SetForegroundWindow(hwnd) != FALSE;
 }
 
 LaunchResult LaunchConhostApp(const std::wstring& consoleExe)

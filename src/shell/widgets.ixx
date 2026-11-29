@@ -127,6 +127,21 @@ export bool PanelActivitiesIndicator(UiContext& ui, Rect rect, int activeIndex =
 	return ui.input.IsClicked(rect);
 }
 
+// Monochrome symbolic search button on #panel
+export bool PanelSearchButton(UiContext& ui, Rect rect)
+{
+	bool hovered = ui.input.IsHovered(rect);
+	bool pressed = ui.input.IsPressed(rect);
+	float radius = rect.h * 0.5f;
+
+	float overlay = OverlayAlpha(ui, AnimId::Make("panel.search", 0), hovered, pressed, 0.14f, 0.22f);
+	if (overlay > 0.003f)
+		ui.d2d.FillRoundRect(rect, radius, 0xFFFFFF, overlay);
+
+	DrawSymbolicSearch(ui.d2d, rect.CenterX(), rect.CenterY(), 14.f, Gnome::kFg, 0.92f);
+	return ui.input.IsClicked(rect);
+}
+
 // Monochrome symbolic power button on right side of #panel (no red square)
 export bool PanelPowerButton(UiContext& ui, Rect rect)
 {
@@ -252,7 +267,7 @@ export bool OverviewAppTile(UiContext& ui, Rect targetRect, int appIndex,
 // The fill is lighten(dash-bg, 7%/9%) per the flat button mixin, blended here
 // over the dock surface so the tile reads as a solid state tint.
 export bool DashAppIcon(UiContext& ui, Rect rect, int index,
-	std::wstring_view exePath, std::wstring_view fallbackLabel)
+	std::wstring_view exePath, std::wstring_view fallbackLabel, bool isRunning = false)
 {
 	auto& d2d     = ui.d2d;
 	bool  hovered = ui.input.IsHovered(rect);
@@ -285,6 +300,12 @@ export bool DashAppIcon(UiContext& ui, Rect rect, int index,
 				TextAlign::Center, FontWeight::SemiBold);
 		}
 	}
+
+	// GNOME-style running indicator dot tucked along the bottom edge of the tile
+	float runT = ui.anim.TweenFloat(AnimId::Make("dash.running", index), isRunning ? 1.f : 0.f, kPillFadeSeconds, ease::OutCubic);
+	if (runT > 0.01f)
+		d2d.FillCircle(rect.CenterX(), rect.Bottom() - 2.f, 2.2f * runT, Gnome::kFg, 0.92f * runT);
+
 	return ui.input.IsClicked(rect);
 }
 
@@ -329,4 +350,103 @@ export void DrawDashSurface(UiContext& ui, Rect rect)
 	};
 	Rect line{rect.x + 20.f, rect.y + 0.5f, rect.w - 40.f, 1.f};
 	d2d.FillRect(line, Paint{hi});
+}
+
+export constexpr float kSpotlightTextOffset = 52.f;
+
+// Spotlight search header bar (large input row with bottom divider)
+export void DrawSpotlightSearchBar(UiContext& ui, Rect rect,
+	std::wstring_view query, std::wstring_view preedit)
+{
+	auto& d2d   = ui.d2d;
+	Rect  inner = rect.Inset(12.f, 0.f);
+	Rect  icon  = inner.TakeLeft(20.f, 12.f);
+	DrawSymbolicSearch(d2d, icon.CenterX(), icon.CenterY(), 18.f, Gnome::kFg, 0.90f);
+
+	constexpr float kFontSize = 16.5f;
+	if (query.empty() && preedit.empty())
+	{
+		d2d.DrawLabel(inner, L"Search apps and windows...", kFontSize, Gnome::kFgMuted, 0.88f,
+			TextAlign::Left, FontWeight::Regular);
+	}
+	else
+	{
+		d2d.DrawLabel(inner, query, kFontSize, Gnome::kFg, 0.98f,
+			TextAlign::Left, FontWeight::Regular);
+		float queryW = d2d.MeasureTextWidth(query, kFontSize);
+		Rect  comp   = inner;
+		comp.x += queryW;
+		comp.w = (std::max)(0.f, comp.w - queryW);
+		if (!preedit.empty() && comp.w > 0.f)
+		{
+			d2d.DrawLabel(comp, preedit, kFontSize, Gnome::kFg, 0.98f, TextAlign::Left, FontWeight::Regular);
+			float pw = (std::min)(comp.w, d2d.MeasureTextWidth(preedit, kFontSize));
+			d2d.DrawLine(comp.x, comp.CenterY() + 11.f, comp.x + pw, comp.CenterY() + 11.f, Gnome::kAccent, 1.f, 1.6f);
+		}
+	}
+
+	Rect divider{rect.x + 6.f, rect.Bottom() - 1.f, (std::max)(0.f, rect.w - 12.f), 1.f};
+	d2d.FillRect(divider, 0xFFFFFF, 0.08f);
+}
+
+// One row inside the Spotlight results list
+export bool SpotlightResultRow(UiContext& ui, Rect rect, int rowIndex,
+	std::wstring_view iconPath, int iconIndex, std::wstring_view fallbackExe,
+	std::wstring_view title, std::wstring_view subtitle, std::wstring_view badge,
+	bool selected, bool isRunning)
+{
+	auto& d2d     = ui.d2d;
+	bool  hovered = ui.input.IsHovered(rect);
+	bool  pressed = ui.input.IsPressed(rect);
+
+	if (selected)
+	{
+		d2d.FillRoundRect(rect, 10.f, Gnome::kAccent, pressed ? 0.34f : 0.25f);
+		d2d.DrawRoundRect(rect.Inset(0.5f), 9.5f, Gnome::kAccent, 0.55f, 1.f);
+	}
+	else
+	{
+		float overlay = OverlayAlpha(ui, AnimId::Make("spot.row", rowIndex), hovered, pressed, 0.08f, 0.14f);
+		if (overlay > 0.003f)
+			d2d.FillRoundRect(rect, 10.f, 0xFFFFFF, overlay);
+	}
+
+	Rect inner   = rect.Inset(10.f, 6.f);
+	Rect iconBox = inner.TakeLeft(32.f, 12.f).Center(30.f, 30.f);
+	if (!d2d.DrawExeIcon(iconBox, iconPath, 1.f, iconIndex))
+	{
+		if (fallbackExe == iconPath || fallbackExe.empty() || !d2d.DrawExeIcon(iconBox, fallbackExe, 1.f, 0))
+		{
+			d2d.FillRoundRect(iconBox, 7.f, 0x383840, 1.f);
+			if (!title.empty())
+			{
+				d2d.DrawLabel(iconBox, title.substr(0, 1), 14.f, Gnome::kFg, 0.90f,
+					TextAlign::Center, FontWeight::SemiBold);
+			}
+		}
+	}
+
+	if (isRunning)
+		d2d.FillCircle(iconBox.Right() - 2.f, iconBox.Bottom() - 2.f, 3.5f, 0x57E389, 0.95f);
+
+	if (!badge.empty())
+	{
+		Rect badgeRect = inner.TakeRight(82.f, 8.f);
+		d2d.DrawLabel(badgeRect, badge, 11.5f,
+			selected ? Gnome::kFg : Gnome::kFgMuted, selected ? 0.86f : 0.72f,
+			TextAlign::Right, FontWeight::Medium);
+	}
+
+	if (subtitle.empty())
+	{
+		d2d.DrawLabel(inner, title, 14.f, Gnome::kFg, 0.96f, TextAlign::Left, FontWeight::Medium);
+	}
+	else
+	{
+		Rect titleRect = inner.TakeTop(20.f, 0.f);
+		d2d.DrawLabel(titleRect, title, 13.8f, Gnome::kFg, 0.96f, TextAlign::Left, FontWeight::Medium);
+		d2d.DrawLabel(inner, subtitle, 11.2f, Gnome::kFgMuted, 0.85f, TextAlign::Left, FontWeight::Regular);
+	}
+
+	return ui.input.IsClicked(rect);
 }

@@ -124,7 +124,7 @@ export struct D2DContext
 
 	void DrawPowerGlyph(float cx, float cy, float size, unsigned rgb, float alpha = 0.92f, float stroke = 1.7f);
 
-	bool DrawExeIcon(Rect rect, std::wstring_view exePath, float alpha = 1.f);
+	bool DrawExeIcon(Rect rect, std::wstring_view exePath, float alpha = 1.f, int iconIndex = 0);
 	bool DrawSvgWallpaperCover(Rect rect, UINT resourceId, float alpha = 1.f);
 
 	float MeasureTextWidth(std::wstring_view text, float fontSize, FontWeight weight = FontWeight::Regular);
@@ -159,6 +159,7 @@ private:
 	struct IconEntry
 	{
 		std::wstring                        path;
+		int                                 iconIndex{0};
 		Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
 		bool                                tried{false};
 	};
@@ -209,7 +210,7 @@ private:
 	void                  ReleasePooledLayer();
 	bool                  DrawShadowWithCache(Rect base, float radius, const ShadowSpec& spec);
 	IDWriteTextFormat*    Format(float size, FontWeight weight, TextAlign align);
-	ID2D1Bitmap*          IconBitmap(std::wstring_view exePath);
+	ID2D1Bitmap*          IconBitmap(std::wstring_view exePath, int iconIndex = 0);
 	ID2D1Bitmap*          SvgWallpaperBitmap(UINT resourceId, float w, float h);
 	void                  DiscardTarget();
 };
@@ -1040,15 +1041,16 @@ float D2DContext::MeasureTextWidth(std::wstring_view text, float fontSize, FontW
 // Bitmaps
 // ---------------------------------------------------------------------------
 
-ID2D1Bitmap* D2DContext::IconBitmap(std::wstring_view exePath)
+ID2D1Bitmap* D2DContext::IconBitmap(std::wstring_view exePath, int iconIndex)
 {
-	if (!renderTarget || !wicFactory) return nullptr;
+	if (!renderTarget || !wicFactory || exePath.empty()) return nullptr;
 	for (auto& entry : icons)
-		if (entry.path == exePath) return entry.bitmap.Get();
+		if (entry.path == exePath && entry.iconIndex == iconIndex) return entry.bitmap.Get();
 
 	IconEntry entry{};
-	entry.path  = std::wstring(exePath);
-	entry.tried = true;
+	entry.path      = std::wstring(exePath);
+	entry.iconIndex = iconIndex;
+	entry.tried     = true;
 
 	HICON hIcon = nullptr;
 	// Extract onto a uniform 256px canvas (the same size the shell image
@@ -1056,7 +1058,7 @@ ID2D1Bitmap* D2DContext::IconBitmap(std::wstring_view exePath)
 	// embedded size up when a small exe only ships 16/32px art — the bitmap
 	// itself stays a consistent 256x256 either way, which keeps every dash
 	// and grid icon box visually uniform.
-	UINT  extracted = PrivateExtractIconsW(entry.path.c_str(), 0, 256, 256, &hIcon, nullptr, 1, 0);
+	UINT  extracted = PrivateExtractIconsW(entry.path.c_str(), iconIndex, 256, 256, &hIcon, nullptr, 1, 0);
 	if (extracted > 0 && hIcon)
 	{
 		Microsoft::WRL::ComPtr<IWICBitmap> wicBmp;
@@ -1177,9 +1179,9 @@ void D2DContext::DrawPowerGlyph(float cx, float cy, float size, unsigned rgb, fl
 		brush, stroke, roundStroke.Get());
 }
 
-bool D2DContext::DrawExeIcon(Rect rect, std::wstring_view exePath, float alpha)
+bool D2DContext::DrawExeIcon(Rect rect, std::wstring_view exePath, float alpha, int iconIndex)
 {
-	auto* bmp = IconBitmap(exePath);
+	auto* bmp = IconBitmap(exePath, iconIndex);
 	if (!bmp || !renderTarget) return false;
 	renderTarget->DrawBitmap(bmp, rect, alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
 	return true;
