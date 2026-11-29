@@ -108,8 +108,17 @@ struct WorkAreaGuard
 				fclose(f);
 			}
 		}
-		RECT work = original;
-		work.top += panelPx;
+		// The inherited work area carries the user's default-desktop exclusions
+		// — most notably the bottom strip reserved for the Windows taskbar.
+		// IsolatedDesktop has no taskbar, so honoring that inset leaves a dead
+		// wallpaper gap beneath every maximized window. The isolated session's
+		// work area is the physical screen minus only our own top panel; the
+		// user's original rect is restored untouched on exit either way.
+		RECT work{};
+		work.left   = 0;
+		work.top    = panelPx;
+		work.right  = GetSystemMetrics(SM_CXSCREEN);
+		work.bottom = GetSystemMetrics(SM_CYSCREEN);
 		if (work.top >= work.bottom)
 			return false;
 		if (!SystemParametersInfoW(SPI_SETWORKAREA, 0, &work, 0))
