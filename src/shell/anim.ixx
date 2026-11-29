@@ -238,6 +238,25 @@ export struct AnimId
 		h *= 1099511628211ull;
 		return {h};
 	}
+
+	static constexpr uint64_t HashWide(std::wstring_view text)
+	{
+		uint64_t h = 14695981039346656037ull;
+		for (wchar_t c : text)
+		{
+			h ^= static_cast<uint16_t>(c);
+			h *= 1099511628211ull;
+		}
+		return h;
+	}
+
+	static constexpr AnimId MakeKey(std::string_view label, uint64_t key)
+	{
+		uint64_t h = Hash(label);
+		h ^= key + 0x9e3779b97f4a7c15ull;
+		h *= 1099511628211ull;
+		return {h};
+	}
 };
 
 // ---------------------------------------------------------------------------
@@ -287,6 +306,22 @@ public:
 	void Seed(AnimId id, float v)   { if (!tracks.count(id.value)) seeds[id.value] = {v, 0.f, 0.f, 0.f, 1}; }
 	void Seed(AnimId id, const Color& c) { if (!tracks.count(id.value)) seeds[id.value] = {c.r, c.g, c.b, c.a, 4}; }
 	void Seed(AnimId id, const Rect& r)  { if (!tracks.count(id.value)) seeds[id.value] = {r.x, r.y, r.w, r.h, 4}; }
+
+	// Force a spring track to its target with zero velocity. If the track does
+	// not exist yet, the value is seeded so first access materializes at target.
+	void SnapSpring(AnimId id, float target)
+	{
+		if (auto it = tracks.find(id.value); it != tracks.end())
+		{
+			Track& t = it->second;
+			t.current[0] = target;
+			t.target[0]  = target;
+			t.velocity[0] = 0.f;
+			t.atRest = true;
+			return;
+		}
+		Seed(id, target);
+	}
 
 	// Restart a tween from an explicit value regardless of whether the track
 	// exists yet — the entrance-animation primitive used by callers that

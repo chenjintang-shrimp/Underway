@@ -1,9 +1,11 @@
 module;
 #include <Windows.h>
 #include <windowsx.h>
+#include <cmath>
 #include <algorithm>
+#include <string>
+#include <string_view>
 #include <variant>
-#include <vector>
 
 export module shell.dash;
 import shell.layout;
@@ -14,73 +16,112 @@ import shell.ui;
 import shell.apps;
 import shell.catalog;
 import shell.desktop;
+import shell.dash_model;
 
 // ---------------------------------------------------------------------------
-// shell.dash — the independent floating #dash window.
+// shell.dash — the independent floating hybrid #dash window.
 //
 // The dock lives on its own WS_EX_NOACTIVATE layered/composition HWND so it
 // can slide below the screen edge (Intellihide) and float over the wallpaper
 // with a real transparent shadow margin, without ever stealing foreground
 // focus or IME state from the windows it manages.
+//
+// Width strategy: the pill is always exactly centred inside the window, so
+// canvas resizing never shifts a slot by a pixel. Growth resizes the window
+// IMMEDIATELY and lets the pill/relx springs unfold inside the new canvas;
+// shrink keeps the window wide until every spring settles, then snaps the
+// surplus transparent canvas away in one invisible step. Hit-testing outside
+// the pill passes through via WM_NCHITTEST, so the spare canvas never eats
+// clicks.
 // ---------------------------------------------------------------------------
-
-export constexpr float kDashTile        = 56.f;
-export constexpr float kDashGap         = 8.f;
-export constexpr float kDashPadX        = 12.f;
-export constexpr float kDashSepW        = 10.f;
-export constexpr float kDashPillHeight  = 72.f;
-// Transparent margin around the pill inside the window, per side. Must cover
-// the FULL Elevation::Dock ambient blur reach — sigma = blurRadius/2 = 14 and
-// the nine-slice patch truncates at 3σ+1 ≈ 43 DIP, plus 1 DIP spread: 44 DIP
-// on the sides and top. Anything smaller hard-clips the gaussian tail at the
-// window edge and reads as a sharp rectangular rim instead of a soft shadow.
-// The bottom is equally sized even though it lands off-screen: the visible
-// 12 DIP strip then shows a naturally fading tail instead of a cut edge.
-export constexpr float kDashShadowPad   = 48.f;
-// Resting gap between the pill's bottom edge and the screen bottom.
-export constexpr float kDashRestingGap  = 12.f;
-
-export inline float DashPillWidthDip(size_t itemCount)
-{
-	const float n = static_cast<float>(itemCount);
-	return kDashPadX * 2.f + kDashTile * (n + 1.f) + kDashGap * n + kDashSepW + 4.f;
-}
 
 export struct DashHit
 {
-	int  launchIndex{-1};
-	bool power{false};
+	bool isDynamic{false};
+	int  index{-1};   // index within its own group; -1 when nothing was hit
 };
 
 // Pure render + hit-test helper shared by the live window and the WIC
-// selftest. `pillRect` is the dock surface rectangle in the same DIP
-// coordinate space the input points are expressed in. Returns what the
-// frame's click (if any) resolved to.
+// selftest. `canvasCenterX` is the horizontal centre of the canvas DIP
+// coordinate space the input points are expressed in; the pill is centred on
+// it in every width state. Writes the spring-driven pill width into
+// outAnimatedPillW (nullable) for the WM_NCHITTEST hit region. Returns what
+// the frame's click (if any) resolved to.
 export DashHit RenderDashContents(
 	UiContext& ui,
-	Rect pillRect,
-	const std::vector<AppItem>& dashItems,
-	const DesktopShellController* desktopShell)
+	float canvasCenterX,
+	float pillTopY,
+	const DashSnapshot& snapshot,
+	const AppCatalog& catalog,
+	float* outAnimatedPillW)
 {
 	DashHit hit{};
+	const size_t pinnedCount  = snapshot.pinned.size();
+	const size_t dynamicCount = snapshot.dynamic.size();
+
+	const float targetPillW   = DashPillWidthDip(pinnedCount, dynamicCount);
+	const float animatedPillW = ui.anim.SpringFloat(AnimId::Make("dash.pillw", 0), targetPillW, SpringParams::Snappy());
+	if (outAnimatedPillW) *outAnimatedPillW = animatedPillW;
+
+	Rect pillRect{canvasCenterX - animatedPillW * 0.5f, pillTopY, animatedPillW, kDashPillHeight};
 	DrawDashSurface(ui, pillRect);
 
-	auto row = RowLayout::Inside(pillRect, kDashPadX, 8.f);
-	for (size_t i = 0; i < dashItems.size(); ++i)
+	const float tileY = pillTopY + (kDashPillHeight - kDashTile) * 0.5f;
+	float lastPinnedDrawX = 0.f;
+
+	auto slotRect = [&](float centerX) {
+		return Rect{centerX - kDashTile * 0.5f, tileY, kDashTile, kDashTile};
+	};
+
+	const auto& pinnedItems = catalog.DashItems();
+	for (size_t i = 0; i < pinnedCount; ++i)
 	{
-		Rect tile = row.NextLeft(kDashTile, kDashGap);
-		const auto& item    = dashItems[i];
-		const bool  running = desktopShell && desktopShell->FindRunningWindow(item) != nullptr;
-		if (DashAppIcon(ui, tile, static_cast<int>(i), item.EffectiveIconPath(), item.title, running))
-			hit.launchIndex = static_cast<int>(i);
+		const DashPinnedSlot& slot = snapshot.pinned[i];
+		const float targetRelX = DashSlotCenterRelX(false, i, pinnedCount, dynamicCount);
+		const float animRelX   = ui.anim.SpringFloat(AnimId::MakeKey("dash.relx", slot.animKey), targetRelX, SpringParams::Snappy());
+		const Rect  targetRect = slotRect(canvasCenterX + targetRelX);
+		const Rect  drawRect   = slotRect(canvasCenterX + animRelX);
+		lastPinnedDrawX = canvasCenterX + animRelX;
+		if (slot.index >= pinnedItems.size()) continue;
+		const AppItem& item = pinnedItems[slot.index];
+		if (DashAppIcon(ui, drawRect, targetRect, slot.animKey,
+			item.EffectiveIconPath(), item.iconIndex, item.title,
+			slot.running, slot.focused, 1.f))
+		{
+			hit.isDynamic = false;
+			hit.index     = static_cast<int>(i);
+		}
 	}
 
-	Rect sepSlot = row.NextLeft(kDashSepW, 4.f);
-	ui.d2d.FillRect(sepSlot.Center(1.5f, 40.f), 0xFFFFFF, 0.16f);
+	for (size_t i = 0; i < dynamicCount; ++i)
+	{
+		const DashDynamicSlot& slot = snapshot.dynamic[i];
+		const float targetRelX = DashSlotCenterRelX(true, i, pinnedCount, dynamicCount);
+		const float animRelX   = ui.anim.SpringFloat(AnimId::MakeKey("dash.relx", slot.animKey), targetRelX, SpringParams::Snappy());
+		const Rect  targetRect = slotRect(canvasCenterX + targetRelX);
+		const Rect  drawRect   = slotRect(canvasCenterX + animRelX);
+		const float appearT    = ui.anim.SpringFloat(AnimId::MakeKey("dash.appear", slot.animKey), 1.f, SpringParams::Snappy());
+		const std::wstring_view iconPath = slot.iconPath.empty()
+			? std::wstring_view(slot.exePath) : std::wstring_view(slot.iconPath);
+		if (DashAppIcon(ui, drawRect, targetRect, slot.animKey,
+			iconPath, slot.iconIndex, slot.title,
+			true, slot.focused, appearT))
+		{
+			hit.isDynamic = true;
+			hit.index     = static_cast<int>(i);
+		}
+	}
 
-	Rect powerTile = row.NextLeft(kDashTile);
-	if (DashPowerButton(ui, powerTile))
-		hit.power = true;
+	// The separator only exists while BOTH groups do; its alpha tweens out so
+	// the divider fades instead of popping when the last dynamic app closes.
+	const float sepAlpha = ui.anim.TweenFloat(AnimId::Make("dash.sep.alpha", 0),
+		(pinnedCount > 0 && dynamicCount > 0) ? 0.16f : 0.f, 0.12f, ease::OutCubic);
+	if (sepAlpha > 0.003f && pinnedCount > 0)
+	{
+		const float sepX = lastPinnedDrawX + kDashTile * 0.5f + kDashSepSlotW * 0.5f;
+		ui.d2d.FillRect(Rect{sepX - 0.75f, pillTopY + (kDashPillHeight - 40.f) * 0.5f, 1.5f, 40.f}, 0xFFFFFF, sepAlpha);
+	}
+
 	return hit;
 }
 
@@ -98,8 +139,8 @@ public:
 
 	HWND Handle() const { return hwnd_; }
 
-	// Drives the Intellihide obstruction evaluation after the window list or
-	// any window geometry changed.
+	// Drives the model sync and the Intellihide obstruction evaluation after
+	// the window list or any window geometry changed.
 	void OnWindowsChanged();
 
 	bool HasActiveAnimations() const;
@@ -115,11 +156,10 @@ private:
 	static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 	LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
-	size_t ItemCount() const;
-	float  PillWidthDip() const { return DashPillWidthDip(ItemCount()); }
 	float  DpiScale() const;
 
-	// Window pixel geometry: constant size, only Y animates.
+	// Window pixel geometry: width follows the canvas pill width, height is
+	// constant; only Y animates for Intellihide.
 	void  WindowPixelSize(int& w, int& h) const;
 	int   RestingWindowX() const;
 	int   RestingWindowY() const;
@@ -131,6 +171,7 @@ private:
 	void  UpdateMouseInput(HWND hwnd, LPARAM lParam);
 	bool  CursorInsidePeekHotZone() const;
 	void  RenderFrame();
+	void  ApplyWidthState();
 
 	HWND                    hwnd_{nullptr};
 	HWND                    desktopHwnd_{nullptr};
@@ -141,6 +182,12 @@ private:
 	Animator    anim_;
 	FrameClock  clock_;
 	UiInput     input_;
+
+	DashModel model_;
+	uint64_t  lastRevision_{0};
+	float     canvasPillW_{0.f};    // canvas pill width DIP — the window width tracks this
+	float     targetPillW_{0.f};    // model-driven target pill width DIP
+	float     animatedPillW_{0.f};  // spring-driven pill width as rendered (hit-test region)
 
 	bool  forceD2D10_{false};
 	bool  shown_{false};
@@ -157,11 +204,6 @@ private:
 
 module :private;
 
-size_t DashWindow::ItemCount() const
-{
-	return catalog_ ? catalog_->DashItems().size() : 0;
-}
-
 float DashWindow::DpiScale() const
 {
 	if (!hwnd_) return 1.f;
@@ -172,7 +214,7 @@ float DashWindow::DpiScale() const
 void DashWindow::WindowPixelSize(int& w, int& h) const
 {
 	const float scale = DpiScale();
-	w = static_cast<int>((PillWidthDip() + 2.f * kDashShadowPad) * scale + 0.5f);
+	w = static_cast<int>((canvasPillW_ + 2.f * kDashShadowPad) * scale + 0.5f);
 	h = static_cast<int>((kDashPillHeight + 2.f * kDashShadowPad) * scale + 0.5f);
 }
 
@@ -200,9 +242,11 @@ RECT DashWindow::RestingPillScreenRectPx() const
 	int w = 0, h = 0;
 	WindowPixelSize(w, h);
 	const int pad    = static_cast<int>(kDashShadowPad * scale + 0.5f);
-	const int x      = RestingWindowX() + pad;
+	// The trigger zone tracks the TARGET pill width: the user hovering over a
+	// freshly appeared dynamic icon must not pull the dock back down.
+	const int x      = RestingWindowX() + pad + static_cast<int>((canvasPillW_ - targetPillW_) * scale * 0.5f + 0.5f);
 	const int y      = RestingWindowY() + pad;
-	const int pillW  = w - 2 * pad;
+	const int pillW  = static_cast<int>(targetPillW_ * scale + 0.5f);
 	const int pillH  = h - 2 * pad;
 	return RECT{x, y, x + pillW, y + pillH};
 }
@@ -220,6 +264,10 @@ bool DashWindow::Create(
 	desktopShell_  = &desktopShell;
 	forceD2D10_    = forceD2D10;
 	anim_.SetAnimationsEnabled(animationsEnabled);
+
+	// Birth geometry: the dynamic area is always empty at startup, so the
+	// canvas starts exactly at the pinned-only pill width.
+	canvasPillW_ = targetPillW_ = animatedPillW_ = DashPillWidthDip(catalog_ ? catalog_->DashItems().size() : 0, 0);
 
 	WNDCLASSEXW wc{sizeof(wc)};
 	wc.style         = CS_HREDRAW | CS_VREDRAW;
@@ -240,7 +288,7 @@ bool DashWindow::Create(
 	// Hardcoding scale 1.0 here used to birth the window undersized on
 	// scaled displays and WM_DPICHANGED never fires for the initial DPI.
 	const float scale = static_cast<float>(GetDpiForSystem() ? GetDpiForSystem() : 96) / 96.f;
-	w = static_cast<int>((PillWidthDip() + 2.f * kDashShadowPad) * scale + 0.5f);
+	w = static_cast<int>((canvasPillW_ + 2.f * kDashShadowPad) * scale + 0.5f);
 	h = static_cast<int>((kDashPillHeight + 2.f * kDashShadowPad) * scale + 0.5f);
 
 	hwnd_ = CreateWindowExW(
@@ -296,6 +344,52 @@ void DashWindow::EvalSettle()
 		ShowWindow(hwnd_, SW_HIDE);
 		shown_ = false;
 	}
+
+	// Shrink-on-settle: while visible the window deliberately stays wide so
+	// the closing animation never flickers; once every spring rests, the
+	// surplus transparent canvas is cut away in one step. All content is
+	// centred on the canvas centre, which IS the window centre, so nothing
+	// visible moves by even a pixel.
+	if (shown_ && targetPillW_ < canvasPillW_ - 0.5f && !anim_.HasActiveAnimations())
+	{
+		canvasPillW_ = targetPillW_;
+		SyncWindowPosition();
+		InvalidateRect(hwnd_, nullptr, FALSE);
+	}
+}
+
+// Width state machine. Growth applies instantly (window + canvas widen in
+// one SetWindowPos, springs unfold inside); shrink while visible is deferred
+// to EvalSettle; while hidden everything snaps immediately — frozen tracks
+// must never replay a stale width animation on the next wake.
+void DashWindow::ApplyWidthState()
+{
+	if (!shown_)
+	{
+		if (canvasPillW_ != targetPillW_)
+		{
+			canvasPillW_ = targetPillW_;
+			anim_.SnapSpring(AnimId::Make("dash.pillw", 0), targetPillW_);
+			const DashSnapshot& snap = model_.Snapshot();
+			const size_t pinnedCount  = snap.pinned.size();
+			const size_t dynamicCount = snap.dynamic.size();
+			for (size_t i = 0; i < pinnedCount; ++i)
+				anim_.SnapSpring(AnimId::MakeKey("dash.relx", snap.pinned[i].animKey),
+					DashSlotCenterRelX(false, i, pinnedCount, dynamicCount));
+			for (size_t i = 0; i < dynamicCount; ++i)
+				anim_.SnapSpring(AnimId::MakeKey("dash.relx", snap.dynamic[i].animKey),
+					DashSlotCenterRelX(true, i, pinnedCount, dynamicCount));
+			posValid_ = false;
+		}
+		return;
+	}
+
+	if (targetPillW_ > canvasPillW_)
+	{
+		canvasPillW_ = targetPillW_;
+		SyncWindowPosition();
+		InvalidateRect(hwnd_, nullptr, FALSE);
+	}
 }
 
 bool DashWindow::HasActiveAnimations() const
@@ -308,8 +402,46 @@ bool DashWindow::HasActiveAnimations() const
 
 void DashWindow::OnWindowsChanged()
 {
-	if (!hwnd_ || !desktopShell_) return;
+	if (!hwnd_ || !desktopShell_ || !catalog_) return;
 
+	// 1. Model sync — the single source of truth for slots, grouping and order.
+	const float scale = DpiScale();
+	const float screenWidthDip = static_cast<float>(GetSystemMetrics(SM_CXSCREEN)) / scale;
+	const uint64_t rev = model_.Sync(
+		catalog_->DashItems(), catalog_->AllItems(), desktopShell_->RunningWindows(), screenWidthDip);
+
+	const DashSnapshot& snap = model_.Snapshot();
+	targetPillW_ = DashPillWidthDip(snap.pinned.size(), snap.dynamic.size());
+
+	if (rev != lastRevision_)
+	{
+		// 2. Seed entrance animations for newly visible dynamic groups: the
+		//    icon scales/fades in place (relx births AT its target so the
+		//    insertion motion is carried entirely by the neighbours).
+		for (const auto& key : model_.ConsumeNewDynamicKeys())
+		{
+			const uint64_t animKey = DashHashWide(key);
+			anim_.Seed(AnimId::MakeKey("dash.appear", animKey), 0.f);
+			for (size_t i = 0; i < snap.dynamic.size(); ++i)
+			{
+				if (snap.dynamic[i].key == key)
+				{
+					anim_.Seed(AnimId::MakeKey("dash.relx", animKey),
+						DashSlotCenterRelX(true, i, snap.pinned.size(), snap.dynamic.size()));
+					break;
+				}
+			}
+		}
+		lastRevision_ = rev;
+		// Live-state repaint: running dots, focus pills and dynamic icons
+		// change without any mouse input, so the frame must refresh.
+		if (shown_) InvalidateRect(hwnd_, nullptr, FALSE);
+	}
+
+	// 3. Width strategy (expand immediately / shrink on settle / snap hidden).
+	ApplyWidthState();
+
+	// 4. Intellihide obstruction evaluation (unchanged logic).
 	RECT trigger = RestingPillScreenRectPx();
 	InflateRect(&trigger, 4, 4);
 	const bool obstructed = desktopShell_->IsRectObstructed(trigger);
@@ -399,11 +531,9 @@ void DashWindow::RenderFrame()
 		// Fully transparent canvas: the pill and its shadow are the only ink.
 		d2d_.Clear(0, 0.f);
 
-		const float pad = kDashShadowPad;
-		Rect  pillRect{pad, pad, PillWidthDip(), kDashPillHeight};
+		const float canvasCenterX = (canvasPillW_ + 2.f * kDashShadowPad) * 0.5f;
 		UiContext ui{d2d_, anim_, input_};
-		static const std::vector<AppItem> kEmptyItems;
-		hit = RenderDashContents(ui, pillRect, catalog_ ? catalog_->DashItems() : kEmptyItems, desktopShell_);
+		hit = RenderDashContents(ui, canvasCenterX, kDashShadowPad, model_.Snapshot(), *catalog_, &animatedPillW_);
 
 		UINT64 epoch = d2d_.epoch;
 		d2d_.EndFrame();
@@ -412,26 +542,43 @@ void DashWindow::RenderFrame()
 	anim_.EndFrame();
 	input_.clicked = false;
 
-	if (hit.launchIndex >= 0 && catalog_)
+	if (hit.index >= 0 && catalog_ && desktopShell_)
 	{
-		const auto& items = catalog_->DashItems();
-		if (static_cast<size_t>(hit.launchIndex) < items.size())
+		const DashSnapshot& snap = model_.Snapshot();
+		const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+		if (!hit.isDynamic)
 		{
-			const auto& item  = items[static_cast<size_t>(hit.launchIndex)];
-			const bool  shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-			bool        activated = false;
-			if (!shift && desktopShell_)
+			if (static_cast<size_t>(hit.index) < snap.pinned.size())
 			{
-				if (HWND target = desktopShell_->FindRunningWindow(item))
-					activated = ActivateWindow(target);
+				const DashPinnedSlot& slot = snap.pinned[static_cast<size_t>(hit.index)];
+				const auto& items = catalog_->DashItems();
+				bool activated = false;
+				if (!shift && !slot.windows.empty())
+				{
+					if (HWND target = PickActivationWindow(slot.windows))
+						activated = ActivateWindow(target);
+				}
+				if (!activated && slot.index < items.size())
+					AppCatalog::Launch(items[slot.index]);
 			}
-			if (!activated)
-				AppCatalog::Launch(item);
 		}
-	}
-	else if (hit.power && desktopHwnd_)
-	{
-		PostMessageW(desktopHwnd_, WM_CLOSE, 0, 0);
+		else
+		{
+			if (static_cast<size_t>(hit.index) < snap.dynamic.size())
+			{
+				const DashDynamicSlot& slot = snap.dynamic[static_cast<size_t>(hit.index)];
+				bool activated = false;
+				if (!shift && !slot.windows.empty())
+				{
+					if (HWND target = PickActivationWindow(slot.windows))
+						activated = ActivateWindow(target);
+				}
+				// Shift+click force-launches a new instance — except for the
+				// UWP frame host, whose windows can never be relaunched by path.
+				if (!activated && shift && slot.launchable)
+					LaunchAppWithDiagnostics(slot.exePath);
+			}
+		}
 	}
 
 	EvalSettle();
@@ -446,8 +593,7 @@ void DashWindow::RenderAnimatedFrame()
 void DashWindow::UpdateMouseInput(HWND hwnd, LPARAM lParam)
 {
 	// Input lives in window-content DIP space (origin at the window's top
-	// left), so the pill hit-rect is simply (pad, pad, pillW, pillH) — the
-	// exact rectangle the renderer fills, in every slide phase.
+	// left); the pill is centred in that space in every width state.
 	const float scale = DpiScale();
 	input_.mouseX = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
 	input_.mouseY = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
@@ -483,16 +629,17 @@ LRESULT DashWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
 		case WM_NCHITTEST:
 		{
 			// Only the visible pill is interactive; the transparent shadow
-			// margin passes every click straight through to the windows below.
+			// margin AND the spare canvas of a not-yet-shrunk window pass
+			// every click straight through to the windows below.
 			POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
 			RECT  winRc{};
 			GetWindowRect(hwnd, &winRc);
-			const float scale = DpiScale();
-			const float dipX  = (static_cast<float>(pt.x) - static_cast<float>(winRc.left)) / scale;
-			const float dipY  = (static_cast<float>(pt.y) - static_cast<float>(winRc.top)) / scale;
-			const float pad   = kDashShadowPad;
-			if (dipX >= pad && dipX < pad + PillWidthDip() &&
-				dipY >= pad && dipY < pad + kDashPillHeight)
+			const float scale   = DpiScale();
+			const float dipX    = (static_cast<float>(pt.x) - static_cast<float>(winRc.left)) / scale;
+			const float dipY    = (static_cast<float>(pt.y) - static_cast<float>(winRc.top)) / scale;
+			const float centerX = (canvasPillW_ + 2.f * kDashShadowPad) * 0.5f;
+			if (std::fabs(dipX - centerX) < animatedPillW_ * 0.5f &&
+				dipY >= kDashShadowPad && dipY < kDashShadowPad + kDashPillHeight)
 				return HTCLIENT;
 			return HTTRANSPARENT;
 		}

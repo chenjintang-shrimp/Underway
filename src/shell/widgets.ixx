@@ -266,34 +266,42 @@ export bool OverviewAppTile(UiContext& ui, Rect targetRect, int appIndex,
 // with %tile padding (6px) and a 16px radius, not the full click-target rect.
 // The fill is lighten(dash-bg, 7%/9%) per the flat button mixin, blended here
 // over the dock surface so the tile reads as a solid state tint.
-export bool DashAppIcon(UiContext& ui, Rect rect, int index,
-	std::wstring_view exePath, std::wstring_view fallbackLabel, bool isRunning = false)
+export bool DashAppIcon(UiContext& ui, Rect drawRect, Rect targetRect, uint64_t animKey,
+	std::wstring_view iconPath, int iconIndex, std::wstring_view fallbackLabel,
+	bool isRunning, bool isFocused, float appearT)
 {
-	auto& d2d     = ui.d2d;
-	bool  hovered = ui.input.IsHovered(rect);
-	bool  pressed = ui.input.IsPressed(rect);
+	auto& d2d = ui.d2d;
+	// Hit-testing follows the TARGET rect (OverviewAppTile pattern): an icon
+	// must stay clickable even while it is still flying towards its slot.
+	bool hovered = ui.input.IsHovered(targetRect);
+	bool pressed = ui.input.IsPressed(targetRect);
 
 	// Snug visual tile: icon (48) + %tile padding (6) on every side. Upstream
 	// dash.js keeps icons at the 64px base size whenever height allows — the
 	// 48 tier matches our 72px pill proportions.
-	Rect iconBox = rect.Center(48.f, 48.f);
+	Rect iconBox = drawRect.Center(48.f, 48.f);
 	Rect snug    = iconBox.Expand(6.f);
 
 	// lighten() of the ~#353539 dock surface: hover +7% ≈ 0.085 white over,
 	// active +9% ≈ 0.11 — alpha-modulated equivalents of the sass flat states.
-	float overlay = OverlayAlpha(ui, AnimId::Make("dash.overlay", index), hovered, pressed, 0.085f, 0.11f);
+	float overlay = OverlayAlpha(ui, AnimId::MakeKey("dash.overlay", animKey), hovered, pressed, 0.085f, 0.11f);
 	if (overlay > 0.003f)
 		d2d.FillRoundRect(snug, 13.f, 0xFFFFFF, overlay);
 
 	// Feedback is the tint; press keeps only a gentle squash, no positional
 	// travel — upstream dash icons don't translate or magnify on hover.
-	float scaleT = ui.anim.SpringFloat(AnimId::Make("dash.scale", index),
+	float scaleT = ui.anim.SpringFloat(AnimId::MakeKey("dash.scale", animKey),
 		pressed ? 0.95f : 1.f, SpringParams::Snappy());
+	if (appearT < 0.995f)
+		scaleT *= 0.72f + 0.28f * appearT;
 	{
 		float cx = iconBox.CenterX(), cy = iconBox.CenterY();
 		auto  xf = d2d.PushScale(scaleT, scaleT, cx, cy);
+		// Entrance opacity rides in a layer only while actually fading in —
+		// the settled fast path never pays the compositing cost.
+		auto  fade = appearT < 0.995f ? d2d.PushOpacity(appearT) : ScopedOpacity();
 
-		if (!d2d.DrawExeIcon(iconBox, exePath))
+		if (!d2d.DrawExeIcon(iconBox, iconPath, 1.f, iconIndex))
 		{
 			d2d.FillRoundRect(iconBox, 10.f, 0x3A3A40, 1.f);
 			d2d.DrawLabel(iconBox, fallbackLabel.substr(0, 1), 18.f, Gnome::kFg, 0.90f,
@@ -301,31 +309,20 @@ export bool DashAppIcon(UiContext& ui, Rect rect, int index,
 		}
 	}
 
-	// GNOME-style running indicator dot tucked along the bottom edge of the tile
-	float runT = ui.anim.TweenFloat(AnimId::Make("dash.running", index), isRunning ? 1.f : 0.f, kPillFadeSeconds, ease::OutCubic);
+	// GNOME-style running indicator tucked along the bottom edge of the tile:
+	// a 4.4 DIP dot that springs into a 12×3.6 DIP pill while the app owns
+	// the foreground.
+	float runT   = ui.anim.TweenFloat(AnimId::MakeKey("dash.running", animKey), isRunning ? 1.f : 0.f, kPillFadeSeconds, ease::OutCubic);
+	float focusW = ui.anim.SpringFloat(AnimId::MakeKey("dash.focusw", animKey), isFocused ? 12.f : 4.4f, SpringParams::Snappy());
 	if (runT > 0.01f)
-		d2d.FillCircle(rect.CenterX(), rect.Bottom() - 2.f, 2.2f * runT, Gnome::kFg, 0.92f * runT);
+	{
+		const float cx     = drawRect.CenterX();
+		const float bottom = drawRect.Bottom() - 2.f;
+		Rect dot{cx - focusW * 0.5f, bottom - 3.6f * runT, focusW, 3.6f * runT};
+		d2d.FillRoundRect(dot, 1.8f, Gnome::kFg, 0.92f * runT);
+	}
 
-	return ui.input.IsClicked(rect);
-}
-
-// #dash rightmost symbolic button: same snug-tile treatment around the glyph.
-export bool DashPowerButton(UiContext& ui, Rect rect)
-{
-	auto& d2d     = ui.d2d;
-	bool  hovered = ui.input.IsHovered(rect);
-	bool  pressed = ui.input.IsPressed(rect);
-
-	// Snug radius scaled down from the 16px reference: at these dimensions a
-	// full 16 reads as a squircle pill instead of a rounded tile.
-	Rect snug = rect.Center(56.f, 56.f);
-
-	float overlay = OverlayAlpha(ui, AnimId::Make("dash.power", 0), hovered, pressed, 0.085f, 0.11f);
-	if (overlay > 0.003f)
-		d2d.FillRoundRect(snug, 13.f, 0xFFFFFF, overlay);
-
-	d2d.DrawPowerGlyph(rect.CenterX(), rect.CenterY(), 26.f, Gnome::kFg, 0.88f, 1.9f);
-	return ui.input.IsClicked(rect);
+	return ui.input.IsClicked(targetRect);
 }
 
 // #dash container surface: dock elevation shadow, vertical gradient fill and

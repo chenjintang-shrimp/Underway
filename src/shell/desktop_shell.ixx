@@ -9,6 +9,7 @@ module;
 export module shell.desktop;
 import shell.catalog;
 import shell.apps;
+import shell.dash_model;
 
 export inline constexpr UINT WM_APP_TOGGLE_SPOTLIGHT = WM_APP + 1;
 // Posted to the dash window by the low-level mouse hook: wParam = 1 when the
@@ -177,45 +178,6 @@ std::wstring QueryProcessExePath(HWND hwnd)
 	return result;
 }
 
-bool EqualsPathCI(std::wstring_view a, std::wstring_view b)
-{
-	if (a.size() != b.size()) return false;
-	for (size_t i = 0; i < a.size(); ++i)
-	{
-		if (std::towlower(a[i]) != std::towlower(b[i])) return false;
-	}
-	return true;
-}
-
-bool TitleContainsCI(std::wstring_view haystack, std::wstring_view needle)
-{
-	if (needle.empty() || haystack.size() < needle.size()) return false;
-	for (size_t i = 0; i + needle.size() <= haystack.size(); ++i)
-	{
-		bool match = true;
-		for (size_t j = 0; j < needle.size(); ++j)
-		{
-			if (std::towlower(haystack[i + j]) != std::towlower(needle[j]))
-			{
-				match = false;
-				break;
-			}
-		}
-		if (match) return true;
-	}
-	return false;
-}
-
-std::wstring_view FileNameView(std::wstring_view path)
-{
-	const size_t pos = path.find_last_of(L"\\/");
-	return pos == std::wstring_view::npos ? path : path.substr(pos + 1);
-}
-
-bool FileNameEqualsCI(std::wstring_view path, std::wstring_view name)
-{
-	return EqualsPathCI(FileNameView(path), name);
-}
 
 // The extended frame bounds are the actually visible window rectangle
 // (excluding the invisible DWM resize borders); obstructed-area detection
@@ -448,35 +410,7 @@ HWND DesktopShellController::FindRunningWindow(const AppItem& item) const
 	int  bestScore = -1;
 	for (const auto& w : runningWindows_)
 	{
-		int base = 0;
-		if (EqualsPathCI(w.exePath, item.exePath))
-		{
-			base = 100;
-		}
-		else if (!item.exePath.empty() &&
-			EqualsPathCI(FileNameView(w.exePath), FileNameView(item.exePath)))
-		{
-			// Same binary launched through a different path spelling or a
-			// 32/64-bit System32 redirection variant.
-			base = 80;
-		}
-		else if (item.useConhost &&
-			(FileNameEqualsCI(w.exePath, L"conhost.exe") || FileNameEqualsCI(w.exePath, L"powershell.exe")) &&
-			TitleContainsCI(w.title, L"powershell"))
-		{
-			// Console-hosted PowerShell: the window process is conhost.exe,
-			// so the title carries the only reliable identity.
-			base = 70;
-		}
-		else if (item.useBestTerminal &&
-			FileNameEqualsCI(item.exePath, L"cmd.exe") &&
-			(FileNameEqualsCI(w.exePath, L"conhost.exe") || FileNameEqualsCI(w.exePath, L"cmd.exe")) &&
-			!TitleContainsCI(w.title, L"powershell"))
-		{
-			// The Terminal entry fell back to plain cmd.exe: match console
-			// windows that are NOT PowerShell so the two never cross-wire.
-			base = 70;
-		}
+		const int base = ScoreWindowForPinned(w.exePath, w.title, item.exePath, item.useConhost, item.useBestTerminal);
 		if (base <= 0) continue;
 
 		const int score = base + (w.active ? 10 : 0) + (!w.minimized ? 5 : 0);

@@ -26,6 +26,7 @@ import shell.catalog;
 import shell.desktop;
 import shell.spotlight;
 import shell.dash;
+import shell.dash_model;
 
 struct AppState
 {
@@ -575,11 +576,12 @@ static int RunSelfTest(bool hoverDash, bool spotlightMode)
 			}
 			else if (hoverDash)
 			{
-				// The independent dock, rendered exactly like its live window:
-				// fully transparent canvas, pill + shadow are the only ink.
-				// Hover parks over the second tile and 30 spring frames settle
-				// the hover state; running dots are seeded deterministically
-				// for the pinned entries so the idle dot path is verified too.
+				// The independent hybrid dock, rendered exactly like its live
+				// window: fully transparent canvas, pill + shadow are the only
+				// ink. Hover parks over the second pinned tile and 30 spring
+				// frames settle the state; fake running windows feed the model
+				// so pinned attribution, dynamic grouping and the focus-pill
+				// indicator are all verified in one deterministic frame.
 				{
 					const auto& pinned = state.catalog.DashItems();
 					std::vector<RunningWindowInfo> fakeWindows;
@@ -590,22 +592,44 @@ static int RunSelfTest(bool hoverDash, bool spotlightMode)
 						w.hwnd     = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1000 + i));
 						w.title    = pinned[i].title;
 						w.exePath  = pinned[i].exePath;
+						w.active   = (i == 0); // notepad owns the foreground → elongated focus pill
 						w.boundsPx = RECT{0, 0, 400, 300};
 						fakeWindows.push_back(std::move(w));
 					}
+					// Two non-pinned dynamic groups. calc.exe is a path string
+					// only — even where the binary no longer exists the icon
+					// extraction failure itself verifies the letter-fallback
+					// tile, so either outcome is a valid selftest render.
+					RunningWindowInfo ex{};
+					ex.hwnd     = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x2001));
+					ex.title    = L"Documents";
+					ex.exePath  = L"C:\\Windows\\explorer.exe";
+					ex.boundsPx = RECT{0, 0, 400, 300};
+					fakeWindows.push_back(std::move(ex));
+					RunningWindowInfo calc{};
+					calc.hwnd     = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x2002));
+					calc.title    = L"Calculator";
+					calc.exePath  = L"C:\\Windows\\System32\\calc.exe";
+					calc.boundsPx = RECT{0, 0, 400, 300};
+					fakeWindows.push_back(std::move(calc));
 					state.desktopShell.SetRunningWindowsForTesting(std::move(fakeWindows));
 				}
-				Rect pillRect{
-					(static_cast<float>(kW) - DashPillWidthDip(state.catalog.DashItems().size())) * 0.5f,
-					static_cast<float>(kH) - kDashRestingGap - kDashPillHeight,
-					DashPillWidthDip(state.catalog.DashItems().size()),
-					kDashPillHeight};
-				if (state.catalog.DashItems().size() > 1)
+				DashModel model;
+				model.Sync(state.catalog.DashItems(), state.catalog.AllItems(),
+					state.desktopShell.RunningWindows(), static_cast<float>(kW));
+				const DashSnapshot& snapshot = model.Snapshot();
+				// Simulate the live window's entrance seeding so the dynamic
+				// icons settle INSIDE the 30-frame loop instead of popping.
+				for (const auto& key : model.ConsumeNewDynamicKeys())
+					state.anim.Seed(AnimId::MakeKey("dash.appear", DashHashWide(key)), 0.f);
+
+				const float canvasCenterX = static_cast<float>(kW) * 0.5f;
+				const float pillTopY      = static_cast<float>(kH) - kDashRestingGap - kDashPillHeight;
+				if (snapshot.pinned.size() > 1)
 				{
-					Rect secondTile = RowLayout::Inside(pillRect, kDashPadX, 8.f).NextLeft(kDashTile, kDashGap);
-					secondTile.x += kDashTile + kDashGap;
-					state.input.mouseX = secondTile.CenterX();
-					state.input.mouseY = secondTile.CenterY();
+					const float relX = DashSlotCenterRelX(false, 1, snapshot.pinned.size(), snapshot.dynamic.size());
+					state.input.mouseX = canvasCenterX + relX;
+					state.input.mouseY = pillTopY + kDashPillHeight * 0.5f;
 				}
 				for (int frame = 0; frame < 30; ++frame)
 				{
@@ -616,7 +640,7 @@ static int RunSelfTest(bool hoverDash, bool spotlightMode)
 					{
 						state.d2d.Clear(0, 0.f);
 						UiContext ui{state.d2d, state.anim, state.input};
-						RenderDashContents(ui, pillRect, state.catalog.DashItems(), &state.desktopShell);
+						RenderDashContents(ui, canvasCenterX, pillTopY, snapshot, state.catalog, nullptr);
 						state.d2d.EndFrame();
 					}
 					state.anim.EndFrame();

@@ -2,15 +2,25 @@
 // UnderwayTests — pure-logic unit tests for the shell rendering infrastructure.
 // These cover value types and math only: no window, no GPU, no D2D objects.
 //
+#include <Windows.h>
+#ifdef near
+#undef near
+#endif
+#ifdef far
+#undef far
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
 #include <string>
+#include <vector>
 
 import shell.layout;
 import shell.color;
 import shell.anim;
 import shell.shadow;
+import shell.catalog;
+import shell.dash_model;
 
 namespace
 {
@@ -300,6 +310,235 @@ void TestElevationPresets()
 	CHECK(ambient.color.a < key.color.a);
 }
 
+void TestDashModel()
+{
+	// ---- width formula -----------------------------------------------------
+	CHECK_NEAR(DashPillWidthDip(4, 0), 272.f, 1e-4f);
+	CHECK_NEAR(DashPillWidthDip(4, 2), 410.f, 1e-4f);
+	CHECK_NEAR(DashPillWidthDip(0, 0), 24.f, 1e-4f);
+	// Separator only when both groups are non-empty.
+	CHECK_NEAR(DashPillWidthDip(0, 2) - DashPillWidthDip(0, 0), 2.f * kDashTile + kDashGap, 1e-4f);
+
+	// Screen-width cap: generous on a large screen, zero on a tiny one.
+	CHECK(DashMaxDynamicSlots(2560.f, 4) > 10);
+	CHECK(DashMaxDynamicSlots(200.f, 4) == 0);
+	{
+		// pill(4,n) = 282 + 64n; at 736 DIP the width guard is 608, so
+		// n=5 (602) fits while n=6 (666) does not.
+		CHECK(DashMaxDynamicSlots(736.f, 4) == 5);
+	}
+
+	// ---- pinned attribution -------------------------------------------------
+	auto makePinned = [] {
+		AppItem notepad{};
+		notepad.id      = L"pinned:Notepad";
+		notepad.title   = L"Notepad";
+		notepad.exePath = L"C:\\Windows\\System32\\notepad.exe";
+
+		AppItem terminal{};
+		terminal.id              = L"pinned:Terminal";
+		terminal.title           = L"Terminal";
+		terminal.exePath         = L"C:\\Windows\\System32\\cmd.exe";
+		terminal.useBestTerminal = true;
+
+		AppItem powershell{};
+		powershell.id         = L"pinned:PowerShell";
+		powershell.title      = L"PowerShell";
+		powershell.exePath    = L"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+		powershell.useConhost = true;
+
+		AppItem taskmgr{};
+		taskmgr.id      = L"pinned:Task Manager";
+		taskmgr.title   = L"Task Manager";
+		taskmgr.exePath = L"C:\\Windows\\System32\\taskmgr.exe";
+
+		return std::vector<AppItem>{notepad, terminal, powershell, taskmgr};
+	};
+	auto pinnedItems = makePinned();
+
+	auto makeWindow = [](uintptr_t hwnd, std::wstring_view exe, std::wstring_view title, bool active = false, bool minimized = false) {
+		RunningWindowInfo w{};
+		w.hwnd      = reinterpret_cast<HWND>(hwnd);
+		w.exePath   = exe;
+		w.title     = title;
+		w.active    = active;
+		w.minimized = minimized;
+		return w;
+	};
+
+	{
+		DashModel model;
+		std::vector<RunningWindowInfo> wins{
+			makeWindow(0x1001, L"C:\\Windows\\System32\\notepad.exe", L"Untitled"),
+			makeWindow(0x1002, L"C:\\Windows\\System32\\conhost.exe", L"Windows PowerShell"),
+			makeWindow(0x1003, L"C:\\Windows\\System32\\conhost.exe", L"Command Prompt"),
+		};
+		model.Sync(pinnedItems, pinnedItems, wins, 2560.f);
+		const DashSnapshot& snap = model.Snapshot();
+		CHECK(snap.pinned.size() == 4);
+		// notepad window → slot 0
+		CHECK(snap.pinned[0].running && snap.pinned[0].windows.size() == 1);
+		CHECK(snap.pinned[0].windows[0].hwnd == reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1001)));
+		// powershell console → slot 2, cmd console → slot 1 (no cross-wiring)
+		CHECK(snap.pinned[2].running && snap.pinned[2].windows[0].hwnd == reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1002)));
+		CHECK(snap.pinned[1].running && snap.pinned[1].windows[0].hwnd == reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1003)));
+		CHECK(!snap.pinned[3].running);
+		// nothing leaks into the dynamic area
+		CHECK(snap.dynamic.empty());
+	}
+
+	// ---- dynamic aggregation ------------------------------------------------
+	{
+		DashModel model;
+		std::vector<RunningWindowInfo> wins{
+			makeWindow(0x2001, L"C:\\Windows\\explorer.exe", L"Documents"),
+			makeWindow(0x2002, L"C:\\Windows\\explorer.exe", L"Downloads"),
+			makeWindow(0x2003, L"C:\\Windows\\System32\\ApplicationFrameHost.exe", L"Settings"),
+			makeWindow(0x2004, L"C:\\Windows\\System32\\ApplicationFrameHost.exe", L"Calculator"),
+		};
+		model.Sync(pinnedItems, pinnedItems, wins, 2560.f);
+		const DashSnapshot& snap = model.Snapshot();
+		CHECK(snap.dynamic.size() == 3);
+		// both explorer windows collapse into ONE slot in enumeration order
+		CHECK(snap.dynamic[0].windows.size() == 2);
+		CHECK(snap.dynamic[0].windows[0].hwnd == reinterpret_cast<HWND>(static_cast<uintptr_t>(0x2001)));
+		CHECK(snap.dynamic[0].windows[1].hwnd == reinterpret_cast<HWND>(static_cast<uintptr_t>(0x2002)));
+		CHECK(snap.dynamic[0].key == L"exe:c:\\windows\\explorer.exe");
+		// UWP hosts split by title
+		CHECK(snap.dynamic[1].key == L"uwp:settings");
+		CHECK(snap.dynamic[2].key == L"uwp:calculator");
+		// UWP frame host is not relaunchable
+		CHECK(!snap.dynamic[1].launchable);
+		CHECK(snap.dynamic[0].launchable);
+	}
+
+	// ---- stable ordering + cap ----------------------------------------------
+	{
+		DashModel model;
+		auto win3 = [&](bool cActive) {
+			return std::vector<RunningWindowInfo>{
+				makeWindow(0x3001, L"C:\\apps\\alpha.exe", L"A"),
+				makeWindow(0x3002, L"C:\\apps\\beta.exe", L"B"),
+				makeWindow(0x3003, L"C:\\apps\\gamma.exe", L"C", cActive),
+			};
+		};
+		model.Sync(pinnedItems, pinnedItems, win3(false), 2560.f);
+		CHECK(model.Snapshot().dynamic.size() == 3);
+		CHECK(model.Snapshot().dynamic[0].title == L"alpha.exe");
+		CHECK(model.Snapshot().dynamic[1].title == L"beta.exe");
+		CHECK(model.Snapshot().dynamic[2].title == L"gamma.exe");
+
+		// Focus change must never reorder.
+		uint64_t revBefore = model.Revision();
+		model.Sync(pinnedItems, pinnedItems, win3(true), 2560.f);
+		CHECK(model.Snapshot().dynamic[0].key == L"exe:c:\\apps\\alpha.exe");
+		CHECK(model.Snapshot().dynamic[2].key == L"exe:c:\\apps\\gamma.exe");
+		CHECK(model.Revision() > revBefore); // focus change IS a visible change
+		CHECK(model.Snapshot().dynamic[2].focused);
+
+		// Closing beta keeps the survivors in their original order.
+		std::vector<RunningWindowInfo> ac{
+			makeWindow(0x3001, L"C:\\apps\\alpha.exe", L"A"),
+			makeWindow(0x3003, L"C:\\apps\\gamma.exe", L"C"),
+		};
+		model.Sync(pinnedItems, pinnedItems, ac, 2560.f);
+		CHECK(model.Snapshot().dynamic.size() == 2);
+		CHECK(model.Snapshot().dynamic[0].key == L"exe:c:\\apps\\alpha.exe");
+		CHECK(model.Snapshot().dynamic[1].key == L"exe:c:\\apps\\gamma.exe");
+
+		// Revision stability: identical input twice must not advance.
+		uint64_t rev = model.Revision();
+		model.Sync(pinnedItems, pinnedItems, ac, 2560.f);
+		CHECK(model.Revision() == rev);
+		// A mere title change does not advance the revision either.
+		std::vector<RunningWindowInfo> renamed{
+			makeWindow(0x3001, L"C:\\apps\\alpha.exe", L"A — renamed"),
+			makeWindow(0x3003, L"C:\\apps\\gamma.exe", L"C"),
+		};
+		model.Sync(pinnedItems, pinnedItems, renamed, 2560.f);
+		CHECK(model.Revision() == rev);
+	}
+
+	// ---- cap truncation keeps the foreground group visible -------------------
+	{
+		DashModel model;
+		std::vector<RunningWindowInfo> wins;
+		for (int i = 0; i < 8; ++i)
+		{
+			wchar_t path[64]{};
+			swprintf_s(path, L"C:\\apps\\app%d.exe", i);
+			wchar_t title[16]{};
+			swprintf_s(title, L"App%d", i);
+			wins.push_back(makeWindow(0x4000 + static_cast<uintptr_t>(i), path, title, i == 7));
+		}
+		// cap == 5 at 736 DIP: keys 0..4 would survive, but the ACTIVE key 7
+		// is truncated and must replace the last visible slot.
+		model.Sync(pinnedItems, pinnedItems, wins, 736.f);
+		const DashSnapshot& snap = model.Snapshot();
+		CHECK(snap.dynamic.size() == 5);
+		CHECK(snap.dynamic[0].key == L"exe:c:\\apps\\app0.exe");
+		CHECK(snap.dynamic[3].key == L"exe:c:\\apps\\app3.exe");
+		CHECK(snap.dynamic[4].key == L"exe:c:\\apps\\app7.exe");
+		CHECK(snap.dynamic[4].focused);
+	}
+
+	// ---- new-key consumption -------------------------------------------------
+	{
+		DashModel model;
+		std::vector<RunningWindowInfo> wins{
+			makeWindow(0x5001, L"C:\\apps\\one.exe", L"One"),
+		};
+		model.Sync(pinnedItems, pinnedItems, wins, 2560.f);
+		auto keys = model.ConsumeNewDynamicKeys();
+		CHECK(keys.size() == 1 && keys[0] == L"exe:c:\\apps\\one.exe");
+		// Consumed: the same sync state must not re-report.
+		CHECK(model.ConsumeNewDynamicKeys().empty());
+		// An unchanged window list yields no new keys after the next sync.
+		model.Sync(pinnedItems, pinnedItems, wins, 2560.f);
+		CHECK(model.ConsumeNewDynamicKeys().empty());
+		// A genuinely new group reports exactly itself.
+		wins.push_back(makeWindow(0x5002, L"C:\\apps\\two.exe", L"Two"));
+		model.Sync(pinnedItems, pinnedItems, wins, 2560.f);
+		keys = model.ConsumeNewDynamicKeys();
+		CHECK(keys.size() == 1 && keys[0] == L"exe:c:\\apps\\two.exe");
+	}
+
+	// ---- activation picking --------------------------------------------------
+	{
+		auto ref = [](uintptr_t hwnd, bool active, bool minimized) {
+			return DashWindowRef{reinterpret_cast<HWND>(hwnd), active, minimized};
+		};
+		CHECK(PickActivationWindow({}) == nullptr);
+
+		// No active: first non-minimized wins.
+		std::vector<DashWindowRef> noActive{ref(0x11, false, true), ref(0x22, false, false), ref(0x33, false, false)};
+		CHECK(PickActivationWindow(noActive) == reinterpret_cast<HWND>(static_cast<uintptr_t>(0x22)));
+		// All minimized: the first window.
+		std::vector<DashWindowRef> allMin{ref(0x11, false, true), ref(0x22, false, true)};
+		CHECK(PickActivationWindow(allMin) == reinterpret_cast<HWND>(static_cast<uintptr_t>(0x11)));
+		// Active + multi-window: the tail of the Z order (ring cycling).
+		std::vector<DashWindowRef> active{ref(0x11, true, false), ref(0x22, false, false), ref(0x33, false, false)};
+		CHECK(PickActivationWindow(active) == reinterpret_cast<HWND>(static_cast<uintptr_t>(0x33)));
+		// Single window already active: itself.
+		std::vector<DashWindowRef> single{ref(0x11, true, false)};
+		CHECK(PickActivationWindow(single) == reinterpret_cast<HWND>(static_cast<uintptr_t>(0x11)));
+	}
+
+	// ---- slot-centre geometry ------------------------------------------------
+	{
+		// With only pinned slots, the layout is symmetric around the pill centre.
+		const float first = DashSlotCenterRelX(false, 0, 4, 0);
+		const float last  = DashSlotCenterRelX(false, 3, 4, 0);
+		CHECK_NEAR(first + last, 0.f, 1e-4f);
+		CHECK_NEAR(last - first, 3.f * (kDashTile + kDashGap), 1e-4f);
+		// A dynamic slot must sit exactly one separator-width to the right of
+		// where a pinned slot at the same linear position would be.
+		const float pinned1 = DashSlotCenterRelX(false, 0, 4, 1);
+		const float dyn0    = DashSlotCenterRelX(true, 0, 4, 1);
+		CHECK(dyn0 > pinned1);
+	}
+}
+
 int main()
 {
 	TestRect();
@@ -310,6 +549,7 @@ int main()
 	TestAnimator();
 	TestShadowMath();
 	TestElevationPresets();
+	TestDashModel();
 
 	std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
 	if (g_failures == 0)
