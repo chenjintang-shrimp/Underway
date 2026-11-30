@@ -6,6 +6,7 @@ module;
 #include <string>
 #include <string_view>
 #include <variant>
+#include <vector>
 
 export module shell.dash;
 import shell.layout;
@@ -17,6 +18,7 @@ import shell.apps;
 import shell.catalog;
 import shell.desktop;
 import shell.dash_model;
+import shell.popup_menu;
 
 // ---------------------------------------------------------------------------
 // shell.dash — the independent floating hybrid #dash window.
@@ -147,8 +149,10 @@ public:
 	void RenderAnimatedFrame();
 
 private:
-	static constexpr UINT_PTR kDwellTimerId = 1;
-	static constexpr UINT_PTR kPollTimerId  = 2;
+	static constexpr UINT_PTR kDwellTimerId   = 1;
+	static constexpr UINT_PTR kPollTimerId    = 2;
+	static constexpr UINT_PTR kTooltipTimerId = 3;
+	static constexpr UINT     kTooltipMs      = 600;
 	static constexpr UINT     kDwellMs      = 90;
 
 	static AnimId SlideId() { return AnimId::Make("dash.slide", 0); }
@@ -200,6 +204,32 @@ private:
 	int   lastX_{0};
 	int   lastY_{0};
 	bool  posValid_{false};
+
+	// Owned child floaters: the activatable context menu and the NOACTIVATE
+	// hover tooltip. Both are plain members so their lifetime follows the dash.
+	PopupMenuWindow popupMenu_;
+	TooltipWindow   tooltip_;
+
+	// Hover-tooltip state machine: the 600ms one-shot timer arms on slot entry
+	// and re-arms whenever the hovered slot identity changes.
+	uint64_t hoverSlotKey_{0};
+	bool     tooltipVisible_{false};
+
+	// Context-menu target snapshot: resolved once when the menu opens so the
+	// click dispatcher survives later model revisions.
+	bool menuDynamic_{false};
+	int  menuSlotIndex_{-1};
+	std::wstring menuExePath_;
+	std::wstring menuTitle_;
+	std::wstring menuIconPath_;
+	std::vector<HWND> menuWindows_;
+
+	void OpenContextMenu(int slotHit, bool isDynamic, int screenXpx, int screenYpx);
+	void OnPopupItemClicked(int index);
+	void UpdateTooltipHover();
+	void HideTooltip();
+	void ShowTooltipForSlot(uint64_t key);
+	int  SlotAtInputPoint() const; // DashSlotIndexAtRelX encoding, 0 = none
 };
 
 module :private;
@@ -300,6 +330,12 @@ bool DashWindow::Create(
 		nullptr, nullptr, hInstance, this);
 	if (!hwnd_) return false;
 
+	// Owned child floaters: the activatable context menu and the passive
+	// hover tooltip. The menu routes its selection back here by id.
+	if (popupMenu_.Create(hInstance, forceD2D10))
+		popupMenu_.onSelect = [this](int id) { OnPopupItemClicked(id); };
+	tooltip_.Create(hInstance, forceD2D10);
+
 
 	// The slide track gets garbage-collected while the window sleeps hidden;
 	// every EnsureShown re-seeds from the last rendered value. Birth starts
@@ -316,7 +352,10 @@ void DashWindow::Destroy()
 	if (hwnd_)
 	{
 		KillTimer(hwnd_, kDwellTimerId);
+		KillTimer(hwnd_, kTooltipTimerId);
+		popupMenu_.Destroy();
 		KillTimer(hwnd_, kPollTimerId);
+		tooltip_.Destroy();
 		DestroyWindow(hwnd_);
 		hwnd_ = nullptr;
 	}
@@ -599,6 +638,224 @@ void DashWindow::UpdateMouseInput(HWND hwnd, LPARAM lParam)
 	input_.mouseY = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
 }
 
+// --- Context menu + hover tooltip -------------------------------------------
+
+int DashWindow::SlotAtInputPoint() const
+{
+	// Only the pill strip counts; the shadow margin is dead space.
+	if (input_.mouseY < kDashShadowPad || input_.mouseY >= kDashShadowPad + kDashPillHeight)
+		return 0;
+	const auto& snap = model_.Snapshot();
+	const float centerX = (canvasPillW_ + 2.f * kDashShadowPad) * 0.5f;
+	return DashSlotIndexAtRelX(input_.mouseX - centerX, snap.pinned.size(), snap.dynamic.size());
+}
+
+void DashWindow::OpenContextMenu(int slotHit, bool isDynamic, int screenXpx, int screenYpx)
+{
+	if (!catalog_ || slotHit < 0) return;
+	const auto& snap = model_.Snapshot();
+
+	bool pinnedSlot = false;
+	bool launchable = false;
+	size_t pinnedIndex = 0;
+	std::vector<std::wstring> titles;
+	size_t focusedIndex = 0;
+	menuWindows_.clear();
+	menuExePath_.clear();
+	menuTitle_.clear();
+	menuIconPath_.clear();
+
+	if (!isDynamic)
+	{
+		if (static_cast<size_t>(slotHit) >= snap.pinned.size()) return;
+		const DashPinnedSlot& slot = snap.pinned[static_cast<size_t>(slotHit)];
+		pinnedSlot  = true;
+		pinnedIndex = slotHit;
+		menuSlotIndex_ = slotHit;
+		const auto& items = catalog_->DashItems();
+		if (slot.index < items.size())
+		{
+			menuExePath_  = items[slot.index].exePath;
+			menuTitle_    = items[slot.index].title;
+			menuIconPath_ = items[slot.index].iconPath;
+		}
+		launchable = !menuExePath_.empty();
+		for (const auto& w : slot.windows)
+		{
+			titles.push_back(w.title);
+			menuWindows_.push_back(w.hwnd);
+			if (w.active) focusedIndex = titles.size() - 1;
+		}
+	}
+	else
+	{
+		if (static_cast<size_t>(slotHit) >= snap.dynamic.size()) return;
+		const DashDynamicSlot& slot = snap.dynamic[static_cast<size_t>(slotHit)];
+		menuSlotIndex_ = slotHit;
+		menuDynamic_   = true;
+		menuExePath_   = slot.exePath;
+		menuTitle_     = slot.title;
+		menuIconPath_  = slot.iconPath;
+		launchable     = slot.launchable;
+		for (const auto& w : slot.windows)
+		{
+			titles.push_back(w.title);
+			menuWindows_.push_back(w.hwnd);
+			if (w.active) focusedIndex = titles.size() - 1;
+		}
+	}
+	menuDynamic_ = isDynamic;
+
+	auto items = BuildDashContextMenuItems(pinnedSlot, launchable, pinnedIndex,
+		snap.pinned.size(), titles, focusedIndex);
+	if (items.empty()) return;
+	HideTooltip();
+	popupMenu_.Show(std::move(items), screenXpx, screenYpx);
+}
+
+void DashWindow::OnPopupItemClicked(int id)
+{
+	if (!catalog_ || menuSlotIndex_ < 0) return;
+	const size_t slotIndex = static_cast<size_t>(menuSlotIndex_);
+
+	if (id >= kMenuIdWindowBase)
+	{
+		const size_t wi = static_cast<size_t>(id - kMenuIdWindowBase);
+		if (wi < menuWindows_.size() && menuWindows_[wi])
+			ActivateWindow(menuWindows_[wi]);
+		return;
+	}
+
+	switch (id)
+	{
+		case kMenuIdNewWindow:
+			if (!menuExePath_.empty())
+				LaunchAppWithDiagnostics(menuExePath_);
+			break;
+
+		case kMenuIdMoveLeft:
+			if (!menuDynamic_) catalog_->MovePinnedInDash(slotIndex, -1);
+			break;
+		case kMenuIdMoveRight:
+			if (!menuDynamic_) catalog_->MovePinnedInDash(slotIndex, +1);
+			break;
+
+		case kMenuIdUnpin:
+			if (!menuDynamic_) catalog_->UnpinFromDash(slotIndex);
+			break;
+		case kMenuIdPin:
+			if (menuDynamic_ && !menuExePath_.empty())
+			{
+				DashPinRecord record{};
+				record.id        = menuExePath_;
+				record.title     = menuTitle_;
+				record.exePath   = menuExePath_;
+				record.iconPath  = menuIconPath_;
+				catalog_->PinToDash(record);
+			}
+			break;
+
+		case kMenuIdCloseWindow:
+			if (!menuWindows_.empty() && menuWindows_[0])
+				PostMessageW(menuWindows_[0], WM_CLOSE, 0, 0);
+			break;
+		case kMenuIdCloseAllWindows:
+			for (HWND w : menuWindows_)
+				if (w) PostMessageW(w, WM_CLOSE, 0, 0);
+			break;
+	}
+}
+
+void DashWindow::HideTooltip()
+{
+	if (tooltipVisible_ || tooltip_.IsVisible())
+		tooltip_.Hide();
+	tooltipVisible_ = false;
+	hoverSlotKey_   = 0;
+	if (hwnd_) KillTimer(hwnd_, kTooltipTimerId);
+}
+
+void DashWindow::ShowTooltipForSlot(uint64_t key)
+{
+	const auto& snap = model_.Snapshot();
+	std::wstring text;
+	int slotCenterXDip = 0;
+
+	const float centerX = (canvasPillW_ + 2.f * kDashShadowPad) * 0.5f;
+	const float pillW   = DashPillWidthDip(snap.pinned.size(), snap.dynamic.size());
+
+	for (size_t i = 0; i < snap.pinned.size(); ++i)
+	{
+		if (snap.pinned[i].animKey != key) continue;
+		const auto& items = catalog_->DashItems();
+		if (snap.pinned[i].index < items.size()) text = items[snap.pinned[i].index].title;
+		slotCenterXDip = static_cast<int>(centerX + DashSlotCenterRelX(false, i, snap.pinned.size(), snap.dynamic.size()) + 0.5f);
+		break;
+	}
+	if (text.empty())
+	{
+		for (size_t i = 0; i < snap.dynamic.size(); ++i)
+		{
+			if (snap.dynamic[i].animKey != key) continue;
+			text = snap.dynamic[i].title;
+			slotCenterXDip = static_cast<int>(centerX + DashSlotCenterRelX(true, i, snap.pinned.size(), snap.dynamic.size()) + 0.5f);
+			break;
+		}
+	}
+	if (text.empty()) return;
+
+	RECT winRc{};
+	GetWindowRect(hwnd_, &winRc);
+	const float scale = DpiScale();
+	const int centerXpx = winRc.left + static_cast<int>(slotCenterXDip * scale + 0.5f);
+	// Anchor the tooltip's bottom at the pill's top edge in screen pixels.
+	const int bottomYpx = winRc.top + static_cast<int>(kDashShadowPad * scale + 0.5f) - 4;
+	tooltip_.Show(text, centerXpx, bottomYpx);
+	tooltipVisible_ = true;
+}
+
+void DashWindow::UpdateTooltipHover()
+{
+	if (!shown_ || popupMenu_.IsVisible())
+	{
+		HideTooltip();
+		return;
+	}
+	const int hit = SlotAtInputPoint();
+	if (hit == 0)
+	{
+		HideTooltip();
+		return;
+	}
+	const bool isDynamic = hit < 0;
+	const size_t idx = static_cast<size_t>((std::abs)(hit) - 1);
+	const auto& snap = model_.Snapshot();
+	uint64_t key = 0;
+	if (!isDynamic)
+	{
+		if (idx >= snap.pinned.size()) { HideTooltip(); return; }
+		key = snap.pinned[idx].animKey;
+	}
+	else
+	{
+		if (idx >= snap.dynamic.size()) { HideTooltip(); return; }
+		key = snap.dynamic[idx].animKey;
+	}
+	if (key != hoverSlotKey_)
+	{
+		// Slot hop while visible: zero-delay retarget instead of re-arming
+		// the dwell timer — GNOME switches instantly once the tooltip is up.
+		hoverSlotKey_ = key;
+		if (tooltipVisible_)
+		{
+			ShowTooltipForSlot(key);
+			return;
+		}
+		KillTimer(hwnd_, kTooltipTimerId);
+		SetTimer(hwnd_, kTooltipTimerId, kTooltipMs, nullptr);
+	}
+}
+
 LRESULT CALLBACK DashWindow::StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
 	if (msg == WM_NCCREATE)
@@ -697,7 +954,7 @@ LRESULT DashWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
 			}
 			if (wParam == kPollTimerId)
 			{
-				if (peeking_ && !input_.mouseDown && !CursorInsidePeekHotZone())
+				if (peeking_ && !input_.mouseDown && !popupMenu_.IsVisible() && !CursorInsidePeekHotZone())
 				{
 					peeking_    = false;
 					targetOpen_ = false;
@@ -721,10 +978,18 @@ LRESULT DashWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
 				EvalSettle();
 				return 0;
 			}
+			if (wParam == kTooltipTimerId)
+			{
+				KillTimer(hwnd, kTooltipTimerId);
+				if (!tooltipVisible_ && hoverSlotKey_ != 0 && !popupMenu_.IsVisible())
+					ShowTooltipForSlot(hoverSlotKey_);
+				return 0;
+			}
 			return 0;
 
 		case WM_MOUSEMOVE:
 			UpdateMouseInput(hwnd, lParam);
+			UpdateTooltipHover();
 			if (!trackingMouse_)
 			{
 				TRACKMOUSEEVENT tr{sizeof(tr), TME_LEAVE, hwnd, 0};
@@ -736,7 +1001,7 @@ LRESULT DashWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
 		case WM_MOUSELEAVE:
 			trackingMouse_ = false;
 			input_.mouseX  = input_.mouseY = -1.f;
-			InvalidateRect(hwnd, nullptr, FALSE);
+			HideTooltip();
 			return 0;
 
 		case WM_LBUTTONDOWN:
@@ -759,6 +1024,19 @@ LRESULT DashWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
 			}
 			return 0;
 
+		case WM_RBUTTONUP:
+		{
+			UpdateMouseInput(hwnd, lParam);
+			const int hit = SlotAtInputPoint();
+			if (hit != 0)
+			{
+				POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+				ClientToScreen(hwnd, &pt);
+				OpenContextMenu((std::abs)(hit) - 1, hit < 0, pt.x, pt.y);
+			}
+			return 0;
+		}
+
 		case WM_CAPTURECHANGED:
 			if (input_.mouseDown)
 			{
@@ -778,6 +1056,9 @@ LRESULT DashWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
 
 		case WM_DESTROY:
 			KillTimer(hwnd, kDwellTimerId);
+			KillTimer(hwnd, kTooltipTimerId);
+			HideTooltip();
+			popupMenu_.Hide();
 			KillTimer(hwnd, kPollTimerId);
 			return 0;
 

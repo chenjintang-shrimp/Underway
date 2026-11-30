@@ -101,6 +101,18 @@ export constexpr float kDashShadowPad   = 48.f;
 // Resting gap between the pill's bottom edge and the screen bottom.
 export constexpr float kDashRestingGap  = 12.f;
 
+export constexpr bool DashShouldRender(size_t pinnedCount, size_t dynamicCount)
+{
+	return pinnedCount != 0 || dynamicCount != 0;
+}
+
+export inline std::wstring DashTooltipText(std::wstring_view appName, size_t windowCount)
+{
+	std::wstring text{appName};
+	if (windowCount > 1) text += L" (" + std::to_wstring(windowCount) + L")";
+	return text;
+}
+
 export inline float DashPillWidthDip(size_t pinnedCount, size_t dynamicCount)
 {
 	const float pinnedW  = pinnedCount  == 0 ? 0.f
@@ -143,6 +155,28 @@ export inline float DashSlotCenterRelX(bool dynamic, size_t indexInGroup, size_t
 		center = kDashPadX + pinnedW + sep + indexInGroup * (kDashTile + kDashGap) + kDashTile * 0.5f;
 	}
 	return center - DashPillWidthDip(pinnedCount, dynamicCount) * 0.5f;
+}
+
+// Inverse of DashSlotCenterRelX: which slot (if any) owns the horizontal
+// offset xRel from the pill centre, given a pill y-centre test. Indices are
+// positive for pinned slots (index+1) and negative for dynamic slots
+// (-(index+1)); 0 means padding/separator — dead space. Shared by the dash
+// hit-test, tooltip hover and context-menu lookup.
+export inline int DashSlotIndexAtRelX(float xRel, size_t pinnedCount, size_t dynamicCount)
+{
+	for (size_t i = 0; i < pinnedCount; ++i)
+	{
+		const float c = DashSlotCenterRelX(false, i, pinnedCount, dynamicCount);
+		if (xRel >= c - kDashTile * 0.5f && xRel < c + kDashTile * 0.5f)
+			return static_cast<int>(i) + 1;
+	}
+	for (size_t i = 0; i < dynamicCount; ++i)
+	{
+		const float c = DashSlotCenterRelX(true, i, pinnedCount, dynamicCount);
+		if (xRel >= c - kDashTile * 0.5f && xRel < c + kDashTile * 0.5f)
+			return -(static_cast<int>(i) + 1);
+	}
+	return 0;
 }
 
 // Base attribution score of a window for a pinned entry: exact path 100 /
@@ -197,6 +231,7 @@ export struct DashWindowRef
 	HWND hwnd{nullptr};
 	bool active{false};
 	bool minimized{false};
+	std::wstring title;
 };
 
 export struct DashPinnedSlot
@@ -344,7 +379,7 @@ uint64_t DashModel::Sync(const std::vector<AppItem>& dashItems,
 
 		claimed[wi] = true;
 		DashPinnedSlot& slot = next.pinned[bestPinned];
-		slot.windows.push_back(DashWindowRef{w.hwnd, w.active, w.minimized});
+		slot.windows.push_back(DashWindowRef{w.hwnd, w.active, w.minimized, w.title});
 	}
 
 	for (size_t pi = 0; pi < dashItems.size(); ++pi)
@@ -382,7 +417,7 @@ uint64_t DashModel::Sync(const std::vector<AppItem>& dashItems,
 			groups.push_back({key, GroupAccum{}});
 			g = &groups.back().second;
 		}
-		g->windows.push_back(DashWindowRef{w.hwnd, w.active, w.minimized});
+		g->windows.push_back(DashWindowRef{w.hwnd, w.active, w.minimized, w.title});
 		if (w.active) g->focused = true;
 	}
 
@@ -509,9 +544,9 @@ uint64_t DashModel::Sync(const std::vector<AppItem>& dashItems,
 		next.dynamic.push_back(std::move(slot));
 	}
 
-	// 6. Revision: any difference in pinned running/focused/hwnd sets, the
-	//    dynamic key order, per-slot focus/hwnd sets or exe paths advances it.
-	//    Titles never do — the dock renders no text.
+	// 6. A change to pinned identity/order, running state or grouping advances
+	//    the revision. Window titles alone update the snapshot for menus but
+	//    do not trigger an icon repaint.
 	bool changed = false;
 	if (!changed && snapshot_.pinned.size() == next.pinned.size())
 	{
@@ -519,7 +554,7 @@ uint64_t DashModel::Sync(const std::vector<AppItem>& dashItems,
 		{
 			const auto& a = snapshot_.pinned[pi];
 			const auto& b = next.pinned[pi];
-			if (a.running != b.running || a.focused != b.focused) { changed = true; break; }
+			if (a.animKey != b.animKey || a.running != b.running || a.focused != b.focused) { changed = true; break; }
 			if (a.windows.size() != b.windows.size()) { changed = true; break; }
 			for (size_t i = 0; i < a.windows.size(); ++i)
 			{

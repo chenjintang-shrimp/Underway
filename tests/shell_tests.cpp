@@ -889,6 +889,19 @@ void TestDashPinsFullFreedom()
 
 }
 
+void TestDashTooltipText()
+{
+	CHECK(DashTooltipText(L"Notepad", 0) == L"Notepad");
+	CHECK(DashTooltipText(L"Notepad", 1) == L"Notepad");
+	CHECK(DashTooltipText(L"Notepad", 3) == L"Notepad (3)");
+	CHECK(DashTooltipText(L"终端", 2) == L"终端 (2)");
+
+	// Empty dock truth: 0 pinned + 0 dynamic must not render a pill.
+	CHECK(!DashShouldRender(0, 0));
+	CHECK(DashShouldRender(1, 0));
+	CHECK(DashShouldRender(0, 1));
+
+}
 
 int main()
 {
@@ -903,6 +916,7 @@ int main()
 	TestDashModel();
 	TestFileSearchHelpers();
 	TestDashPinsFullFreedom();
+	TestDashTooltipText();
 	TestSessionStateMachine();
 
 	std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
