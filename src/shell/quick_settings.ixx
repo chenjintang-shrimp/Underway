@@ -17,15 +17,16 @@ import shell.ui;
 import shell.sys_status;
 
 // ---------------------------------------------------------------------------
-// shell.quick_settings — the GNOME 48 Quick Settings card.
+// shell.quick_settings — the GNOME 51.1 Quick Settings card.
 //
 // An activatable WS_POPUP floating card anchored under the right end of the
-// panel: battery badge + suspend/exit round buttons on top, volume/brightness
-// sliders in the middle, network + input-method quick toggles at the bottom.
-// Activating anything else or pressing Esc closes it. Sliders write live:
-// volume applies immediately, brightness funnels through the service's 40ms
-// debounce. The panel is NOACTIVATE so clicking the status capsule never
-// auto-closes the card — open/close is a pure toggle.
+// panel, faithful to the upstream HIG language: pill-shaped quick toggles,
+// solid accent blue for checked state, accent-filled sliders with the 16px
+// disc handle, circular system action buttons. Activating anything else or
+// pressing Esc closes it. Sliders write live: volume applies immediately,
+// brightness funnels through the service's 40ms debounce. The panel is
+// NOACTIVATE so clicking the status capsule never auto-closes the card —
+// open/close is a pure toggle.
 // ---------------------------------------------------------------------------
 
 export constexpr float kQsWidthDip     = 400.f;
@@ -34,7 +35,7 @@ export constexpr float kQsShadowPadDip = 56.f;
 export struct QuickSettingsLayout
 {
 	Rect card;
-	Rect batteryPill;    // slim pill, only valid when snapshot has battery
+	Rect batteryPill;    // bare readout rect, only valid when snapshot has battery
 	Rect suspendBtn;     // circle, only valid when hosted
 	Rect powerBtn;
 	Rect muteBtn;
@@ -46,51 +47,56 @@ export struct QuickSettingsLayout
 	Rect imeTile;
 };
 
-// Card content height: 18px top pad + 36 system + 12 + 28 volume + (12 + 28
-// brightness) + 12 + 48 tiles + 18 bottom pad.
+// Card content height: 15px top pad + 32 system + 10 + 28 volume + (10 + 28
+// brightness) + 10 + 48 tiles + 15 bottom pad.
 export inline float QuickSettingsHeightDip(bool brightnessSupported)
 {
-	return brightnessSupported ? 212.f : 172.f;
+	return brightnessSupported ? 196.f : 158.f;
 }
 
-// GNOME 48 HIG vertical rhythm, top to bottom:
-//   system row (battery pill + suspend/power circles)
+// Upstream vertical rhythm, top to bottom:
+//   system row (battery PowerToggle pill + suspend/power icon-buttons)
 //   → volume slider (mute icon-button + slider)
-//   → brightness slider (glyph + slider)
+//   → brightness slider (glyph button + slider)
 //   → quick-toggle grid.
-// Card padding is 18 DIP, row spacing 12 DIP throughout.
+// Card padding 15 DIP is the shell-scale reading of upstream's 3× base
+// padding (18); the 10 DIP row spacing follows the 2× grid spacing.
 export inline QuickSettingsLayout MakeQuickSettingsLayout(const SystemStatusSnapshot& s)
 {
 	QuickSettingsLayout L{};
 	const float W   = kQsWidthDip;
-	const float pad = 18.f;
+	const float pad = 15.f;
 	L.card = Rect::FromSize(W, QuickSettingsHeightDip(s.brightnessSupported));
 
-	// Row 1 — system actions: 36 DIP circles on the right, snug battery pill left.
-	L.powerBtn    = Rect{W - pad - 36.f, pad, 36.f, 36.f};
-	L.suspendBtn  = Rect{W - pad - 36.f - 12.f - 36.f, pad, 36.f, 36.f};
+	// Row 1 — system actions: 32 DIP circles on the right, 8 DIP apart
+	// (upstream .quick-settings-system-item spacing 2× base); the battery
+	// PowerToggle pill hugs the left edge, ~84 DIP wide for a two-digit read.
+	L.powerBtn    = Rect{W - pad - 32.f, pad, 32.f, 32.f};
+	L.suspendBtn  = Rect{W - pad - 32.f - 8.f - 32.f, pad, 32.f, 32.f};
+	// Pill width tracks content: 32px diameter + 9px text slot per digit +
+	// symmetric breathing room; two-digit reads land at ~74 DIP.
 	const int digits = s.batteryPercent >= 100 ? 3 : s.batteryPercent >= 10 ? 2 : 1;
-	const float pillW = 14.f + 16.f + 6.f + (static_cast<float>(digits) * 7.2f + 11.f) + 14.f;
-	L.batteryPill = Rect{pad, pad, pillW, 36.f};
+	const float pillW = 45.f + static_cast<float>(digits) * 9.f + 11.f;
+	L.batteryPill = Rect{pad, pad, pillW, 32.f};
 
-	float y = pad + 36.f + 12.f;
+	float y = pad + 32.f + 10.f;
 
-	// Row 2 — volume: 28 DIP flat mute icon-button + slider (track inset by knob radius).
+	// Row 2 — volume: 28 DIP flat mute icon-button + slider.
 	L.muteBtn = Rect{pad, y, 28.f, 28.f};
-	const float trackX = pad + 28.f + 4.f;
-	L.volumeTrack = Rect{trackX, y + 2.f, W - pad - trackX, 24.f};
-	y += 28.f + 12.f;
+	const float trackX = pad + 28.f + 6.f;
+	L.volumeTrack = Rect{trackX, y, W - pad - trackX, 28.f};
+	y += 28.f + 10.f;
 
-	// Row 3 — brightness (optional): leading glyph + slider.
+	// Row 3 — brightness (optional): leading glyph button + slider.
 	L.hasBrightness = s.brightnessSupported;
 	if (s.brightnessSupported)
 	{
 		L.brightnessIcon  = Rect{pad, y, 28.f, 28.f};
-		L.brightnessTrack = Rect{trackX, y + 2.f, W - pad - trackX, 24.f};
-		y += 28.f + 12.f;
+		L.brightnessTrack = Rect{trackX, y, W - pad - trackX, 28.f};
+		y += 28.f + 10.f;
 	}
 
-	// Row 4 — quick toggles: two equal pills, 12 DIP gutter.
+	// Row 4 — quick toggles: two equal pills, 12 DIP gutter (2× base).
 	const float tileW = (W - pad * 2.f - 12.f) * 0.5f;
 	L.networkTile = Rect{pad, y, tileW, 48.f};
 	L.imeTile     = Rect{pad + tileW + 12.f, y, tileW, 48.f};
@@ -102,7 +108,8 @@ export enum class QuickSettingsHit { None, Suspend, Power, Mute, NetworkTile, Im
 // Pure render helper shared by the live window and the WIC selftest. `appearT`
 // drives the 250ms fade+rise entrance; slider values come straight from the
 // snapshot plus the owner's drag state. Colors and metrics follow gnome-shell
-// 48: popover #36363a, battery pill slim, 36 DIP system circles, tile pills.
+// 51.1: popover radius $modal_radius × 1.25 = 20px, pill toggles, accent
+// slider fill, circular icon-buttons.
 export inline QuickSettingsHit RenderQuickSettingsContents(
 	UiContext& ui,
 	const QuickSettingsLayout& L,
@@ -119,30 +126,32 @@ export inline QuickSettingsHit RenderQuickSettingsContents(
 	auto shift   = d2d.PushTranslate(0.f, (1.f - appear) * 8.f);
 	auto opacity = ScopedOpacity(d2d, appear);
 
-	// Soft GNOME popover shadow + #36363a surface + subtle $outer_borders_color hairline.
-	d2d.DrawElevation(L.card, 36.f, Elevation::Dock, 0.92f);
-	d2d.FillRoundRect(L.card, 36.f, 0x36363A, 1.f);
-	d2d.DrawRoundRect(L.card.Inset(0.5f), 35.5f, 0xFFFFFF, 0.065f, 1.f);
+	// Upstream popover surface: soft shadow, solid #36363a ($bg_color dark —
+	// every panel menu wears it), 20px radius, subtle hairline.
+	d2d.DrawElevation(L.card, 20.f, Elevation::Dock, 0.92f);
+	d2d.FillRoundRect(L.card, 20.f, Gnome::kPopoverBg, 1.f);
+	d2d.DrawRoundRect(L.card.Inset(0.5f), 19.5f, 0xFFFFFF, 0.08f, 1.f);
 
-	// --- system row: snug battery pill left, round action circles right ------
+	// --- system row: battery PowerToggle pill left (grey capsule + icon +
+	// bold percentage), round action circles right — the upstream structure.
 	if (s.hasBattery)
 	{
 		Rect pill = L.batteryPill;
-		d2d.FillRoundRect(pill, pill.h * 0.5f, 0xFFFFFF, 0.09f);
 		const float cy = pill.CenterY();
-		d2d.DrawSymbolicBattery(pill.x + 21.f, cy, 16.f, s.batteryPercent, s.charging, Gnome::kFg, 0.94f);
+		d2d.FillRoundRect(pill, pill.h * 0.5f, 0xFFFFFF, 0.071f);
+		d2d.DrawSymbolicBattery(pill.x + 19.f, cy, 15.f, s.batteryPercent, s.charging, Gnome::kFg, 0.94f);
 		wchar_t pct[8]{};
 		swprintf_s(pct, L"%d%%", s.batteryPercent);
-		d2d.DrawLabel(Rect{pill.x + 35.f, pill.y, pill.w - 47.f, pill.h}, pct, 12.f,
-			Gnome::kFg, 0.94f, TextAlign::Left, FontWeight::SemiBold);
+		d2d.DrawLabel(Rect{pill.x + 37.f, pill.y, pill.w - 37.f, pill.h}, pct, 13.5f,
+			Gnome::kFg, 0.94f, TextAlign::Left, FontWeight::Bold);
 	}
 
-	// 36 DIP icon-button circles: flat, 9% white, hover lightens — the real
-	// icon-button treatment from _buttons.scss.
+	// Icon-button circles in the upstream grey mix: fg 9% over the popover
+	// base ≈ 7% white at rest, hover lightens toward the flat factors.
 	auto roundButton = [&](Rect rect, AnimId id, bool power) -> bool {
 		bool hovered = ui.input.IsHovered(rect);
 		bool pressed = ui.input.IsPressed(rect);
-		float target = pressed ? 0.20f : hovered ? 0.14f : 0.09f;
+		float target = pressed ? 0.135f : hovered ? 0.099f : 0.071f;
 		float fill   = ui.anim.TweenFloat(AnimId::MakeKey("qs.roundbtn", id.value), target, 0.13f, ease::OutCubic);
 		d2d.FillCircle(rect.CenterX(), rect.CenterY(), rect.w * 0.5f, 0xFFFFFF, fill);
 		if (power)
@@ -177,6 +186,16 @@ export inline QuickSettingsHit RenderQuickSettingsContents(
 	// --- brightness row -----------------------------------------------------
 	if (L.hasBrightness)
 	{
+		// Same flat icon-button treatment as the volume row's mute button.
+		{
+			Rect ib = L.brightnessIcon;
+			bool bhov = ui.input.IsHovered(ib);
+			bool bprs = ui.input.IsPressed(ib);
+			float btarget = bprs ? 0.18f : bhov ? 0.10f : 0.f;
+			float bfill   = ui.anim.TweenFloat(AnimId::Make("qs.bribtn", 0), btarget, 0.13f, ease::OutCubic);
+			if (bfill > 0.003f)
+				d2d.FillCircle(ib.CenterX(), ib.CenterY(), ib.w * 0.5f, 0xFFFFFF, bfill);
+		}
 		d2d.DrawSymbolicBrightness(L.brightnessIcon.CenterX(), L.brightnessIcon.CenterY(), 16.f, Gnome::kFg, 0.94f);
 		GnomeSlider(ui, L.brightnessTrack, AnimId::Make("qs.brislider", 0),
 			s.brightnessPercent / 100.f, draggingBrightness);
@@ -206,25 +225,24 @@ export inline QuickSettingsHit RenderQuickSettingsContents(
 		const int netBars = WifiSignalBars(s.wifiSignal);
 		if (GnomeQuickToggleTile(ui, L.networkTile, AnimId::Make("qs.nettile", 0), netTitle, netSub, netActive,
 			[&](Rect ic) {
-				const unsigned fg = netActive ? 0xFFFFFF : Gnome::kFg;
 				const float cx = ic.CenterX(), cy = ic.CenterY();
 				if (netKind == NetworkKind::Ethernet)
-					d2d.DrawSymbolicEthernet(cx, cy, 16.f, fg, 0.94f);
+					d2d.DrawSymbolicEthernet(cx, cy, 16.f, 0xFFFFFF, 0.94f);
 				else
-					d2d.DrawSymbolicWifi(cx, cy, 16.f, netBars, netKind == NetworkKind::Offline, fg, 0.94f);
+					d2d.DrawSymbolicWifi(cx, cy, 16.f, netBars, netKind == NetworkKind::Offline, 0xFFFFFF, 0.94f);
 			}))
 			hit = QuickSettingsHit::NetworkTile;
 
 		// Input method is a switcher, not a state toggle: it never wears the
-		// accent color — that would read as a persistent "on" state.
+		// accent tint — that would read as a persistent "on" state.
 		const bool chinese = s.imeState == ImeIndicatorState::Chinese;
 		std::wstring imeTitle = chinese ? L"中文" : L"English";
 		if (s.imeState == ImeIndicatorState::Other) imeTitle = s.imeShortLabel;
 		if (GnomeQuickToggleTile(ui, L.imeTile, AnimId::Make("qs.imetile", 0), imeTitle,
 			L"Click to switch", false,
 			[&](Rect ic) {
-				d2d.DrawSymbolicKeyboard(ic.CenterX(), ic.CenterY(), 16.f, Gnome::kFg, 0.94f);
-			}))
+				d2d.DrawSymbolicKeyboard(ic.CenterX(), ic.CenterY(), 16.f, 0xFFFFFF, 0.94f);
+			}, false))
 			hit = QuickSettingsHit::ImeTile;
 	}
 
@@ -344,7 +362,7 @@ bool QuickSettingsWindow::Create(HINSTANCE hInstance, HWND desktopHwnd, bool for
 	if (hwnd_)
 	{
 		// No DWM rounding: it would clip the transparent surface's corners —
-		// the card alpha shape already carries the full 36 DIP radius.
+		// the card alpha shape already carries the corners.
 		DWM_WINDOW_CORNER_PREFERENCE preference = DWMWCP_DONOTROUND;
 		DwmSetWindowAttribute(hwnd_, DWMWA_WINDOW_CORNER_PREFERENCE, &preference, sizeof(preference));
 	}
@@ -504,9 +522,8 @@ LRESULT QuickSettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, L
 	switch (msg)
 	{
 		case WM_CREATE:
-			// Transparent surface: the 36 DIP card corner radius is far beyond
-			// what DWM window rounding supports, so the card's own alpha
-			// shape carries the corners (same trick as the OSD).
+			// Transparent surface: the card's own alpha shape carries the
+			// corners, so DWM window rounding is disabled (same trick as the OSD).
 			if (FAILED(d2d_.InitIndependent(forceD2D10_, true))) return -1;
 			return 0;
 
