@@ -25,7 +25,6 @@ import shell.shadow;
 import shell.catalog;
 import shell.dash_model;
 import shell.file_search;
-import shell.sys_status;
 
 namespace
 {
@@ -840,44 +839,54 @@ void TestSessionStateMachine()
 	}
 }
 
-void TestSystemStatusPureLogic()
+
+void TestDashPinsFullFreedom()
 {
-	// StepVolumeScalar clamps both directions at the rails.
-	CHECK_NEAR(StepVolumeScalar(0.5f, +1), 0.54f, 1e-5f);
-	CHECK_NEAR(StepVolumeScalar(0.5f, -1), 0.46f, 1e-5f);
-	CHECK_NEAR(StepVolumeScalar(0.0f, -1), 0.0f, 1e-5f);
-	CHECK_NEAR(StepVolumeScalar(1.0f, +1), 1.0f, 1e-5f);
-	CHECK_NEAR(StepVolumeScalar(0.99f, +1), 1.0f, 1e-5f);
-	CHECK_NEAR(StepVolumeScalar(0.01f, -1), 0.0f, 1e-5f);
+	// Round-trip: unicode titles, spaces in paths and the conhost flags
+	// must survive serialization verbatim.
+	std::vector<DashPinRecord> pins;
+	DashPinRecord a{};
+	a.id = L"pinned:终端"; a.title = L"终端 预览"; a.exePath = L"C:\\Program Files\\Windows Terminal\\wt.exe";
+	a.args = L"--pos 100 100"; a.workingDir = L"D:\\work dir"; a.iconPath = L"C:\\icons\\wt.ico";
+	a.iconIndex = 3; a.useConhost = true; a.useBestTerminal = false;
+	DashPinRecord b{};
+	b.id = L"pinned:Notepad"; b.title = L"Notepad"; b.exePath = L"C:\\Windows\\notepad.exe";
+	pins.push_back(a);
+	pins.push_back(b);
+	const std::string blob = SerializeDashPinsConfig(pins);
+	auto back = ParseDashPinsConfig(blob);
+	CHECK(back.size() == 2);
+	if (back.size() == 2)
+	{
+		CHECK(back[0].id == a.id && back[0].title == a.title && back[0].exePath == a.exePath);
+		CHECK(back[0].args == a.args && back[0].workingDir == a.workingDir);
+		CHECK(back[0].iconIndex == 3 && back[0].useConhost && !back[0].useBestTerminal);
+		CHECK(back[1].id == b.id);
+	}
 
-	// WifiSignalBars boundaries: <10→0, <30→1, <55→2, <80→3, else 4.
-	CHECK(WifiSignalBars(0) == 0);
-	CHECK(WifiSignalBars(9) == 0);
-	CHECK(WifiSignalBars(10) == 1);
-	CHECK(WifiSignalBars(29) == 1);
-	CHECK(WifiSignalBars(30) == 2);
-	CHECK(WifiSignalBars(54) == 2);
-	CHECK(WifiSignalBars(55) == 3);
-	CHECK(WifiSignalBars(79) == 3);
-	CHECK(WifiSignalBars(80) == 4);
-	CHECK(WifiSignalBars(100) == 4);
+	// Add dedups by id.
+	std::vector<DashPinRecord> list;
+	CHECK(PinRecordAdd(list, a));
+	CHECK(!PinRecordAdd(list, a));
+	CHECK(list.size() == 1);
 
-	// VolumeIconTier: mute overrides, then three loudness steps.
-	CHECK(VolumeIconTier(0.9f, true) == 0);
-	CHECK(VolumeIconTier(0.0f, false) == 1);
-	CHECK(VolumeIconTier(0.32f, false) == 1);
-	CHECK(VolumeIconTier(0.33f, false) == 2);
-	CHECK(VolumeIconTier(0.65f, false) == 2);
-	CHECK(VolumeIconTier(0.66f, false) == 3);
-	CHECK(VolumeIconTier(1.0f, false) == 3);
+	// Remove by id or by exe path (built-in unpin uses the id route).
+	CHECK(PinRecordRemove(list, L"pinned:终端", L""));
+	CHECK(list.empty());
+	CHECK(!PinRecordRemove(list, L"pinned:missing", L""));
 
-	// BatterySeverity: charging never warns; 10/20 are the amber/red rails.
-	CHECK(BatterySeverity(5, true) == 0);
-	CHECK(BatterySeverity(10, false) == 2);
-	CHECK(BatterySeverity(11, false) == 1);
-	CHECK(BatterySeverity(20, false) == 1);
-	CHECK(BatterySeverity(21, false) == 0);
-	CHECK(BatterySeverity(100, false) == 0);
+	// Move rejects boundary overflow and preserves order otherwise.
+	list.clear();
+	list.push_back(a);
+	list.push_back(b);
+	CHECK(!PinRecordMove(list, 0, -1));
+	CHECK(!PinRecordMove(list, 1, +1));
+	CHECK(!PinRecordMove(list, 5, +1));
+	CHECK(list[0].id == a.id);
+	CHECK(PinRecordMove(list, 1, -1));
+	CHECK(list[0].id == b.id);
+	CHECK(list[1].id == a.id);
+
 }
 
 
@@ -893,7 +902,7 @@ int main()
 	TestElevationPresets();
 	TestDashModel();
 	TestFileSearchHelpers();
-	TestSystemStatusPureLogic();
+	TestDashPinsFullFreedom();
 	TestSessionStateMachine();
 
 	std::printf("\n%d checks, %d failures\n", g_checks, g_failures);

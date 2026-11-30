@@ -5,6 +5,7 @@ module;
 #include <ShlObj.h>
 #include <wrl/client.h>
 #include <algorithm>
+#include <charconv>
 #include <array>
 #include <cwctype>
 #include <filesystem>
@@ -63,6 +64,20 @@ export struct AppItem
 	}
 };
 
+export struct DashPinRecord
+{
+	std::wstring id, title, exePath, args, workingDir, iconPath;
+	int iconIndex{0};
+	bool useConhost{false};
+	bool useBestTerminal{false};
+};
+
+export std::vector<DashPinRecord> ParseDashPinsConfig(std::string_view utf8);
+export std::string SerializeDashPinsConfig(const std::vector<DashPinRecord>& pins);
+export bool PinRecordAdd(std::vector<DashPinRecord>& pins, const DashPinRecord& rec);
+export bool PinRecordRemove(std::vector<DashPinRecord>& pins, std::wstring_view id, std::wstring_view exePath);
+export bool PinRecordMove(std::vector<DashPinRecord>& pins, size_t index, int delta);
+
 export struct AppSearchResult
 {
 	AppItem item;
@@ -104,7 +119,7 @@ export class AppCatalog
 {
 public:
 	void AddSource(std::unique_ptr<IAppSource> source);
-	void Reload();
+	void Reload(bool useDashPinConfig = true);
 
 	const std::vector<AppItem>& AllItems() const { return items_; }
 	const std::vector<AppItem>& DashItems() const { return dashItems_; }
@@ -115,6 +130,12 @@ public:
 		size_t maxResults = 32) const;
 
 	static void Launch(const AppItem& item);
+
+	bool PinToDash(const DashPinRecord& record);
+	bool UnpinFromDash(size_t pinnedIndex);
+	bool MovePinnedInDash(size_t pinnedIndex, int delta);
+	static DashPinRecord MakeDashPinRecord(const AppItem& item);
+	static std::wstring NormalizeDashKey(std::wstring_view exePath, std::wstring_view args);
 
 private:
 	std::vector<std::unique_ptr<IAppSource>> sources_;
@@ -232,6 +253,16 @@ std::wstring Utf8ToWide(std::string_view utf8)
 	return out;
 }
 
+std::string WideToUtf8(std::wstring_view wide)
+{
+	if (wide.empty()) return {};
+	int len = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+	if (len <= 0) return {};
+	std::string out(static_cast<size_t>(len), '\0');
+	WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), len, nullptr, nullptr);
+	return out;
+}
+
 std::filesystem::path CustomConfigPath()
 {
 	wchar_t local[32768]{};
@@ -328,7 +359,189 @@ void CollectShortcutDirectory(
 		out.push_back(std::move(item));
 	}
 }
+std::filesystem::path DashPinsConfigPath()
+{
+	wchar_t local[32768]{};
+	DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, static_cast<DWORD>(std::size(local)));
+	if (!n || n >= std::size(local)) return {};
+	return std::filesystem::path(local) / L"Underway" / L"dash_pins.cfg";
+}
+
+bool ReadDashPinConfig(std::string& contents, bool& exists)
+{
+	auto path = DashPinsConfigPath();
+	if (path.empty()) return false;
+	std::error_code ec;
+	exists = std::filesystem::exists(path, ec);
+	if (ec) return false;
+	if (!exists) return true;
+	std::ifstream in(path, std::ios::binary);
+	if (!in) return false;
+	std::ostringstream buffer;
+	buffer << in.rdbuf();
+	if (in.bad()) return false;
+	contents = buffer.str();
+	return true;
+}
+
+bool WriteDashPinConfig(const std::vector<DashPinRecord>& pins, std::string_view original)
+{
+	auto path = DashPinsConfigPath();
+	if (path.empty()) return false;
+	std::error_code ec;
+	std::filesystem::create_directories(path.parent_path(), ec);
+	if (ec) return false;
+	std::string comments;
+	std::istringstream lines{std::string(original)};
+	std::string line;
+	while (std::getline(lines, line))
+	{
+		if (!line.empty() && line.back() == '\r') line.pop_back();
+		auto first = line.find_first_not_of(" \t");
+		if (first != std::string::npos && line[first] == '#')
+			comments += line + '\n';
+	}
+	auto temp = path;
+	temp += L".tmp";
+	{
+		std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+		if (!out) return false;
+		out << comments << SerializeDashPinsConfig(pins);
+		out.close();
+		if (!out) { DeleteFileW(temp.c_str()); return false; }
+	}
+	if (!MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+	{
+		DeleteFileW(temp.c_str());
+		return false;
+	}
+	return true;
+}
+
+std::string EscapePinField(std::wstring_view value)
+{
+	std::string out;
+	for (unsigned char ch : WideToUtf8(value))
+	{
+		switch (ch)
+		{
+		case '%': out += "%25"; break;
+		case '#': out += "%23"; break;
+		case '|': out += "%7C"; break;
+		case '\r': out += "%0D"; break;
+		case '\n': out += "%0A"; break;
+		case ' ': out += "%20"; break;
+		case '\t': out += "%09"; break;
+		default: out += static_cast<char>(ch); break;
+		}
+	}
+	return out;
+}
+
+std::wstring DecodePinField(std::string_view field)
+{
+	while (!field.empty() && (field.front() == ' ' || field.front() == '\t')) field.remove_prefix(1);
+	while (!field.empty() && (field.back() == ' ' || field.back() == '\t' || field.back() == '\r')) field.remove_suffix(1);
+	std::string decoded;
+	for (size_t i = 0; i < field.size(); ++i)
+	{
+		if (field[i] == '%' && i + 2 < field.size())
+		{
+			auto code = field.substr(i + 1, 2);
+			char ch = 0;
+			if (code == "25") ch = '%';
+			else if (code == "23") ch = '#';
+			else if (code == "7C" || code == "7c") ch = '|';
+			else if (code == "0D" || code == "0d") ch = '\r';
+			else if (code == "0A" || code == "0a") ch = '\n';
+			else if (code == "20") ch = ' ';
+			else if (code == "09") ch = '\t';
+			if (ch) { decoded += ch; i += 2; continue; }
+		}
+		decoded += field[i];
+	}
+	return Utf8ToWide(decoded);
+}
+
 } // namespace
+
+std::vector<DashPinRecord> ParseDashPinsConfig(std::string_view utf8)
+{
+	std::vector<DashPinRecord> pins;
+	std::istringstream lines{std::string(utf8)};
+	std::string line;
+	while (std::getline(lines, line))
+	{
+		auto first = line.find_first_not_of(" \t\r");
+		if (first == std::string::npos || line[first] == '#') continue;
+		std::vector<std::wstring> fields;
+		size_t begin = 0;
+		for (;;)
+		{
+			size_t end = line.find('|', begin);
+			fields.push_back(DecodePinField(std::string_view(line).substr(begin, end == std::string::npos ? end : end - begin)));
+			if (end == std::string::npos) break;
+			begin = end + 1;
+		}
+		if (fields.size() < 3 || fields[0].empty() || fields[1].empty() || fields[2].empty()) continue;
+		DashPinRecord rec{};
+		rec.id = fields[0]; rec.title = fields[1]; rec.exePath = fields[2];
+		if (fields.size() > 3) rec.args = fields[3];
+		if (fields.size() > 4) rec.workingDir = fields[4];
+		if (fields.size() > 5) rec.iconPath = fields[5];
+		if (fields.size() > 6)
+		{
+			std::string number = WideToUtf8(fields[6]);
+			int value = 0;
+			auto result = std::from_chars(number.data(), number.data() + number.size(), value);
+			if (result.ec == std::errc{} && result.ptr == number.data() + number.size()) rec.iconIndex = value;
+		}
+		if (fields.size() > 7) rec.useConhost = fields[7] == L"1" || ToLower(fields[7]) == L"true";
+		if (fields.size() > 8) rec.useBestTerminal = fields[8] == L"1" || ToLower(fields[8]) == L"true";
+		pins.push_back(std::move(rec));
+	}
+	return pins;
+}
+
+std::string SerializeDashPinsConfig(const std::vector<DashPinRecord>& pins)
+{
+	std::string out;
+	for (const auto& p : pins)
+	{
+		out += EscapePinField(p.id) + "|" + EscapePinField(p.title) + "|" + EscapePinField(p.exePath) + "|";
+		out += EscapePinField(p.args) + "|" + EscapePinField(p.workingDir) + "|" + EscapePinField(p.iconPath) + "|";
+		out += std::to_string(p.iconIndex) + "|" + (p.useConhost ? "1" : "0") + "|" + (p.useBestTerminal ? "1\n" : "0\n");
+	}
+	return out;
+}
+
+bool PinRecordAdd(std::vector<DashPinRecord>& pins, const DashPinRecord& rec)
+{
+	if (std::any_of(pins.begin(), pins.end(), [&](const auto& p) { return p.id == rec.id; })) return false;
+	pins.push_back(rec);
+	return true;
+}
+
+bool PinRecordRemove(std::vector<DashPinRecord>& pins, std::wstring_view id, std::wstring_view exePath)
+{
+	auto it = std::find_if(pins.begin(), pins.end(), [&](const auto& p) { return !id.empty() && p.id == id; });
+	if (it == pins.end() && !exePath.empty())
+	{
+		auto key = NormalizeKey(exePath, L"");
+		it = std::find_if(pins.begin(), pins.end(), [&](const auto& p) { return NormalizeKey(p.exePath, L"") == key; });
+	}
+	if (it == pins.end()) return false;
+	pins.erase(it);
+	return true;
+}
+
+bool PinRecordMove(std::vector<DashPinRecord>& pins, size_t index, int delta)
+{
+	if (index >= pins.size() || (delta != -1 && delta != 1)) return false;
+	if ((delta == -1 && index == 0) || (delta == 1 && index + 1 >= pins.size())) return false;
+	std::swap(pins[index], pins[delta == -1 ? index - 1 : index + 1]);
+	return true;
+}
 
 void PinnedDefaultsSource::Collect(std::vector<AppItem>& out)
 {
@@ -427,7 +640,7 @@ void AppCatalog::AddSource(std::unique_ptr<IAppSource> source)
 	if (source) sources_.push_back(std::move(source));
 }
 
-void AppCatalog::Reload()
+void AppCatalog::Reload(bool useDashPinConfig)
 {
 	items_.clear();
 	dashItems_.clear();
@@ -468,10 +681,40 @@ void AppCatalog::Reload()
 		items_.push_back(std::move(item));
 	}
 
-	for (const auto& item : items_)
+	std::string contents;
+	bool exists = false;
+	bool loaded = useDashPinConfig && ReadDashPinConfig(contents, exists);
+	if (!useDashPinConfig || (loaded && !exists))
 	{
-		if (item.pinnedToDash)
-			dashItems_.push_back(item);
+		for (const auto& item : items_)
+			if (item.pinnedToDash) dashItems_.push_back(item);
+		return;
+	}
+	if (!loaded) return;
+	for (const auto& pin : ParseDashPinsConfig(contents))
+	{
+		auto match = std::find_if(items_.begin(), items_.end(), [&](const auto& item) { return item.id == pin.id; });
+		if (match == items_.end())
+		{
+			auto key = NormalizeKey(pin.exePath, pin.args);
+			match = std::find_if(items_.begin(), items_.end(), [&](const auto& item) { return NormalizeKey(item.exePath, item.args) == key; });
+		}
+		if (match == items_.end())
+		{
+			auto pathKey = NormalizeKey(pin.exePath, L"");
+			match = std::find_if(items_.begin(), items_.end(), [&](const auto& item) { return NormalizeKey(item.exePath, L"") == pathKey; });
+		}
+		AppItem item{};
+		if (match != items_.end()) item = *match;
+		else
+		{
+			item.id = pin.id; item.title = pin.title; item.exePath = pin.exePath;
+			item.args = pin.args; item.workingDir = pin.workingDir; item.iconPath = pin.iconPath;
+			item.iconIndex = pin.iconIndex; item.useConhost = pin.useConhost; item.useBestTerminal = pin.useBestTerminal;
+			item.kind = AppSourceKind::Custom;
+		}
+		item.pinnedToDash = true;
+		dashItems_.push_back(std::move(item));
 	}
 }
 
@@ -548,4 +791,56 @@ void AppCatalog::Launch(const AppItem& item)
 		LaunchConhostApp(item.exePath);
 	else
 		LaunchAppWithDiagnostics(item.exePath, item.args, 0, item.workingDir);
+}
+
+std::wstring AppCatalog::NormalizeDashKey(std::wstring_view exePath, std::wstring_view args)
+{
+	return NormalizeKey(exePath, args);
+}
+
+DashPinRecord AppCatalog::MakeDashPinRecord(const AppItem& item)
+{
+	return {item.id, item.title, item.exePath, item.args, item.workingDir, item.iconPath,
+		item.iconIndex, item.useConhost, item.useBestTerminal};
+}
+
+bool AppCatalog::PinToDash(const DashPinRecord& record)
+{
+	std::string original;
+	bool exists = false;
+	if (!ReadDashPinConfig(original, exists)) return false;
+	std::vector<DashPinRecord> pins;
+	if (exists) pins = ParseDashPinsConfig(original);
+	else for (const auto& item : dashItems_) pins.push_back(MakeDashPinRecord(item));
+	if (!PinRecordAdd(pins, record) || !WriteDashPinConfig(pins, original)) return false;
+	Reload();
+	return true;
+}
+
+bool AppCatalog::UnpinFromDash(size_t pinnedIndex)
+{
+	std::string original;
+	bool exists = false;
+	if (!ReadDashPinConfig(original, exists)) return false;
+	std::vector<DashPinRecord> pins;
+	if (exists) pins = ParseDashPinsConfig(original);
+	else for (const auto& item : dashItems_) pins.push_back(MakeDashPinRecord(item));
+	if (pinnedIndex >= pins.size()) return false;
+	pins.erase(pins.begin() + pinnedIndex);
+	if (!WriteDashPinConfig(pins, original)) return false;
+	Reload();
+	return true;
+}
+
+bool AppCatalog::MovePinnedInDash(size_t pinnedIndex, int delta)
+{
+	std::string original;
+	bool exists = false;
+	if (!ReadDashPinConfig(original, exists)) return false;
+	std::vector<DashPinRecord> pins;
+	if (exists) pins = ParseDashPinsConfig(original);
+	else for (const auto& item : dashItems_) pins.push_back(MakeDashPinRecord(item));
+	if (!PinRecordMove(pins, pinnedIndex, delta) || !WriteDashPinConfig(pins, original)) return false;
+	Reload();
+	return true;
 }
