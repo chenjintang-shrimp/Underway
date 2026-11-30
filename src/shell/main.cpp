@@ -28,6 +28,11 @@ import shell.desktop;
 import shell.spotlight;
 import shell.dash;
 import shell.dash_model;
+import shell.sys_status;
+import shell.panel;
+import shell.quick_settings;
+import shell.osd;
+import shell.popup_menu;
 
 struct AppState
 {
@@ -39,6 +44,10 @@ struct AppState
 	DesktopShellController desktopShell;
 	SpotlightWindow        spotlight;
 	DashWindow             dash;
+	SystemStatusService    systemStatus;
+	PanelWindow            panel;
+	QuickSettingsWindow    quickSettings;
+	OsdWindow              osd;
 	HANDLE                 hBackEvent = nullptr;
 	HANDLE                 hSuspendEvent      = nullptr;
 	HANDLE                 hResumedEvent      = nullptr;
@@ -102,17 +111,13 @@ static void ToggleWallpaper(HWND hwnd)
 	InvalidateRect(hwnd, nullptr, FALSE);
 }
 
+// The wallpaper surface no longer owns the panel geometry — the top bar is
+// an independent window. `topBar` remains only so the wallpaper scrim knows
+// which strip the panel covers.
 struct ShellLayout
 {
 	Rect screen;
-
-	// #panel (32px top bar)
 	Rect topBar;
-	Rect activitiesPill;
-	Rect clockPill;
-	Rect searchPill;
-	Rect suspendPill;
-	Rect powerPill;
 };
 
 static ShellLayout MakeLayout(float pixelWidth, float pixelHeight, float dpi)
@@ -120,19 +125,8 @@ static ShellLayout MakeLayout(float pixelWidth, float pixelHeight, float dpi)
 	float scale = 96.f / (dpi > 0.f ? dpi : 96.f);
 	ShellLayout L{};
 	L.screen = Rect::FromSize(pixelWidth * scale, pixelHeight * scale);
-
-	// GNOME #panel: 32px full-width black top bar. The #dash dock is no
-	// longer part of this surface: it lives in its own transparent window.
 	Rect work = L.screen;
 	L.topBar  = work.TakeTop(32.f);
-	{
-		auto row         = RowLayout::Inside(L.topBar, 6.f, 4.f);
-		L.activitiesPill = row.NextLeft(70.f);
-		L.powerPill      = row.NextRight(36.f, 4.f);
-		L.suspendPill    = row.NextRight(32.f, 4.f);
-		L.searchPill     = row.NextRight(32.f);
-		L.clockPill      = L.topBar.Center(168.f, 24.f);
-	}
 	return L;
 }
 
@@ -144,43 +138,6 @@ static ShellLayout MakeLayout(HWND hwnd)
 		static_cast<float>(GetDpiForWindow(hwnd)));
 }
 
-static int HitTest(const ShellLayout& L, float x, float y)
-{
-	if (L.powerPill.Contains(x, y)) return 100;
-	if (L.activitiesPill.Contains(x, y)) return 101;
-	if (L.clockPill.Contains(x, y)) return 102;
-	if (L.searchPill.Contains(x, y)) return 103;
-	if (L.suspendPill.Contains(x, y)) return 104;
-	return -1;
-}
-
-static void UpdateMouse(HWND hwnd, LPARAM lParam)
-{
-	auto& state = *g_AppState;
-	float scale = 96.f / static_cast<float>(GetDpiForWindow(hwnd));
-	state.input.mouseX = static_cast<float>(GET_X_LPARAM(lParam)) * scale;
-	state.input.mouseY = static_cast<float>(GET_Y_LPARAM(lParam)) * scale;
-
-	auto layout  = MakeLayout(hwnd);
-	int  hovered = HitTest(layout, state.input.mouseX, state.input.mouseY);
-	if (hovered != state.hovered)
-	{
-		state.hovered = hovered;
-		InvalidateRect(hwnd, nullptr, FALSE);
-	}
-}
-
-static void FormatGnomeClock(wchar_t* buf, size_t count)
-{
-	static constexpr const wchar_t* kMonths[] = {
-		L"", L"Jan", L"Feb", L"Mar", L"Apr", L"May", L"Jun",
-		L"Jul", L"Aug", L"Sep", L"Oct", L"Nov", L"Dec"
-	};
-	SYSTEMTIME t{};
-	GetLocalTime(&t);
-	const wchar_t* month = (t.wMonth >= 1 && t.wMonth <= 12) ? kMonths[t.wMonth] : L"";
-	swprintf_s(buf, count, L"%s %u  %02u:%02u", month, t.wDay, t.wHour, t.wMinute);
-}
 
 static bool SystemAnimationsEnabled()
 {
@@ -258,20 +215,11 @@ static void PollSessionEvents(HWND hwnd)
 		PostMessageW(hwnd, WM_CLOSE, 0, 0);
 }
 
-struct FrameActions
-{
-	bool exitClicked     = false;
-	bool suspendClicked  = false;
-	bool switchWallpaper = false;
-	bool toggleSpotlight = false;
-};
 
-static FrameActions RenderShellFrame(HWND hwnd)
+static void RenderShellFrame(HWND hwnd)
 {
-	FrameActions actions{};
-	auto&        state = *g_AppState;
-	auto&        d2d   = state.d2d;
-	auto&        input = state.input;
+	auto& state = *g_AppState;
+	auto& d2d   = state.d2d;
 
 	const float dt = state.clock.Tick();
 	state.anim.BeginFrame(dt);
@@ -290,7 +238,7 @@ static FrameActions RenderShellFrame(HWND hwnd)
 			static_cast<float>(rc.right - rc.left),
 			static_cast<float>(rc.bottom - rc.top),
 			frameDpi);
-		UiContext ui{d2d, state.anim, input};
+		UiContext ui{d2d, state.anim, state.input};
 
 		// 1. Embedded SVG desktop wallpaper + gradient scrim
 		d2d.Clear(Gnome::kOverviewBg);
@@ -330,21 +278,25 @@ static FrameActions RenderShellFrame(HWND hwnd)
 			d2d.FillRect(workArea, Paint{scrim});
 		}
 
-		// 2. #panel (solid #000000 32px top bar)
-		d2d.FillRect(layout.topBar, Gnome::kPanelBg, 1.f);
-		if (PanelActivitiesIndicator(ui, layout.activitiesPill, wIdx, kWallpaperCount))
-			actions.switchWallpaper = true;
+		// 2. #panel — only inside the WIC selftest. Live, the top bar is the
+		// independent PanelWindow floating over this wallpaper surface.
+		if (!hwnd)
 		{
+			d2d.FillRect(layout.topBar, Gnome::kPanelBg, 1.f);
 			wchar_t clockBuf[32]{};
-			FormatGnomeClock(clockBuf, 32);
-			PanelTextPill(ui, layout.clockPill, clockBuf);
+			FormatGnomeClockText(clockBuf, 32);
+			// The selftest never starts the service: composite the synthetic
+			// snapshot the plan fixes for pixel verification (wifi 3 bars,
+			// volume 0.65, battery 82% discharging, chinese IME).
+			SystemStatusSnapshot snap{};
+			snap.hasBattery = true; snap.charging = false; snap.batteryPercent = 82;
+			snap.audioAvailable = true; snap.muted = false; snap.volume = 0.65f;
+			snap.brightnessSupported = true; snap.brightnessPercent = 70;
+			snap.networkKind = NetworkKind::Wifi; snap.wifiSignal = 62; snap.networkName = L"HomeWifi";
+			snap.imeState = ImeIndicatorState::Chinese; snap.imeShortLabel = L"中";
+			const auto panelLayout = MakePanelLayout(layout.screen.w, layout.topBar.h, snap);
+			RenderPanelContents(ui, panelLayout, snap, false, wIdx, kWallpaperCount, clockBuf);
 		}
-		if (PanelSearchButton(ui, layout.searchPill))
-			actions.toggleSpotlight = true;
-		if (PanelSuspendButton(ui, layout.suspendPill))
-			actions.suspendClicked = true;
-		if (PanelPowerButton(ui, layout.powerPill))
-			actions.exitClicked = true;
 
 		UINT64 epoch = d2d.epoch;
 		d2d.EndFrame();
@@ -352,17 +304,7 @@ static FrameActions RenderShellFrame(HWND hwnd)
 	}
 
 	state.anim.EndFrame();
-	input.clicked = false;
-	return actions;
-}
-
-static void HandleFrameActions(HWND hwnd, const FrameActions& actions)
-{
-	if (!g_AppState) return;
-	if (actions.exitClicked) PostMessageW(hwnd, WM_CLOSE, 0, 0);
-	if (actions.suspendClicked) TriggerSuspend(hwnd);
-	if (actions.switchWallpaper) ToggleWallpaper(hwnd);
-	if (actions.toggleSpotlight) g_AppState->spotlight.Toggle();
+	state.input.clicked = false;
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -372,6 +314,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 		// Shell hook events and the coalesced WinEvent notification both land
 		// here: the window list is fresh again, so re-evaluate Intellihide.
 		g_AppState->dash.OnWindowsChanged();
+		g_AppState->panel.OnWindowsChanged(
+			g_AppState->desktopShell.RunningWindows(), g_AppState->quickSettings.IsVisible());
+		g_AppState->systemStatus.PollImeNow(g_AppState->desktopShell.LastNonShellForeground());
 		if (g_AppState->pinBottom && !GetForegroundWindow() && !g_AppState->spotlight.IsVisible())
 			SetForegroundWindow(hwnd);
 		InvalidateRect(hwnd, nullptr, FALSE);
@@ -414,10 +359,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 			}
 			state->anim.SetAnimationsEnabled(SystemAnimationsEnabled());
 			InitCatalog(state->catalog);
+			state->systemStatus.Start(hwnd);
 
-			SYSTEMTIME t{};
-			GetLocalTime(&t);
-			state->lastMinute = t.wMinute;
 
 			g_AppState = state;
 			SetTimer(hwnd, 1, 2000, nullptr);
@@ -442,20 +385,39 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 			}
 			return 0;
 
+		case WM_POWERBROADCAST:
+			if (g_AppState) g_AppState->systemStatus.NotifyPowerBroadcast();
+			return TRUE;
+
+		case WM_APP_SYS_STATUS_CHANGED:
+			if (g_AppState)
+			{
+				const SystemStatusSnapshot snap = g_AppState->systemStatus.Snapshot();
+				g_AppState->panel.OnStatusChanged(snap);
+				g_AppState->quickSettings.OnStatusChanged(snap);
+				g_AppState->desktopShell.SetPanelStatusPillRectPx(g_AppState->panel.StatusPillScreenRectPx());
+			}
+			return 0;
+
+		case WM_APP_OSD_TRIGGER:
+			if (g_AppState && !g_AppState->quickSettings.IsDraggingSlider())
+			{
+				const SystemStatusSnapshot snap = g_AppState->systemStatus.Snapshot();
+				const bool volume = static_cast<OsdKind>(wParam) == OsdKind::Volume;
+				g_AppState->osd.Show(static_cast<OsdKind>(wParam),
+					volume ? snap.volume : snap.brightnessPercent / 100.f,
+					volume ? snap.muted : !snap.brightnessSupported);
+			}
+			return 0;
 		case WM_TIMER:
 			if (wParam == 1 && g_AppState)
 			{
 				if (g_AppState->pinBottom && !GetForegroundWindow() && !g_AppState->spotlight.IsVisible())
 					SetForegroundWindow(hwnd);
-				SYSTEMTIME t{};
-				GetLocalTime(&t);
-				if (t.wMinute != g_AppState->lastMinute)
-				{
-					g_AppState->lastMinute = t.wMinute;
-					InvalidateRect(hwnd, nullptr, FALSE);
-				}
+				g_AppState->systemStatus.PollTick(g_AppState->desktopShell.LastNonShellForeground());
 			}
 			return 0;
+
 
 		case WM_KEYDOWN:
 			if (wParam == VK_F2)
@@ -465,77 +427,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 			}
 			return DefWindowProcW(hwnd, msg, wParam, lParam);
 
-		case WM_MOUSEMOVE:
-			if (g_AppState)
-			{
-				UpdateMouse(hwnd, lParam);
-				if (!g_AppState->trackingMouse)
-				{
-					TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, hwnd, 0};
-					g_AppState->trackingMouse = TrackMouseEvent(&tracking) != FALSE;
-				}
-			}
-			return 0;
-
-		case WM_MOUSELEAVE:
-			if (g_AppState)
-			{
-				g_AppState->trackingMouse = false;
-				g_AppState->input.mouseX = g_AppState->input.mouseY = -1.f;
-				if (g_AppState->hovered != -1)
-				{
-					g_AppState->hovered = -1;
-					InvalidateRect(hwnd, nullptr, FALSE);
-				}
-			}
-			return 0;
-
-		case WM_LBUTTONDOWN:
-			if (g_AppState)
-			{
-				SetForegroundWindow(hwnd);
-				SetFocus(hwnd);
-				UpdateMouse(hwnd, lParam);
-				auto& input     = g_AppState->input;
-				input.pressX    = input.mouseX;
-				input.pressY    = input.mouseY;
-				input.mouseDown = true;
-				SetCapture(hwnd);
-				if (g_AppState->hovered != -1) InvalidateRect(hwnd, nullptr, FALSE);
-			}
-			return 0;
-
-		case WM_LBUTTONUP:
-			if (g_AppState && g_AppState->input.mouseDown)
-			{
-				UpdateMouse(hwnd, lParam);
-				auto& input     = g_AppState->input;
-				input.mouseDown = false;
-				input.clicked   = true;
-				ReleaseCapture();
-				InvalidateRect(hwnd, nullptr, FALSE);
-			}
-			return 0;
-
-		case WM_CAPTURECHANGED:
-			if (g_AppState && g_AppState->input.mouseDown)
-			{
-				g_AppState->input.mouseDown = false;
-				InvalidateRect(hwnd, nullptr, FALSE);
-			}
-			return 0;
 
 		case WM_PAINT:
 		{
 			PAINTSTRUCT  ps{};
-			FrameActions actions{};
-
 			BeginPaint(hwnd, &ps);
 			if (g_AppState)
-				actions = RenderShellFrame(hwnd);
+				RenderShellFrame(hwnd);
 			EndPaint(hwnd, &ps);
-
-			HandleFrameActions(hwnd, actions);
 			return 0;
 		}
 
@@ -561,6 +460,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 			UnregisterHotKey(hwnd, kHotkeySuspendId);
 			if (g_AppState)
 			{
+				g_AppState->systemStatus.Stop();
+				g_AppState->panel.Destroy();
+				g_AppState->quickSettings.Destroy();
+				g_AppState->osd.Destroy();
 				g_AppState->dash.Destroy();
 				g_AppState->desktopShell.Shutdown();
 				g_AppState->spotlight.Destroy();
@@ -774,9 +677,66 @@ static int RunSelfTest(bool hoverDash, bool spotlightMode)
 			}
 			else
 			{
+				// Baseline desktop frame (wallpaper + panel strip), then per-state
+				// overlay fixtures: qs/osd/dash_menu/dash_tip each produce their
+				// own PNG so pixel verification never cross-contaminates.
+				wchar_t stateBuf[32]{};
+				DWORD stateLen = GetEnvironmentVariableW(L"UNDERWAY_SELFTEST_STATE", stateBuf, 32);
+				const std::wstring_view selftestState(stateBuf, stateLen < 32 ? stateLen : 0);
+
 				RenderShellFrame(nullptr);
-				rc = WriteWicPng(state.d2d.wicFactory.Get(), wicBitmap.Get(), L"selftest_shell.png");
-				if (rc == 0) wprintf(L"selftest: wrote selftest_shell.png (%ux%u)\n", kW, kH);
+
+				SystemStatusSnapshot snap{};
+				snap.hasBattery = true; snap.charging = false; snap.batteryPercent = 82;
+				snap.audioAvailable = true; snap.muted = false; snap.volume = 0.65f;
+				snap.audioDeviceName = L"Speakers (Realtek)";
+				snap.brightnessSupported = true; snap.brightnessPercent = 70;
+				snap.networkKind = NetworkKind::Wifi; snap.wifiSignal = 62; snap.networkName = L"HomeWifi";
+				snap.imeState = ImeIndicatorState::Chinese; snap.imeShortLabel = L"中";
+
+				const wchar_t* outName = L"selftest_shell.png";
+				if (!selftestState.empty())
+				{
+					state.clock.Tick();
+					state.anim.BeginFrame(0.f);
+					if (state.d2d.BeginFrame(nullptr))
+					{
+						UiContext ui{state.d2d, state.anim, state.input};
+						const float kWf = static_cast<float>(kW);
+						const float kHf = static_cast<float>(kH);
+						if (selftestState == L"qs")
+						{
+							const auto layout = MakeQuickSettingsLayout(snap);
+							auto shift = state.d2d.PushTranslate(kWf - layout.card.w - 8.f, 38.f);
+							RenderQuickSettingsContents(ui, layout, snap, true, false, false, 1.f);
+							outName = L"selftest_qs.png";
+						}
+						else if (selftestState == L"osd")
+						{
+							auto shift = state.d2d.PushTranslate((kWf - kOsdWidthDip) * 0.5f, kHf - 120.f - kOsdHeightDip);
+							RenderOsdContents(ui, OsdKind::Volume, 0.65f, false, 1.f);
+							outName = L"selftest_osd.png";
+						}
+						else if (selftestState == L"dash_menu")
+						{
+							std::vector<PopupMenuItem> items = BuildDashContextMenuItems(
+								true, true, 1, 4, {L"Notepad", L"Untitled - Notepad"}, 1);
+							auto shift = state.d2d.PushTranslate(kWf * 0.5f - 90.f, kHf - 300.f);
+							RenderPopupContents(ui, 220.f, items, 1, 0.f, 0.f);
+							outName = L"selftest_dash_menu.png";
+						}
+						else if (selftestState == L"dash_tip")
+						{
+							auto shift = state.d2d.PushTranslate(kWf * 0.5f - 60.f, kHf - 200.f);
+							RenderTooltipContents(ui, 120.f, L"Notepad (2)");
+							outName = L"selftest_dash_tip.png";
+						}
+						state.d2d.EndFrame();
+					}
+					state.anim.EndFrame();
+				}
+				rc = WriteWicPng(state.d2d.wicFactory.Get(), wicBitmap.Get(), outName);
+				if (rc == 0) wprintf(L"selftest: wrote %ls (%ux%u)\n", outName, kW, kH);
 			}
 		}
 		else
@@ -873,7 +833,78 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 	}
 
 
-	g_AppState->desktopShell.Attach(hwnd, g_AppState->spotlight.Handle(), g_AppState->dash.Handle(), pinBottom);
+	g_AppState->desktopShell.Attach(hwnd, pinBottom);
+	g_AppState->desktopShell.RegisterOwnWindow(g_AppState->spotlight.Handle());
+	g_AppState->desktopShell.RegisterOwnWindow(g_AppState->dash.Handle());
+
+	// The independent chrome trio: panel (opaque top bar), quick settings
+	// (activatable card) and the click-through OSD. Failures are diagnostic
+	// only — the shell stays useful without them.
+	if (!g_AppState->panel.Create(hInstance, hwnd, g_ForceD2D10, SystemAnimationsEnabled()))
+		LogShellDiagnostic(L"panel window creation failed");
+	if (!g_AppState->quickSettings.Create(hInstance, hwnd, g_ForceD2D10, SystemAnimationsEnabled()))
+		LogShellDiagnostic(L"quick settings creation failed");
+	if (!g_AppState->osd.Create(hInstance, g_ForceD2D10, SystemAnimationsEnabled()))
+		LogShellDiagnostic(L"osd creation failed");
+	g_AppState->quickSettings.SetHostedMode(g_AppState->hSuspendEvent != nullptr);
+	g_AppState->panel.SetWallpaperState(g_AppState->wallpaperIndex, kWallpaperCount);
+
+	// Callback wiring: every panel/QS gesture routes to its owner subsystem.
+	g_AppState->panel.onSearchClicked = [] {
+		if (g_AppState) g_AppState->spotlight.Toggle();
+	};
+	g_AppState->panel.onActivitiesClicked = [hwnd] {
+		ToggleWallpaper(hwnd);
+		if (g_AppState) g_AppState->panel.SetWallpaperState(g_AppState->wallpaperIndex, kWallpaperCount);
+	};
+	g_AppState->panel.onStatusClicked = [] {
+		if (!g_AppState) return;
+		g_AppState->quickSettings.Toggle();
+		g_AppState->panel.SetQuickSettingsOpen(g_AppState->quickSettings.IsVisible());
+	};
+	g_AppState->panel.onImeClicked = [] {
+		if (g_AppState)
+			g_AppState->systemStatus.ToggleInputMethod(g_AppState->desktopShell.LastNonShellForeground());
+	};
+	g_AppState->panel.SetWheelCallback([](int detents) {
+		if (g_AppState) g_AppState->systemStatus.AdjustVolumeByWheel(detents);
+	});
+	g_AppState->quickSettings.onSuspend = [hwnd] { TriggerSuspend(hwnd); };
+	g_AppState->quickSettings.onExit    = [hwnd] { PostMessageW(hwnd, WM_CLOSE, 0, 0); };
+	g_AppState->quickSettings.onVolumeChanged = [](float v) {
+		if (g_AppState) g_AppState->systemStatus.SetVolumeScalar(v);
+	};
+	g_AppState->quickSettings.onMuteToggled = [] {
+		if (g_AppState) g_AppState->systemStatus.ToggleMute(true);
+	};
+	g_AppState->quickSettings.onBrightnessChanged = [](int pct) {
+		if (g_AppState) g_AppState->systemStatus.SetBrightnessPercent(pct);
+	};
+	g_AppState->quickSettings.onImeTileClicked = [] {
+		if (g_AppState)
+			g_AppState->systemStatus.ToggleInputMethod(g_AppState->desktopShell.LastNonShellForeground());
+	};
+	g_AppState->quickSettings.onClose = [] {
+		if (g_AppState) g_AppState->panel.SetQuickSettingsOpen(false);
+	};
+	g_AppState->desktopShell.SetAppCommandCallback([](int cmd) {
+		if (!g_AppState) return;
+		switch (cmd)
+		{
+			case APPCOMMAND_VOLUME_UP:   g_AppState->systemStatus.AdjustVolumeByWheel(+1); break;
+			case APPCOMMAND_VOLUME_DOWN: g_AppState->systemStatus.AdjustVolumeByWheel(-1); break;
+			case APPCOMMAND_VOLUME_MUTE: g_AppState->systemStatus.ToggleMute(true); break;
+			default: break;
+		}
+	});
+
+	// Every piece of floating chrome joins the window-list exclusion set so
+	// Intellihide never reacts to the shell's own surfaces.
+	g_AppState->desktopShell.RegisterOwnWindow(g_AppState->panel.Handle());
+	g_AppState->desktopShell.RegisterOwnWindow(g_AppState->quickSettings.Handle());
+	g_AppState->desktopShell.RegisterOwnWindow(g_AppState->osd.Handle());
+	g_AppState->desktopShell.SetPanelHookTarget(g_AppState->panel.Handle());
+	g_AppState->desktopShell.SetPanelStatusPillRectPx(g_AppState->panel.StatusPillScreenRectPx());
 	if (pinBottom && !g_AppState->desktopShell.IsShellRegistered())
 		SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 
@@ -905,11 +936,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 
 	for (;;)
 	{
-		const bool deskAnim = g_AppState && g_AppState->anim.HasActiveAnimations();
-		const bool spotAnim = g_AppState && g_AppState->spotlight.HasActiveAnimations();
-		const bool dashAnim = g_AppState && g_AppState->dash.HasActiveAnimations();
+		const bool anyAnim = g_AppState && (g_AppState->anim.HasActiveAnimations()
+			|| g_AppState->spotlight.HasActiveAnimations()
+			|| g_AppState->dash.HasActiveAnimations()
+			|| g_AppState->panel.HasActiveAnimations()
+			|| g_AppState->quickSettings.HasActiveAnimations()
+			|| g_AppState->osd.HasActiveAnimations());
 
-		if (!deskAnim && !spotAnim && !dashAnim)
+		if (!anyAnim)
 		{
 			// Idle: sleep inside a single kernel wait that wakes for window
 			// messages AND for the launcher telling us the input desktop is
@@ -965,19 +999,24 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 
 		if (g_AppState->anim.HasActiveAnimations())
 		{
-			FrameActions actions = RenderShellFrame(hwnd);
+			RenderShellFrame(hwnd);
 			ValidateRect(hwnd, nullptr);
-			HandleFrameActions(hwnd, actions);
 		}
 		if (g_AppState && g_AppState->spotlight.HasActiveAnimations())
 			g_AppState->spotlight.RenderAnimatedFrame();
 		if (g_AppState && g_AppState->dash.HasActiveAnimations())
 			g_AppState->dash.RenderAnimatedFrame();
+		if (g_AppState && g_AppState->panel.HasActiveAnimations())
+			g_AppState->panel.RenderAnimatedFrame();
+		if (g_AppState && g_AppState->quickSettings.HasActiveAnimations())
+			g_AppState->quickSettings.RenderAnimatedFrame();
+		if (g_AppState && g_AppState->osd.HasActiveAnimations())
+			g_AppState->osd.RenderAnimatedFrame();
 
 		QueryPerformanceCounter(&t1);
 		QueryPerformanceFrequency(&freq);
 		const float frameMs = 1000.f * static_cast<float>(t1.QuadPart - t0.QuadPart) / static_cast<float>(freq.QuadPart);
-		if (frameMs < 2.f && (g_AppState && (g_AppState->anim.HasActiveAnimations() || g_AppState->spotlight.HasActiveAnimations() || g_AppState->dash.HasActiveAnimations())))
+		if (frameMs < 2.f && g_AppState && (g_AppState->anim.HasActiveAnimations() || g_AppState->spotlight.HasActiveAnimations() || g_AppState->dash.HasActiveAnimations() || g_AppState->panel.HasActiveAnimations() || g_AppState->quickSettings.HasActiveAnimations() || g_AppState->osd.HasActiveAnimations()))
 		{
 			if (FAILED(DwmFlush()))
 				Sleep(14);

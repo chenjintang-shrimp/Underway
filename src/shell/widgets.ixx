@@ -144,40 +144,6 @@ export bool PanelSearchButton(UiContext& ui, Rect rect)
 	return ui.input.IsClicked(rect);
 }
 
-// Monochrome symbolic power button on right side of #panel (no red square).
-// Kept while the old wallpaper-surface top bar still renders it; removed with
-// the in-surface panel once the independent PanelWindow takes over.
-export bool PanelPowerButton(UiContext& ui, Rect rect)
-{
-	bool hovered = ui.input.IsHovered(rect);
-	bool pressed = ui.input.IsPressed(rect);
-	float radius = rect.h * 0.5f;
-
-	float overlay = OverlayAlpha(ui, AnimId::Make("panel.power", 0), hovered, pressed, 0.14f, 0.22f);
-	if (overlay > 0.003f)
-		ui.d2d.FillRoundRect(rect, radius, 0xFFFFFF, overlay);
-
-	ui.d2d.DrawPowerGlyph(rect.CenterX(), rect.CenterY(), 14.f, Gnome::kFg, 0.92f, 1.6f);
-	return ui.input.IsClicked(rect);
-}
-
-
-// Monochrome symbolic suspend button on #panel: hop back to the user's own
-// desktop with the whole isolated session kept alive behind the curtain.
-export bool PanelSuspendButton(UiContext& ui, Rect rect)
-{
-	bool hovered = ui.input.IsHovered(rect);
-	bool pressed = ui.input.IsPressed(rect);
-	float radius = rect.h * 0.5f;
-
-	float overlay = OverlayAlpha(ui, AnimId::Make("panel.suspend", 0), hovered, pressed, 0.14f, 0.22f);
-	if (overlay > 0.003f)
-		ui.d2d.FillRoundRect(rect, radius, 0xFFFFFF, overlay);
-
-	ui.d2d.DrawSwitchDesktopGlyph(rect.CenterX(), rect.CenterY(), 14.f, Gnome::kFg, 0.92f, 1.6f);
-	return ui.input.IsClicked(rect);
-}
-
 
 // IME indicator pill (中 / EN) on the right of #panel — visually identical
 // to PanelTextPill but identity-keyed so its hover animation never clashes.

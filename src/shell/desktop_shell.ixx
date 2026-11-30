@@ -35,16 +35,6 @@ export class DesktopShellController
 public:
 	void Attach(HWND desktopHwnd, bool registerAsShell);
 
-	// Transitional overload kept while the shell host migrates to the
-	// registration model: equivalent to Attach + RegisterOwnWindow for the
-	// two historical chrome windows.
-	void Attach(HWND desktopHwnd, HWND spotlightHwnd, HWND dashHwnd, bool registerAsShell)
-	{
-		Attach(desktopHwnd, registerAsShell);
-		RegisterOwnWindow(spotlightHwnd);
-		RegisterOwnWindow(dashHwnd);
-	}
-
 	// The floating shell chrome (spotlight/dash/panel/quick settings/osd/
 	// tooltip/menu) must never appear in the running-window list nor block
 	// Intellihide. Registration replaces the old fixed hwnd triple; tool
