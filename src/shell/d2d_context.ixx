@@ -56,6 +56,9 @@ export struct D2DContext
 	Microsoft::WRL::ComPtr<IWICImagingFactory>  wicFactory;
 	Microsoft::WRL::ComPtr<ID2D1StrokeStyle>    roundStroke;
 	Microsoft::WRL::ComPtr<ID2D1PathGeometry>   unitPowerArc;
+	Microsoft::WRL::ComPtr<ID2D1PathGeometry>   unitSpeaker;   // filled speaker silhouette, unit box
+	Microsoft::WRL::ComPtr<ID2D1PathGeometry>   unitVolumeArc; // hollow quarter-ish arc, unit radius
+	Microsoft::WRL::ComPtr<ID2D1PathGeometry>   unitBolt;      // filled lightning bolt, unit box
 
 	// Device-dependent targets. renderTarget is the 1.0-typed interface every
 	// drawing primitive goes through. In the primary path it aliases
@@ -150,6 +153,15 @@ export struct D2DContext
 
 	void DrawPowerGlyph(float cx, float cy, float size, unsigned rgb, float alpha = 0.92f, float stroke = 1.7f);
 	void DrawSwitchDesktopGlyph(float cx, float cy, float size, unsigned rgb, float alpha = 0.92f, float stroke = 1.6f);
+
+	// GNOME symbolic system-status glyphs (Adwaita symbolic language: flat
+	// monochrome silhouettes + thin round-cap strokes).
+	void DrawSymbolicVolume(float cx, float cy, float size, int tier, unsigned rgb, float alpha = 0.92f);
+	void DrawSymbolicWifi(float cx, float cy, float size, int bars, bool offline, unsigned rgb, float alpha = 0.92f);
+	void DrawSymbolicEthernet(float cx, float cy, float size, unsigned rgb, float alpha = 0.92f);
+	void DrawSymbolicBattery(float cx, float cy, float size, int percent, bool charging, unsigned rgb, float alpha = 0.92f);
+	void DrawSymbolicBrightness(float cx, float cy, float size, unsigned rgb, float alpha = 0.92f);
+	void DrawSymbolicKeyboard(float cx, float cy, float size, unsigned rgb, float alpha = 0.92f);
 
 	bool DrawExeIcon(Rect rect, std::wstring_view exePath, float alpha = 1.f, int iconIndex = 0);
 	bool DrawFileIcon(Rect rect, std::wstring_view path, bool isDirectory, float alpha = 1.f);
@@ -541,6 +553,63 @@ HRESULT D2DContext::InitIndependent(bool preferD2D10, bool transparent)
 				D2D1_SWEEP_DIRECTION_CLOCKWISE,
 				D2D1_ARC_SIZE_LARGE));
 			sink->EndFigure(D2D1_FIGURE_END_OPEN);
+			sink->Close();
+		}
+	}
+
+	// Unit symbolic geometries, authored once in a [0,1] box / unit radius and
+	// scaled+translated at draw time (the unitPowerArc pattern).
+	if (SUCCEEDED(d2dFactory->CreatePathGeometry(unitSpeaker.GetAddressOf())))
+	{
+		Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+		if (SUCCEEDED(unitSpeaker->Open(&sink)))
+		{
+			// Speaker silhouette in a [0,1]x[0,1] box: rectangular base on the
+			// left, trapezoidal cone opening to the right.
+			sink->BeginFigure(D2D1::Point2F(0.00f, 0.34f), D2D1_FIGURE_BEGIN_FILLED);
+			sink->AddLine(D2D1::Point2F(0.30f, 0.34f));
+			sink->AddLine(D2D1::Point2F(0.78f, 0.02f));
+			sink->AddLine(D2D1::Point2F(0.78f, 0.98f));
+			sink->AddLine(D2D1::Point2F(0.30f, 0.66f));
+			sink->AddLine(D2D1::Point2F(0.00f, 0.66f));
+			sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+			sink->Close();
+		}
+	}
+	if (SUCCEEDED(d2dFactory->CreatePathGeometry(unitVolumeArc.GetAddressOf())))
+	{
+		Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+		if (SUCCEEDED(unitVolumeArc->Open(&sink)))
+		{
+			// Hollow open arc of unit radius sweeping -50..+50 degrees around
+			// the origin — the volume wave / wifi arc primitive.
+			constexpr float kDegToRad = std::numbers::pi_v<float> / 180.f;
+			float a0 = -50.f * kDegToRad;
+			float a1 = 50.f * kDegToRad;
+			sink->BeginFigure(D2D1::Point2F(std::cos(a0), std::sin(a0)), D2D1_FIGURE_BEGIN_HOLLOW);
+			sink->AddArc(D2D1::ArcSegment(
+				D2D1::Point2F(std::cos(a1), std::sin(a1)),
+				D2D1::SizeF(1.f, 1.f),
+				0.f,
+				D2D1_SWEEP_DIRECTION_CLOCKWISE,
+				D2D1_ARC_SIZE_SMALL));
+			sink->EndFigure(D2D1_FIGURE_END_OPEN);
+			sink->Close();
+		}
+	}
+	if (SUCCEEDED(d2dFactory->CreatePathGeometry(unitBolt.GetAddressOf())))
+	{
+		Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+		if (SUCCEEDED(unitBolt->Open(&sink)))
+		{
+			// Lightning bolt in a [0,1] box (slightly wider stance for legibility).
+			sink->BeginFigure(D2D1::Point2F(0.58f, 0.00f), D2D1_FIGURE_BEGIN_FILLED);
+			sink->AddLine(D2D1::Point2F(0.14f, 0.58f));
+			sink->AddLine(D2D1::Point2F(0.44f, 0.58f));
+			sink->AddLine(D2D1::Point2F(0.36f, 1.00f));
+			sink->AddLine(D2D1::Point2F(0.86f, 0.42f));
+			sink->AddLine(D2D1::Point2F(0.55f, 0.42f));
+			sink->EndFigure(D2D1_FIGURE_END_CLOSED);
 			sink->Close();
 		}
 	}
@@ -1470,21 +1539,253 @@ void D2DContext::DrawPowerGlyph(float cx, float cy, float size, unsigned rgb, fl
 }
 
 // Two overlapping panes — the GNOME symbolic language for switching between
-// workspaces/desktops. The front pane knocks the rear frame out with an
-// opaque fill so the pair reads as stacked windows, matching the opaque
-// #panel black both neighboring buttons sit on.
+// workspaces/desktops. Draws the front pane complete and only the exposed
+// top-left L-contour of the rear pane so the glyph stays transparent on any
+// surface (dark #panel or lighter Quick Settings buttons).
 void D2DContext::DrawSwitchDesktopGlyph(float cx, float cy, float size, unsigned rgb, float alpha, float stroke)
 {
-	if (!renderTarget) return;
-	const float w   = size * 0.52f;
-	const float h   = size * 0.40f;
+	if (!renderTarget || !d2dFactory) return;
+	const float w   = size * 0.54f;
+	const float h   = size * 0.42f;
 	const float r   = size * 0.09f;
 	const float off = size * 0.22f;
 	Rect back{cx - off * 0.5f - w * 0.5f, cy - off * 0.5f - h * 0.5f, w, h};
 	Rect front{cx + off * 0.5f - w * 0.5f, cy + off * 0.5f - h * 0.5f, w, h};
-	DrawRoundRect(back, r, rgb, alpha, stroke);
-	FillRoundRect(front, r, 0x000000, 1.f);
+
+	// Cut front's outer silhouette (expanded by stroke) out of the rear frame.
+	Microsoft::WRL::ComPtr<ID2D1RoundedRectangleGeometry> backGeom;
+	Microsoft::WRL::ComPtr<ID2D1RoundedRectangleGeometry> maskGeom;
+	Microsoft::WRL::ComPtr<ID2D1PathGeometry>             clippedBack;
+	Rect maskRect = front.Expand(stroke * 0.85f);
+	bool built =
+		SUCCEEDED(d2dFactory->CreateRoundedRectangleGeometry(D2D1::RoundedRect(back, r, r), backGeom.GetAddressOf())) &&
+		SUCCEEDED(d2dFactory->CreateRoundedRectangleGeometry(D2D1::RoundedRect(maskRect, r + stroke * 0.5f, r + stroke * 0.5f), maskGeom.GetAddressOf())) &&
+		SUCCEEDED(d2dFactory->CreatePathGeometry(clippedBack.GetAddressOf()));
+	if (built)
+	{
+		Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+		if (SUCCEEDED(clippedBack->Open(sink.GetAddressOf())))
+		{
+			HRESULT hr = backGeom->CombineWithGeometry(maskGeom.Get(), D2D1_COMBINE_MODE_EXCLUDE, nullptr, sink.Get());
+			HRESULT hc = sink->Close();
+			if (SUCCEEDED(hr) && SUCCEEDED(hc))
+			{
+				if (auto* brush = SolidBrush(Color::FromHex(rgb, alpha)))
+					renderTarget->DrawGeometry(clippedBack.Get(), brush, stroke, roundStroke.Get());
+			}
+			else
+			{
+				built = false;
+			}
+		}
+		else
+		{
+			built = false;
+		}
+	}
+	if (!built)
+	{
+		DrawLine(back.x, front.y - stroke, back.x, back.y + r, rgb, alpha, stroke);
+		DrawLine(back.x + r, back.y, front.x - stroke, back.y, rgb, alpha, stroke);
+	}
 	DrawRoundRect(front, r, rgb, alpha, stroke);
+}
+
+// Speaker silhouette + loudness arcs. tier: 0 muted (slash), 1 silent speaker,
+// 2 one wave, 3 two waves — the GNOME audio-volume-*-symbolic ladder.
+void D2DContext::DrawSymbolicVolume(float cx, float cy, float size, int tier, unsigned rgb, float alpha)
+{
+	if (!renderTarget || !unitSpeaker) return;
+	auto* brush = SolidBrush(Color::FromHex(rgb, alpha));
+	if (!brush) return;
+
+	const float stroke = size * 0.115f;
+	// Shift the speaker cone horizontally based on how many waves sit to its
+	// right so every loudness tier stays visually centred on cx.
+	const float bodySize = size * 0.54f;
+	const float rightShift = (tier == 1) ? -size * 0.27f : (tier == 2) ? -size * 0.42f : -size * 0.48f;
+	const float bx = cx + rightShift;
+	const float by = cy - bodySize * 0.5f;
+	{
+		auto guard = PushTransform(
+			D2D1::Matrix3x2F::Scale(D2D1::SizeF(bodySize, bodySize)) *
+			D2D1::Matrix3x2F::Translation(bx, by));
+		renderTarget->FillGeometry(unitSpeaker.Get(), brush);
+	}
+
+	// Wave arcs centred on the speaker mouth (right edge of the cone).
+	if (tier >= 2 && unitVolumeArc)
+	{
+		const float mouthX = bx + bodySize * 0.78f;
+		const float waveCx = mouthX + size * 0.05f;
+		const int   waves  = tier >= 3 ? 2 : 1;
+		for (int i = 0; i < waves; ++i)
+		{
+			const float r = size * (0.20f + 0.17f * static_cast<float>(i));
+			auto guard = PushTransform(
+				D2D1::Matrix3x2F::Scale(D2D1::SizeF(r, r)) *
+				D2D1::Matrix3x2F::Translation(waveCx, cy));
+			renderTarget->DrawGeometry(unitVolumeArc.Get(), brush, stroke / r, roundStroke.Get());
+		}
+	}
+
+	// Muted slash: bottom-left to top-right across the whole glyph.
+	if (tier <= 0)
+	{
+		renderTarget->DrawLine(
+			D2D1::Point2F(cx - size * 0.38f, cy + size * 0.40f),
+			D2D1::Point2F(cx + size * 0.40f, cy - size * 0.40f),
+			brush, stroke, roundStroke.Get());
+	}
+}
+
+// Concentric wifi arcs, bottom-centred like the Adwaita network-wireless
+// symbol. bars 0..4 lights that many tiers; offline swaps the whole glyph
+// for the base dot plus a slash.
+void D2DContext::DrawSymbolicWifi(float cx, float cy, float size, int bars, bool offline, unsigned rgb, float alpha)
+{
+	if (!renderTarget || !unitVolumeArc) return;
+	const float stroke = size * 0.115f;
+
+	// Arc centre sits near the bottom of the glyph box so the fan fills the
+	// icon square vertically around cy.
+	const float pivotX = cx;
+	const float pivotY = cy + size * 0.44f;
+
+	if (!offline)
+	{
+		auto* litBrush   = SolidBrush(Color::FromHex(rgb, alpha));
+		auto* dimBrush   = SolidBrush(Color::FromHex(rgb, alpha * 0.30f));
+		if (!litBrush || !dimBrush) return;
+		// Bottom dot (the zero-th tier).
+		FillCircle(pivotX, pivotY - size * 0.07f, size * 0.08f, rgb, alpha);
+		for (int i = 0; i < 3; ++i)
+		{
+			const float r = size * (0.34f + 0.24f * static_cast<float>(i));
+			const bool  lit = bars >= i + 2; // bars 2,3,4 light arcs 0,1,2
+			auto guard = PushTransform(
+				D2D1::Matrix3x2F::Rotation(-90.f) *
+				D2D1::Matrix3x2F::Scale(D2D1::SizeF(r, r)) *
+				D2D1::Matrix3x2F::Translation(pivotX, pivotY));
+			renderTarget->DrawGeometry(unitVolumeArc.Get(), lit ? litBrush : dimBrush,
+				stroke / r, roundStroke.Get());
+		}
+	}
+	else
+	{
+		auto* brush = SolidBrush(Color::FromHex(rgb, alpha));
+		if (!brush) return;
+		FillCircle(pivotX, pivotY - size * 0.07f, size * 0.08f, rgb, alpha);
+		renderTarget->DrawLine(
+			D2D1::Point2F(cx - size * 0.40f, cy + size * 0.30f),
+			D2D1::Point2F(cx + size * 0.42f, cy - size * 0.44f),
+			brush, stroke, roundStroke.Get());
+	}
+}
+
+// Wired link: two opposing horizontal arrows — the universal ethernet-port
+// abstraction in symbolic-icon language.
+void D2DContext::DrawSymbolicEthernet(float cx, float cy, float size, unsigned rgb, float alpha)
+{
+	if (!renderTarget) return;
+	const float stroke = size * 0.11f;
+	const float half   = size * 0.34f;
+	const float head   = size * 0.16f;
+	const float rowY1  = cy - size * 0.14f;
+	const float rowY2  = cy + size * 0.14f;
+
+	// Top arrow pointing right.
+	DrawLine(cx - half, rowY1, cx + half, rowY1, rgb, alpha, stroke);
+	DrawLine(cx + half - head, rowY1 - head, cx + half, rowY1, rgb, alpha, stroke);
+	DrawLine(cx + half - head, rowY1 + head, cx + half, rowY1, rgb, alpha, stroke);
+	// Bottom arrow pointing left.
+	DrawLine(cx + half, rowY2, cx - half, rowY2, rgb, alpha, stroke);
+	DrawLine(cx - half + head, rowY2 - head, cx - half, rowY2, rgb, alpha, stroke);
+	DrawLine(cx - half + head, rowY2 + head, cx - half, rowY2, rgb, alpha, stroke);
+}
+
+// Horizontal battery with proportional fill; charging overlays the lightning
+// bolt. percent in [0,100].
+void D2DContext::DrawSymbolicBattery(float cx, float cy, float size, int percent, bool charging, unsigned rgb, float alpha)
+{
+	if (!renderTarget) return;
+	const float bodyW = size * 0.78f;
+	const float bodyH = size * 0.50f;
+	Rect body{cx - bodyW * 0.5f - size * 0.05f, cy - bodyH * 0.5f, bodyW, bodyH};
+	const float shellR = bodyH * 0.26f;
+	const float stroke = size * 0.095f;
+
+	DrawRoundRect(body, shellR, rgb, alpha, stroke);
+	// Positive nub on the right edge.
+	const float nubW = size * 0.085f;
+	const float nubH = bodyH * 0.42f;
+	FillRoundRect({body.Right() + stroke * 0.5f, cy - nubH * 0.5f, nubW, nubH}, nubH * 0.32f, rgb, alpha);
+
+	// Fill level inside the shell.
+	const float innerPad = stroke + size * 0.035f;
+	Rect inner = body.Inset(innerPad);
+	const float frac = (std::clamp)(static_cast<float>(percent) / 100.f, 0.f, 1.f);
+	inner.w *= frac;
+	if (inner.w > 1.5f)
+		FillRoundRect(inner, (std::max)(0.8f, (std::min)(shellR - innerPad * 0.5f, inner.h * 0.45f)), rgb, alpha);
+
+	if (charging && unitBolt)
+	{
+		auto* brush = SolidBrush(Color::FromHex(rgb, alpha));
+		if (!brush) return;
+		const float boltH = bodyH + size * 0.10f;
+		const float boltW = boltH * 0.62f;
+		auto guard = PushTransform(
+			D2D1::Matrix3x2F::Scale(D2D1::SizeF(boltW, boltH)) *
+			D2D1::Matrix3x2F::Translation(cx - boltW * 0.5f - size * 0.05f, cy - boltH * 0.5f));
+		renderTarget->FillGeometry(unitBolt.Get(), brush);
+	}
+}
+
+// Brightness sun: filled core plus eight short rays.
+void D2DContext::DrawSymbolicBrightness(float cx, float cy, float size, unsigned rgb, float alpha)
+{
+	if (!renderTarget) return;
+	FillCircle(cx, cy, size * 0.20f, rgb, alpha);
+	const float r0 = size * 0.33f;
+	const float r1 = size * 0.47f;
+	const float stroke = size * 0.105f;
+	for (int i = 0; i < 8; ++i)
+	{
+		const float a = static_cast<float>(i) * (std::numbers::pi_v<float> / 4.f) - std::numbers::pi_v<float> / 2.f;
+		DrawLine(cx + std::cos(a) * r0, cy + std::sin(a) * r0,
+			cx + std::cos(a) * r1, cy + std::sin(a) * r1, rgb, alpha, stroke);
+	}
+}
+
+// Adwaita input-keyboard-symbolic: rounded frame with two key rows + spacebar.
+void D2DContext::DrawSymbolicKeyboard(float cx, float cy, float size, unsigned rgb, float alpha)
+{
+	if (!renderTarget) return;
+	const float w = size * 0.90f;
+	const float h = size * 0.66f;
+	const float stroke = size * 0.10f;
+	Rect frame{cx - w * 0.5f, cy - h * 0.5f, w, h};
+	DrawRoundRect(frame, size * 0.14f, rgb, alpha, stroke);
+
+	const float padX = size * 0.13f;
+	const float keyW = size * 0.11f;
+	const float keyH = size * 0.10f;
+	const float row1Y = frame.y + size * 0.16f;
+	const float row2Y = row1Y + keyH + size * 0.07f;
+	const float span = w - 2.f * padX - keyW;
+	for (int i = 0; i < 4; ++i)
+	{
+		const float kx = frame.x + padX + span * (static_cast<float>(i) / 3.f);
+		FillRoundRect({kx, row1Y, keyW, keyH}, keyH * 0.28f, rgb, alpha);
+	}
+	for (int i = 0; i < 3; ++i)
+	{
+		const float kx = frame.x + padX + size * 0.08f + (w - 2.f * padX - size * 0.16f - keyW) * (static_cast<float>(i) / 2.f);
+		FillRoundRect({kx, row2Y, keyW, keyH}, keyH * 0.28f, rgb, alpha);
+	}
+	const float spaceW = w * 0.48f;
+	FillRoundRect({cx - spaceW * 0.5f, frame.Bottom() - size * 0.19f, spaceW, keyH * 0.9f}, keyH * 0.30f, rgb, alpha);
 }
 
 bool D2DContext::DrawExeIcon(Rect rect, std::wstring_view exePath, float alpha, int iconIndex)
