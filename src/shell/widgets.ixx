@@ -23,6 +23,7 @@ export namespace Gnome
 	inline constexpr unsigned kEntryBg      = 0x323236; // .search-entry background-color
 	inline constexpr unsigned kEntryHoverBg = 0x3A3A3F; // .search-entry:hover
 
+	inline constexpr unsigned kPopoverBg    = 0x36363A; // panel popover/menu surface ($bg_color dark)
 	inline constexpr unsigned kAccent       = 0x3584E4; // GNOME Blue 3 (focus ring)
 	inline constexpr unsigned kFg           = 0xFFFFFF; // primary foreground
 	inline constexpr unsigned kFgMuted      = 0x9A9996; // secondary / placeholder text
@@ -214,11 +215,10 @@ export bool PanelSystemStatusPill(UiContext& ui, Rect rect, const SystemStatusSn
 	return ui.input.IsClicked(rect);
 }
 
-// GNOME Quick Settings slider — PURE RENDERING: the owning window tracks the
-// drag state and writes values, this only draws. Faithful to gnome-shell 48
-// _slider.scss: 4px track at fg 10%, ACCENT fill segment, 16px knob that is
-// darken(white, 9%) at rest and pure white while hovered/dragged. Inset by the
-// knob radius so 0% and 100% stay flush inside the track bounds.
+// GNOME 51.1 `_slider.scss` quick-settings slider: 4px groove at fg 10%,
+// accent fill segment, upstream 16px handle (darken(fg, 9%) at rest, pure
+// white hovered/dragged). Inset by the handle radius so 0% and 100% stay
+// flush inside the bounds.
 export constexpr float kGnomeSliderKnobRadius = 8.f;
 
 export void GnomeSlider(UiContext& ui, Rect rect, AnimId id, float value01, bool dragging)
@@ -231,12 +231,12 @@ export void GnomeSlider(UiContext& ui, Rect rect, AnimId id, float value01, bool
 	const float v = (std::clamp)(value01, 0.f, 1.f);
 	const float knobX = track.x + track.w * v;
 
-	ui.d2d.FillRoundRect(track, trackH * 0.5f, 0xFFFFFF, 0.12f);
+	ui.d2d.FillRoundRect(track, trackH * 0.5f, 0xFFFFFF, 0.10f);
 	if (knobX > track.x + 1.f)
 		ui.d2d.FillRoundRect(Rect{track.x, track.y, knobX - track.x, trackH}, trackH * 0.5f, Gnome::kAccent, 1.f);
 
 	const bool hovered = ui.input.IsHovered(rect);
-	ui.d2d.FillCircle(knobX, cy + 1.f, kGnomeSliderKnobRadius, 0x000000, 0.28f);
+	ui.d2d.FillCircle(knobX, cy + 1.f, kGnomeSliderKnobRadius, 0x000000, 0.20f);
 	ui.d2d.FillCircle(knobX, cy, kGnomeSliderKnobRadius, (hovered || dragging) ? 0xFFFFFF : 0xE8E8E8, 1.f);
 }
 
@@ -247,44 +247,78 @@ export float SliderValueFromX(Rect trackRect, float xDip)
 	if (usableW <= 0.f) return 0.f;
 	return (std::clamp)((xDip - (trackRect.x + kGnomeSliderKnobRadius)) / usableW, 0.f, 1.f);
 }
-// GNOME quick-toggle tile per gnome-shell 48: a fully circular pill card,
-// accent when active, white 9% otherwise, bare symbolic icon at the left,
-// 11pt-bold title + 9pt caption vertically centered as a pair.
+// GNOME 51.1 quick-toggle tile: a fully circular pill — solid accent when
+// checked, the 9%-fg-mix grey wash otherwise, bare symbolic icon at the
+// left, 11pt-bold title + 9pt caption vertically centered as a pair.
 export bool GnomeQuickToggleTile(UiContext& ui, Rect rect, AnimId id,
 	std::wstring_view title, std::wstring_view subtitle, bool active,
-	const std::function<void(Rect)>& paintIcon)
+	const std::function<void(Rect)>& paintIcon, bool hasMenu = true)
 {
 	bool hovered = ui.input.IsHovered(rect);
 	bool pressed = ui.input.IsPressed(rect);
 
-	// gnome-shell 48: $forced_circular_radius 999px — the whole tile is a
-	// pill, radius is exactly half its height.
+	// $forced_circular_radius — the tile is a pill, radius exactly half its
+	// height. The body color is the upstream mix(fg 9%, bg #36363a) = #48484C
+	// inactive, solid accent checked.
 	const float radius = rect.h * 0.5f;
-	ui.d2d.FillRoundRect(rect, radius, active ? Gnome::kAccent : 0xFFFFFF, active ? 1.f : 0.09f);
+	const float cy     = rect.CenterY();
+	ui.d2d.FillRoundRect(rect, radius, active ? Gnome::kAccent : 0x48484C, 1.f);
 
+	// quick-toggle-has-menu is TWO abutting segments, not one pill with a
+	// divider line: the arrow button is square on the junction side, pill-
+	// rounded on the outer side, and wears its own lighter shade — checked
+	// st-mix(accent, fg, 85%) ≈ #5396E8, inactive lighten(bg, 8%) ≈ #4A4A4E.
+	// The clip flattens the junction side; the pill radius carries the outer.
+	constexpr float kArrowZoneW = 34.f;
+	const float sepX = hasMenu ? rect.x + rect.w - kArrowZoneW : rect.x + rect.w;
+	if (hasMenu)
+	{
+		Rect zone{sepX, rect.y, kArrowZoneW, rect.h};
+		auto clip = ui.d2d.PushClip(zone, true);
+		ui.d2d.FillRoundRect(rect, radius, active ? 0x5396E8 : 0x4A4A4E, 1.f);
+	}
+
+	// Upstream state deltas over the base: hover lightens 4%, active 9% of
+	// the button background — expressed as small white veils over both parts.
 	float overlay = OverlayAlpha(ui, AnimId::MakeKey("qtile.overlay", id.value), hovered, pressed,
-		active ? 0.10f : 0.14f, 0.18f);
+		active ? 0.044f : 0.028f, active ? 0.064f : 0.060f);
 	if (overlay > 0.003f)
 		ui.d2d.FillRoundRect(rect, radius, 0xFFFFFF, overlay);
 
-	// Bare 16px symbolic icon, 16px left padding, 10px icon/text spacing —
-	// NO icon chip; chips only exist in expanded submenu headers.
-	const float iconCx = rect.x + 16.f + 8.f;
+	if (hasMenu)
+	{
+		// The junction between the two segments: upstream's checked separator
+		// is st-mix(accent-fg, accent, 30%) — 30% WHITE + 70% ACCENT, a dark
+		// blue #173E6C band spanning the full tile height; inactive fg 25%.
+		// It reads as the two segments standing apart, never a light line.
+		if (active)
+			ui.d2d.DrawLine(sepX, rect.y, sepX, rect.y + rect.h, 0x173E6C, 1.f, 1.f);
+		else
+			ui.d2d.DrawLine(sepX, rect.y, sepX, rect.y + rect.h, 0xFFFFFF, 0.25f, 1.f);
+		// go-next chevron: two 45° strokes, ~7×10px.
+		const float acx = sepX + kArrowZoneW * 0.5f - 1.f;
+		const float aw = 3.4f, ah = 4.6f;
+		ui.d2d.DrawLine(acx - aw, cy - ah, acx + aw, cy, 0xFFFFFF, active ? 0.92f : 0.80f, 1.5f);
+		ui.d2d.DrawLine(acx - aw, cy + ah, acx + aw, cy, 0xFFFFFF, active ? 0.92f : 0.80f, 1.5f);
+	}
+
+	// 16px symbolic icon, 15px left padding (2.5× base), 9px icon/text gap.
+	const float iconCx = rect.x + 15.f + 8.f;
 	paintIcon(Rect{iconCx - 9.f, rect.CenterY() - 9.f, 18.f, 18.f});
 
-	// Text pair: heading is 11pt bold (~14 DIP), caption 9pt (~11.5 DIP),
-	// centered as a block with a 1px gap.
-	const float textX = rect.x + 16.f + 16.f + 10.f;
-	const float textW = (std::max)(0.f, rect.x + rect.w - 14.f - textX);
+	// Text pair: %heading 11pt bold title + %caption 9pt, centered as a block
+	// with a 1px gap; the run ends before the arrow zone or the right edge.
+	const float textX = rect.x + 15.f + 16.f + 9.f;
+	const float textW = (std::max)(0.f, (hasMenu ? sepX - 6.f : rect.x + rect.w - 12.f) - textX);
 	const float blockH = subtitle.empty() ? 18.f : (18.f + 1.f + 15.f);
 	Rect titleRect{textX, rect.CenterY() - blockH * 0.5f, textW, 18.f};
-	ui.d2d.DrawLabel(titleRect, title, 14.f, active ? 0xFFFFFF : Gnome::kFg,
-		active ? 0.98f : 0.92f, TextAlign::Left, FontWeight::Bold);
+	ui.d2d.DrawLabel(titleRect, title, 13.5f, 0xFFFFFF,
+		active ? 0.98f : 0.94f, TextAlign::Left, FontWeight::Bold);
 	if (!subtitle.empty())
 	{
 		Rect subRect{textX, titleRect.y + titleRect.h + 1.f, textW, 15.f};
-		ui.d2d.DrawLabel(subRect, subtitle, 11.5f, active ? 0xFFFFFF : Gnome::kFgMuted,
-			active ? 0.84f : 0.85f, TextAlign::Left, FontWeight::Regular);
+		ui.d2d.DrawLabel(subRect, subtitle, 11.f, active ? 0xFFFFFF : Gnome::kFgMuted,
+			active ? 0.85f : 0.85f, TextAlign::Left, FontWeight::Regular);
 	}
 	return ui.input.IsClicked(rect);
 }
