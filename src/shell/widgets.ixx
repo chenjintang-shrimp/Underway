@@ -2,6 +2,7 @@ module;
 #include <Windows.h>
 #include <d2d1.h>
 #include <algorithm>
+#include <functional>
 #include <string_view>
 
 export module shell.ui;
@@ -9,6 +10,7 @@ import shell.layout;
 import shell.color;
 import shell.d2d;
 import shell.anim;
+import shell.sys_status;
 
 // Official GNOME 48 / Libadwaita Dark palette tokens
 // Ref: libadwaita (_defaults.scss) & gnome-shell-sass (_colors.scss, _panel.scss, _dash.scss)
@@ -142,7 +144,9 @@ export bool PanelSearchButton(UiContext& ui, Rect rect)
 	return ui.input.IsClicked(rect);
 }
 
-// Monochrome symbolic power button on right side of #panel (no red square)
+// Monochrome symbolic power button on right side of #panel (no red square).
+// Kept while the old wallpaper-surface top bar still renders it; removed with
+// the in-surface panel once the independent PanelWindow takes over.
 export bool PanelPowerButton(UiContext& ui, Rect rect)
 {
 	bool hovered = ui.input.IsHovered(rect);
@@ -171,6 +175,151 @@ export bool PanelSuspendButton(UiContext& ui, Rect rect)
 		ui.d2d.FillRoundRect(rect, radius, 0xFFFFFF, overlay);
 
 	ui.d2d.DrawSwitchDesktopGlyph(rect.CenterX(), rect.CenterY(), 14.f, Gnome::kFg, 0.92f, 1.6f);
+	return ui.input.IsClicked(rect);
+}
+
+
+// IME indicator pill (中 / EN) on the right of #panel — visually identical
+// to PanelTextPill but identity-keyed so its hover animation never clashes.
+export bool PanelImePill(UiContext& ui, Rect rect, std::wstring_view label)
+{
+	bool hovered = ui.input.IsHovered(rect);
+	bool pressed = ui.input.IsPressed(rect);
+	float radius = rect.h * 0.5f;
+
+	float overlay = OverlayAlpha(ui, AnimId::Make("panel.ime", 0), hovered, pressed, 0.14f, 0.22f);
+	if (overlay > 0.003f)
+		ui.d2d.FillRoundRect(rect, radius, 0xFFFFFF, overlay);
+
+	ui.d2d.DrawLabel(rect.Inset(6.f, 0.f), label, 13.f, Gnome::kFg, 0.96f, TextAlign::Center, FontWeight::SemiBold);
+	return ui.input.IsClicked(rect);
+}
+
+// The single aggregated system-status capsule on #panel (GNOME 48 language):
+// network + volume + battery, no standalone power button. Low-battery states
+// tint the whole battery run amber/red.
+export bool PanelSystemStatusPill(UiContext& ui, Rect rect, const SystemStatusSnapshot& s, bool qsOpen)
+{
+	bool hovered = ui.input.IsHovered(rect);
+	bool pressed = ui.input.IsPressed(rect);
+	float radius = rect.h * 0.5f;
+
+	float overlay = qsOpen ? (hovered ? 0.30f : 0.26f)
+		: OverlayAlpha(ui, AnimId::Make("panel.status", 0), hovered, pressed, 0.17f, 0.26f);
+	if (overlay > 0.003f)
+		ui.d2d.FillRoundRect(rect, radius, 0xFFFFFF, overlay);
+
+	const float cy  = rect.CenterY();
+	const float pad = 10.f;
+	float x = rect.x + pad;
+
+	// 1. network glyph
+	constexpr float kIconSize = 14.f;
+	if (s.networkKind == NetworkKind::Wifi)
+	{
+		ui.d2d.DrawSymbolicWifi(x + 7.f, cy, kIconSize, WifiSignalBars(s.wifiSignal), false, Gnome::kFg, 0.92f);
+	}
+	else if (s.networkKind == NetworkKind::Ethernet)
+	{
+		ui.d2d.DrawSymbolicEthernet(x + 7.f, cy, kIconSize, Gnome::kFg, 0.92f);
+	}
+	else
+	{
+		ui.d2d.DrawSymbolicWifi(x + 7.f, cy, kIconSize, 0, true, Gnome::kFg, 0.62f);
+	}
+	x += 14.f + 6.f;
+
+	// 2. volume glyph
+	ui.d2d.DrawSymbolicVolume(x + 7.f, cy, kIconSize, VolumeIconTier(s.volume, s.muted), Gnome::kFg, 0.92f);
+	x += 14.f + 6.f;
+
+	// 3. battery glyph + percentage (only on battery-powered machines)
+	if (s.hasBattery)
+	{
+		const int severity = BatterySeverity(s.batteryPercent, s.charging);
+		const unsigned ink = severity == 2 ? 0xE01B24 : severity == 1 ? 0xE5A50A : Gnome::kFg;
+		ui.d2d.DrawSymbolicBattery(x + 9.f, cy, 16.f, s.batteryPercent, s.charging, ink, 0.92f);
+		x += 20.f;
+		wchar_t pct[8]{};
+		swprintf_s(pct, L"%d%%", s.batteryPercent);
+		ui.d2d.DrawLabel(Rect{x, rect.y, 34.f, rect.h}, pct, 11.5f, ink, 0.92f,
+			TextAlign::Left, FontWeight::Medium);
+	}
+	return ui.input.IsClicked(rect);
+}
+
+// GNOME Quick Settings slider — PURE RENDERING: the owning window tracks the
+// drag state and writes values, this only draws. Faithful to gnome-shell 48
+// _slider.scss: 4px track at fg 10%, ACCENT fill segment, 16px knob that is
+// darken(white, 9%) at rest and pure white while hovered/dragged. Inset by the
+// knob radius so 0% and 100% stay flush inside the track bounds.
+export constexpr float kGnomeSliderKnobRadius = 8.f;
+
+export void GnomeSlider(UiContext& ui, Rect rect, AnimId id, float value01, bool dragging)
+{
+	const float trackH = 4.f;
+	const float cy     = rect.CenterY();
+	const float inset  = (std::min)(kGnomeSliderKnobRadius, rect.w * 0.5f);
+	Rect track{rect.x + inset, cy - trackH * 0.5f, (std::max)(0.f, rect.w - 2.f * inset), trackH};
+
+	const float v = (std::clamp)(value01, 0.f, 1.f);
+	const float knobX = track.x + track.w * v;
+
+	ui.d2d.FillRoundRect(track, trackH * 0.5f, 0xFFFFFF, 0.12f);
+	if (knobX > track.x + 1.f)
+		ui.d2d.FillRoundRect(Rect{track.x, track.y, knobX - track.x, trackH}, trackH * 0.5f, Gnome::kAccent, 1.f);
+
+	const bool hovered = ui.input.IsHovered(rect);
+	ui.d2d.FillCircle(knobX, cy + 1.f, kGnomeSliderKnobRadius, 0x000000, 0.28f);
+	ui.d2d.FillCircle(knobX, cy, kGnomeSliderKnobRadius, (hovered || dragging) ? 0xFFFFFF : 0xE8E8E8, 1.f);
+}
+
+// Hit-x → slider value mapping shared by every slider owner window.
+export float SliderValueFromX(Rect trackRect, float xDip)
+{
+	const float usableW = trackRect.w - 2.f * kGnomeSliderKnobRadius;
+	if (usableW <= 0.f) return 0.f;
+	return (std::clamp)((xDip - (trackRect.x + kGnomeSliderKnobRadius)) / usableW, 0.f, 1.f);
+}
+// GNOME quick-toggle tile per gnome-shell 48: a fully circular pill card,
+// accent when active, white 9% otherwise, bare symbolic icon at the left,
+// 11pt-bold title + 9pt caption vertically centered as a pair.
+export bool GnomeQuickToggleTile(UiContext& ui, Rect rect, AnimId id,
+	std::wstring_view title, std::wstring_view subtitle, bool active,
+	const std::function<void(Rect)>& paintIcon)
+{
+	bool hovered = ui.input.IsHovered(rect);
+	bool pressed = ui.input.IsPressed(rect);
+
+	// gnome-shell 48: $forced_circular_radius 999px — the whole tile is a
+	// pill, radius is exactly half its height.
+	const float radius = rect.h * 0.5f;
+	ui.d2d.FillRoundRect(rect, radius, active ? Gnome::kAccent : 0xFFFFFF, active ? 1.f : 0.09f);
+
+	float overlay = OverlayAlpha(ui, AnimId::MakeKey("qtile.overlay", id.value), hovered, pressed,
+		active ? 0.10f : 0.14f, 0.18f);
+	if (overlay > 0.003f)
+		ui.d2d.FillRoundRect(rect, radius, 0xFFFFFF, overlay);
+
+	// Bare 16px symbolic icon, 16px left padding, 10px icon/text spacing —
+	// NO icon chip; chips only exist in expanded submenu headers.
+	const float iconCx = rect.x + 16.f + 8.f;
+	paintIcon(Rect{iconCx - 9.f, rect.CenterY() - 9.f, 18.f, 18.f});
+
+	// Text pair: heading is 11pt bold (~14 DIP), caption 9pt (~11.5 DIP),
+	// centered as a block with a 1px gap.
+	const float textX = rect.x + 16.f + 16.f + 10.f;
+	const float textW = (std::max)(0.f, rect.x + rect.w - 14.f - textX);
+	const float blockH = subtitle.empty() ? 18.f : (18.f + 1.f + 15.f);
+	Rect titleRect{textX, rect.CenterY() - blockH * 0.5f, textW, 18.f};
+	ui.d2d.DrawLabel(titleRect, title, 14.f, active ? 0xFFFFFF : Gnome::kFg,
+		active ? 0.98f : 0.92f, TextAlign::Left, FontWeight::Bold);
+	if (!subtitle.empty())
+	{
+		Rect subRect{textX, titleRect.y + titleRect.h + 1.f, textW, 15.f};
+		ui.d2d.DrawLabel(subRect, subtitle, 11.5f, active ? 0xFFFFFF : Gnome::kFgMuted,
+			active ? 0.84f : 0.85f, TextAlign::Left, FontWeight::Regular);
+	}
 	return ui.input.IsClicked(rect);
 }
 export constexpr float kSearchEntryTextOffset = 40.f;
