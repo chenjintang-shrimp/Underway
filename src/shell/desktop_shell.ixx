@@ -1,5 +1,7 @@
 module;
 #include <Windows.h>
+#include <functional>
+#include <algorithm>
 #include <dwmapi.h>
 #include <cwctype>
 #include <string>
@@ -18,6 +20,11 @@ export inline constexpr UINT WM_APP_DASH_EDGE_STATE  = WM_APP + 2;
 // Posted to the desktop host window (coalesced) whenever a tracked WinEvent
 // signals that the window list or window geometry may have changed.
 export inline constexpr UINT WM_APP_WINDOWS_CHANGED  = WM_APP + 3;
+// Posted to the panel window by the low-level mouse hook when the wheel
+// spins inside the status capsule; wParam's low word is the signed detent
+// count. The hook swallows the original event, so the panel's own
+// WM_MOUSEWHEEL fallback can never double-fire.
+export inline constexpr UINT WM_APP_PANEL_WHEEL      = WM_APP + 22;
 
 // Manages Win32 Desktop Shell registration on IsolatedDesktop (SetShellWindow,
 // SetTaskmanWindow, RegisterShellHookWindow, SPI_SETWORKAREA), the low-level
@@ -26,7 +33,25 @@ export inline constexpr UINT WM_APP_WINDOWS_CHANGED  = WM_APP + 3;
 export class DesktopShellController
 {
 public:
-	void Attach(HWND desktopHwnd, HWND spotlightHwnd, HWND dashHwnd, bool registerAsShell);
+	void Attach(HWND desktopHwnd, bool registerAsShell);
+
+	// Transitional overload kept while the shell host migrates to the
+	// registration model: equivalent to Attach + RegisterOwnWindow for the
+	// two historical chrome windows.
+	void Attach(HWND desktopHwnd, HWND spotlightHwnd, HWND dashHwnd, bool registerAsShell)
+	{
+		Attach(desktopHwnd, registerAsShell);
+		RegisterOwnWindow(spotlightHwnd);
+		RegisterOwnWindow(dashHwnd);
+	}
+
+	// The floating shell chrome (spotlight/dash/panel/quick settings/osd/
+	// tooltip/menu) must never appear in the running-window list nor block
+	// Intellihide. Registration replaces the old fixed hwnd triple; tool
+	// windows are already skipped by style, this is the explicit guarantee.
+	void RegisterOwnWindow(HWND hwnd);
+	void UnregisterOwnWindow(HWND hwnd);
+
 	void Shutdown();
 
 	// Installs both low-level hooks: the Win-key tap targeting keyboardTarget
@@ -62,10 +87,21 @@ public:
 	// WinEvent hook callback entry point (single-controller-per-process).
 	void NotifyWindowsChanged();
 
+	// Feed for the status-capsule wheel hook: the panel pushes its capsule
+	// screen-pixel rect on every layout so the LL hook hit-tests precisely.
+	void SetPanelStatusPillRectPx(const RECT& rectPx);
+	void SetPanelHookTarget(HWND panelHwnd);
+
+	// Volume-key channel: shell-hook APPCOMMAND delivery forwards the raw
+	// app command id (APPCOMMAND_VOLUME_UP/DOWN/MUTE) into this callback.
+	void SetAppCommandCallback(std::function<void(int)> cb) { appCommandCb_ = std::move(cb); }
+
+	// Latest foreground window not belonging to this shell — the IME toggle
+	// target. nullptr when no such window exists.
+	HWND LastNonShellForeground() const { return lastNonShellFgHwnd_; }
+
 private:
 	HWND                           desktopHwnd_{nullptr};
-	HWND                           spotlightHwnd_{nullptr};
-	HWND                           dashHwnd_{nullptr};
 	UINT                           shellHookMsg_{0};
 	bool                           shellRegistered_{false};
 	bool                           shellHookRegistered_{false};
@@ -74,6 +110,9 @@ private:
 	HWINEVENTHOOK                  shellStateHook_{nullptr};
 	HWINEVENTHOOK                  locationHook_{nullptr};
 	std::vector<RunningWindowInfo> runningWindows_;
+	std::vector<HWND>              ownWindows_;
+	HWND                           lastNonShellFgHwnd_{nullptr};
+	std::function<void(int)>       appCommandCb_;
 };
 
 module :private;
@@ -86,6 +125,13 @@ bool  g_winDown       = false;
 bool  g_winChordUsed  = false;
 
 HHOOK g_mouseHook     = nullptr;
+
+// Status-capsule wheel route: the panel pushes its exact screen-pixel rect
+// on every layout; the hook swallows wheel events inside it and re-posts
+// them as WM_APP_PANEL_WHEEL so the NOACTIVATE panel never depends on the
+// hover-scroll system setting. Same thread as the UI pump: plain globals.
+HWND g_panelTarget = nullptr;
+RECT g_statusPillPx{0, 0, 0, 0};
 HWND  g_dashTarget    = nullptr;
 bool  g_inBottomEdge  = false;
 
@@ -132,6 +178,18 @@ LRESULT CALLBACK LowLevelKeyboardProc(int code, WPARAM wParam, LPARAM lParam)
 // dash window sees clean enter/leave edges for its 90ms dwell state machine.
 LRESULT CALLBACK LowLevelMouseProc(int code, WPARAM wParam, LPARAM lParam)
 {
+	if (code == HC_ACTION && wParam == WM_MOUSEWHEEL && lParam)
+	{
+		const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+		if (g_panelTarget &&
+			ms->pt.x >= g_statusPillPx.left && ms->pt.x < g_statusPillPx.right &&
+			ms->pt.y >= g_statusPillPx.top && ms->pt.y < g_statusPillPx.bottom)
+		{
+			const short detents = static_cast<short>(HIWORD(ms->mouseData)) / WHEEL_DELTA;
+			PostMessageW(g_panelTarget, WM_APP_PANEL_WHEEL, static_cast<WPARAM>(detents), 0);
+			return 1; // swallowed — the panel's WM_MOUSEWHEEL fallback never double-fires
+		}
+	}
 	if (code == HC_ACTION && wParam == WM_MOUSEMOVE && lParam)
 	{
 		const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
@@ -194,8 +252,7 @@ RECT QueryWindowFrameRect(HWND hwnd)
 struct EnumContext
 {
 	HWND                           desktopHwnd;
-	HWND                           spotlightHwnd;
-	HWND                           dashHwnd;
+	const std::vector<HWND>*       ownWindows;
 	HWND                           fgHwnd;
 	std::vector<RunningWindowInfo>* out;
 };
@@ -203,7 +260,10 @@ struct EnumContext
 BOOL CALLBACK EnumTopWindowProc(HWND hwnd, LPARAM lParam)
 {
 	auto* ctx = reinterpret_cast<EnumContext*>(lParam);
-	if (!ctx || hwnd == ctx->desktopHwnd || hwnd == ctx->spotlightHwnd || hwnd == ctx->dashHwnd) return TRUE;
+	if (!ctx || hwnd == ctx->desktopHwnd) return TRUE;
+	if (ctx->ownWindows &&
+		std::find(ctx->ownWindows->begin(), ctx->ownWindows->end(), hwnd) != ctx->ownWindows->end())
+		return TRUE;
 	if (!IsWindowVisible(hwnd)) return TRUE;
 
 	// Cloaked windows (suspended UWP, shell infrastructure) are invisible to
@@ -235,12 +295,11 @@ BOOL CALLBACK EnumTopWindowProc(HWND hwnd, LPARAM lParam)
 }
 } // namespace
 
-void DesktopShellController::Attach(HWND desktopHwnd, HWND spotlightHwnd, HWND dashHwnd, bool registerAsShell)
+void DesktopShellController::Attach(HWND desktopHwnd, bool registerAsShell)
 {
 	desktopHwnd_   = desktopHwnd;
-	spotlightHwnd_ = spotlightHwnd;
-	dashHwnd_      = dashHwnd;
 	shellHookMsg_  = RegisterWindowMessageW(L"SHELLHOOK");
+	if (desktopHwnd_) RegisterOwnWindow(desktopHwnd);
 
 	if (desktopHwnd_)
 		shellHookRegistered_ = RegisterShellHookWindow(desktopHwnd_) != FALSE;
@@ -276,6 +335,28 @@ void DesktopShellController::Attach(HWND desktopHwnd, HWND spotlightHwnd, HWND d
 		nullptr, WinEventProc, 0, 0, hookFlags);
 
 	RefreshRunningWindows();
+}
+
+void DesktopShellController::RegisterOwnWindow(HWND hwnd)
+{
+	if (!hwnd) return;
+	if (std::find(ownWindows_.begin(), ownWindows_.end(), hwnd) == ownWindows_.end())
+		ownWindows_.push_back(hwnd);
+}
+
+void DesktopShellController::UnregisterOwnWindow(HWND hwnd)
+{
+	ownWindows_.erase(std::remove(ownWindows_.begin(), ownWindows_.end(), hwnd), ownWindows_.end());
+}
+
+void DesktopShellController::SetPanelStatusPillRectPx(const RECT& rectPx)
+{
+	g_statusPillPx = rectPx;
+}
+
+void DesktopShellController::SetPanelHookTarget(HWND panelHwnd)
+{
+	g_panelTarget = panelHwnd;
 }
 
 void DesktopShellController::Shutdown()
@@ -335,6 +416,9 @@ void DesktopShellController::RemoveInputHooks()
 	}
 	g_hookTarget   = nullptr;
 	g_dashTarget   = nullptr;
+	// NOTE: g_panelTarget/g_statusPillPx survive hook reinstalls — they track
+	// the panel window's lifetime, not the hook's; Shutdown tears the whole
+	// controller down anyway.
 	g_winDown      = false;
 	g_winChordUsed = false;
 	g_inBottomEdge = false;
@@ -369,6 +453,11 @@ bool DesktopShellController::HandleMessage(UINT msg, WPARAM wParam, LPARAM lPara
 		case HSHELL_REDRAW:
 			RefreshRunningWindows();
 			return true;
+		case HSHELL_APPCOMMAND:
+			// On the isolated desktop there is no explorer to consume media
+			// keys: unhandled WM_APPCOMMAND chains land here instead.
+			if (appCommandCb_) appCommandCb_(static_cast<int>(lParam));
+			return true;
 		default:
 			return false;
 	}
@@ -377,8 +466,17 @@ bool DesktopShellController::HandleMessage(UINT msg, WPARAM wParam, LPARAM lPara
 void DesktopShellController::RefreshRunningWindows()
 {
 	runningWindows_.clear();
-	EnumContext ctx{desktopHwnd_, spotlightHwnd_, dashHwnd_, GetForegroundWindow(), &runningWindows_};
+	EnumContext ctx{desktopHwnd_, &ownWindows_, GetForegroundWindow(), &runningWindows_};
 	EnumWindows(EnumTopWindowProc, reinterpret_cast<LPARAM>(&ctx));
+
+	// Foreground memory: only windows outside the shell's own chrome count
+	// as IME-toggle targets; the probe is refreshed with the same cadence.
+	if (HWND fg = GetForegroundWindow())
+	{
+		if (fg != desktopHwnd_ &&
+			std::find(ownWindows_.begin(), ownWindows_.end(), fg) == ownWindows_.end())
+			lastNonShellFgHwnd_ = fg;
+	}
 }
 
 bool DesktopShellController::IsExeRunning(std::wstring_view exePath) const
