@@ -40,6 +40,15 @@ target("UnderwayTests")
     add_files("src/shell/shell_log.ixx")
     add_defines("UNICODE","_UNICODE","NOMINMAX","_CRT_SECURE_NO_WARNINGS","WIN32_LEAN_AND_MEAN")
     add_files("src/shell/system_status.ixx")
+    add_files("src/shell/window_mgr.ixx")
+    add_files("src/shell/alt_tab.ixx")
+    -- alt_tab pulls the full render chain: widgets/d2d/svg and the desktop
+    -- controller (home of WindowMruTracker) must compile into the test
+    -- binary as well, since xmake owns module objects per target.
+    add_files("src/shell/widgets.ixx")
+    add_files("src/shell/d2d_context.ixx")
+    add_files("src/shell/svg_wallpaper.ixx")
+    add_files("src/shell/desktop_shell.ixx")
     add_includedirs("src")
     add_syslinks("user32", "imm32", "d2d1", "d3d11", "dxgi", "dcomp", "dwmapi", "dwrite", "windowscodecs", "ole32", "shell32", "gdi32", "uuid", "advapi32", "shlwapi", "iphlpapi", "oleaut32", "wbemuuid")
 

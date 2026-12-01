@@ -3,6 +3,7 @@ module;
 #include <windowsx.h>
 #include <cmath>
 #include <algorithm>
+#include <cwchar>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -19,6 +20,7 @@ import shell.catalog;
 import shell.desktop;
 import shell.dash_model;
 import shell.popup_menu;
+import shell.log;
 
 // ---------------------------------------------------------------------------
 // shell.dash — the independent floating hybrid #dash window.
@@ -148,6 +150,12 @@ public:
 	bool HasActiveAnimations() const;
 	void RenderAnimatedFrame();
 
+	// Win+1..9 direct access: the pinned and dynamic groups merged are the
+	// left-to-right slots 0..N-1. forceNewInstance carries the Shift semantic.
+	// Behavior is identical to a mouse click on the same slot; out-of-range
+	// indices report false without any side effect.
+	bool ActivateSlotByIndex(size_t index, bool forceNewInstance);
+
 private:
 	static constexpr UINT_PTR kDwellTimerId   = 1;
 	static constexpr UINT_PTR kPollTimerId    = 2;
@@ -230,6 +238,11 @@ private:
 	void HideTooltip();
 	void ShowTooltipForSlot(uint64_t key);
 	int  SlotAtInputPoint() const; // DashSlotIndexAtRelX encoding, 0 = none
+
+	// The single activation dispatcher shared by mouse clicks and the
+	// Win+digit shortcut: activate/rotate an existing window or launch a
+	// (new) instance, per the exact slot-type semantics of the click path.
+	void ActivateSlot(bool isDynamic, int slotIndex, bool shift);
 };
 
 module :private;
@@ -582,45 +595,84 @@ void DashWindow::RenderFrame()
 	input_.clicked = false;
 
 	if (hit.index >= 0 && catalog_ && desktopShell_)
-	{
-		const DashSnapshot& snap = model_.Snapshot();
-		const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-		if (!hit.isDynamic)
-		{
-			if (static_cast<size_t>(hit.index) < snap.pinned.size())
-			{
-				const DashPinnedSlot& slot = snap.pinned[static_cast<size_t>(hit.index)];
-				const auto& items = catalog_->DashItems();
-				bool activated = false;
-				if (!shift && !slot.windows.empty())
-				{
-					if (HWND target = PickActivationWindow(slot.windows))
-						activated = ActivateWindow(target);
-				}
-				if (!activated && slot.index < items.size())
-					AppCatalog::Launch(items[slot.index]);
-			}
-		}
-		else
-		{
-			if (static_cast<size_t>(hit.index) < snap.dynamic.size())
-			{
-				const DashDynamicSlot& slot = snap.dynamic[static_cast<size_t>(hit.index)];
-				bool activated = false;
-				if (!shift && !slot.windows.empty())
-				{
-					if (HWND target = PickActivationWindow(slot.windows))
-						activated = ActivateWindow(target);
-				}
-				// Shift+click force-launches a new instance — except for the
-				// UWP frame host, whose windows can never be relaunched by path.
-				if (!activated && shift && slot.launchable)
-					LaunchAppWithDiagnostics(slot.exePath);
-			}
-		}
-	}
+		ActivateSlot(hit.isDynamic, hit.index, (GetKeyState(VK_SHIFT) & 0x8000) != 0);
 
 	EvalSettle();
+}
+
+void DashWindow::ActivateSlot(bool isDynamic, int slotIndex, bool shift)
+{
+	if (!catalog_ || slotIndex < 0) return;
+	const DashSnapshot& snap = model_.Snapshot();
+	if (!isDynamic)
+	{
+		if (static_cast<size_t>(slotIndex) < snap.pinned.size())
+		{
+			const DashPinnedSlot& slot = snap.pinned[static_cast<size_t>(slotIndex)];
+			const auto& items = catalog_->DashItems();
+			bool activated = false;
+			HWND target = nullptr;
+			if (!shift && !slot.windows.empty())
+			{
+				target = PickActivationWindow(slot.windows);
+				if (target)
+					activated = ActivateWindow(target);
+			}
+			{
+				wchar_t dbg[192]{};
+				swprintf_s(dbg, L"dash slot: pinned=%d windows=%zu target=%p activated=%d shift=%d launching=%d",
+					slotIndex, slot.windows.size(), reinterpret_cast<void*>(target), activated ? 1 : 0,
+					shift ? 1 : 0, (!activated && slot.index < items.size()) ? 1 : 0);
+				LogShellDiagnostic(dbg);
+			}
+			if (!activated && slot.index < items.size())
+				AppCatalog::Launch(items[slot.index]);
+		}
+	}
+	else
+	{
+		if (static_cast<size_t>(slotIndex) < snap.dynamic.size())
+		{
+			const DashDynamicSlot& slot = snap.dynamic[static_cast<size_t>(slotIndex)];
+			bool activated = false;
+			HWND target = nullptr;
+			if (!shift && !slot.windows.empty())
+			{
+				target = PickActivationWindow(slot.windows);
+				if (target)
+					activated = ActivateWindow(target);
+			}
+			{
+				wchar_t dbg[192]{};
+				swprintf_s(dbg, L"dash slot: dynamic=%d windows=%zu target=%p activated=%d shift=%d launchable=%d",
+					slotIndex, slot.windows.size(), reinterpret_cast<void*>(target), activated ? 1 : 0,
+					shift ? 1 : 0, slot.launchable ? 1 : 0);
+				LogShellDiagnostic(dbg);
+			}
+			// Shift+click force-launches a new instance — except for the
+			// UWP frame host, whose windows can never be relaunched by path.
+			if (!activated && shift && slot.launchable)
+				LaunchAppWithDiagnostics(slot.exePath);
+		}
+	}
+}
+
+bool DashWindow::ActivateSlotByIndex(size_t index, bool forceNewInstance)
+{
+	if (!catalog_ || !desktopShell_) return false;
+	const DashSnapshot& snap = model_.Snapshot();
+	if (index < snap.pinned.size())
+	{
+		ActivateSlot(false, static_cast<int>(index), forceNewInstance);
+		return true;
+	}
+	const size_t dynIdx = index - snap.pinned.size();
+	if (dynIdx < snap.dynamic.size())
+	{
+		ActivateSlot(true, static_cast<int>(dynIdx), forceNewInstance);
+		return true;
+	}
+	return false;
 }
 
 void DashWindow::RenderAnimatedFrame()

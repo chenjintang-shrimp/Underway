@@ -33,6 +33,8 @@ import shell.panel;
 import shell.quick_settings;
 import shell.osd;
 import shell.popup_menu;
+import shell.window_mgr;
+import shell.alt_tab;
 
 struct AppState
 {
@@ -48,6 +50,8 @@ struct AppState
 	PanelWindow            panel;
 	QuickSettingsWindow    quickSettings;
 	OsdWindow              osd;
+	WindowManager          windowMgr;
+	AltTabWindow           altTab;
 	HANDLE                 hBackEvent = nullptr;
 	HANDLE                 hSuspendEvent      = nullptr;
 	HANDLE                 hResumedEvent      = nullptr;
@@ -59,6 +63,7 @@ struct AppState
 	WORD                   lastMinute     = 0xFFFF;
 	bool                   trackingMouse  = false;
 	bool                   pinBottom      = false;
+	bool                   takeoverKeys   = false;
 };
 
 static AppState* g_AppState   = nullptr;
@@ -182,6 +187,8 @@ static void TriggerSuspend(HWND hwnd)
 	// Hide the overlay before the screenshot-worthy transition, then release
 	// the hotkey slot BEFORE signaling so the launcher can register the same
 	// chord on the default desktop without a collision window.
+	if (g_AppState->altTab.IsActive())
+		g_AppState->altTab.Cancel();
 	if (g_AppState->spotlight.IsVisible())
 		g_AppState->spotlight.Hide(false);
 	UnregisterSuspendHotKey(hwnd);
@@ -314,6 +321,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 		// Shell hook events and the coalesced WinEvent notification both land
 		// here: the window list is fresh again, so re-evaluate Intellihide.
 		g_AppState->dash.OnWindowsChanged();
+		if (g_AppState->altTab.IsActive())
+			g_AppState->altTab.OnWindowsChanged();
 		g_AppState->panel.OnWindowsChanged(
 			g_AppState->desktopShell.RunningWindows(), g_AppState->quickSettings.IsVisible());
 		g_AppState->systemStatus.PollImeNow(g_AppState->desktopShell.LastNonShellForeground());
@@ -339,9 +348,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 
 		case WM_CREATE:
 		{
-			auto* cs    = reinterpret_cast<const CREATESTRUCTW*>(lParam);
-			auto* state = new AppState();
-			state->pinBottom      = cs && cs->lpCreateParams != nullptr;
+					auto* cs    = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+		auto* state = new AppState();
+		// lpCreateParams is a bitmask: bit0 = pin-to-desktop (--wallpaper
+		// isolated mode), bit1 = keyboard takeover. Plain desktop debugging
+		// passes zero, leaving every system shortcut to the real shell.
+		const intptr_t createFlags = cs ? reinterpret_cast<intptr_t>(cs->lpCreateParams) : 0;
+		state->pinBottom      = (createFlags & 1) != 0;
+		state->takeoverKeys   = (createFlags & 2) != 0;
 			state->wallpaperIndex = LoadWallpaperIndex();
 			state->wallpaperFrom  = state->wallpaperIndex;
 			state->hBackEvent        = OpenEventW(EVENT_MODIFY_STATE, FALSE, underway::ipc::kBackEvent);
@@ -442,6 +456,71 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 			if (g_AppState) g_AppState->spotlight.Toggle();
 			return 0;
 
+		case WM_APP_WIN_SHORTCUT:
+			if (g_AppState)
+			{
+				{
+					wchar_t dbg[96]{};
+					swprintf_s(dbg, L"winshortcut dispatch: action=%d lparam=%lld",
+						static_cast<int>(wParam), static_cast<long long>(lParam));
+					LogShellDiagnostic(dbg);
+				}
+				switch (static_cast<WinShortcutAction>(wParam))
+				{
+					case WinShortcutAction::SnapLeft:
+					case WinShortcutAction::SnapRight:
+					case WinShortcutAction::SnapUp:
+					case WinShortcutAction::SnapDown:
+					{
+						HWND target = g_AppState->desktopShell.LastNonShellForeground();
+						if (target)
+						{
+							const SnapDir dir =
+								static_cast<WinShortcutAction>(wParam) == WinShortcutAction::SnapLeft  ? SnapDir::Left  :
+								static_cast<WinShortcutAction>(wParam) == WinShortcutAction::SnapRight ? SnapDir::Right :
+								static_cast<WinShortcutAction>(wParam) == WinShortcutAction::SnapUp    ? SnapDir::Up    : SnapDir::Down;
+							g_AppState->windowMgr.ApplySnap(target, dir);
+						}
+						break;
+					}
+					case WinShortcutAction::ToggleShowDesktop:
+						g_AppState->windowMgr.ToggleShowDesktop(g_AppState->desktopShell.RunningWindows());
+						break;
+					case WinShortcutAction::MinimizeAll:
+						g_AppState->windowMgr.MinimizeAll(g_AppState->desktopShell.RunningWindows());
+						break;
+					case WinShortcutAction::SnapSlot:
+						g_AppState->dash.ActivateSlotByIndex(
+							static_cast<size_t>(DecodeWinSlotIndex(lParam)), DecodeWinSlotShift(lParam));
+						break;
+				}
+			}
+			return 0;
+
+		case WM_APP_ALTTAB_STEP:
+			if (g_AppState)
+			{
+				// The picker and the launch surfaces are mutually exclusive:
+				// opening the switcher dismisses whatever is floating.
+				if (g_AppState->spotlight.IsVisible())
+					g_AppState->spotlight.Hide(false);
+				if (g_AppState->quickSettings.IsVisible())
+					g_AppState->quickSettings.Toggle();
+				LogShellDiagnostic(L"alttab dispatch: step received");
+				g_AppState->altTab.Step(static_cast<int>(wParam) == -1 ? -1 : +1);
+			}
+			return 0;
+
+		case WM_APP_ALTTAB_COMMIT:
+			LogShellDiagnostic(L"alttab dispatch: commit received");
+			if (g_AppState) g_AppState->altTab.Commit();
+			return 0;
+
+		case WM_APP_ALTTAB_CANCEL:
+			LogShellDiagnostic(L"alttab dispatch: cancel received");
+			if (g_AppState) g_AppState->altTab.Cancel();
+			return 0;
+
 		case WM_HOTKEY:
 			if (wParam == 1) SendMessageW(hwnd, WM_CLOSE, 0, 0);
 			else if (wParam == 2 && g_AppState) g_AppState->spotlight.Toggle();
@@ -464,6 +543,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 				g_AppState->panel.Destroy();
 				g_AppState->quickSettings.Destroy();
 				g_AppState->osd.Destroy();
+				g_AppState->altTab.Destroy();
 				g_AppState->dash.Destroy();
 				g_AppState->desktopShell.Shutdown();
 				g_AppState->spotlight.Destroy();
@@ -731,6 +811,34 @@ static int RunSelfTest(bool hoverDash, bool spotlightMode)
 							RenderTooltipContents(ui, 120.f, L"Notepad (2)");
 							outName = L"selftest_dash_tip.png";
 						}
+						else if (selftestState == L"alttab")
+						{
+							// GNOME 48 picker fixture: four synthetic windows,
+							// one minimized (fallback icon plate), one with a
+							// deliberately long title (clip behavior), the
+							// second card selected (accent ring) and the third
+							// hovered — every visual state in one frame.
+							std::vector<RunningWindowInfo> fixtures;
+							auto pushFixture = [&](const wchar_t* title, const wchar_t* exe, bool minimized, uintptr_t fakeHwnd) {
+								RunningWindowInfo w{};
+								w.hwnd      = reinterpret_cast<HWND>(fakeHwnd);
+								w.title     = title;
+								w.exePath   = exe;
+								w.minimized = minimized;
+								fixtures.push_back(std::move(w));
+							};
+							pushFixture(L"Untitled - Notepad", L"C:\\Windows\\notepad.exe", false, 0x3101);
+							pushFixture(L"Windows PowerShell", L"C:\\Windows\\System32\\cmd.exe", false, 0x3102);
+							pushFixture(L"Documents", L"C:\\Windows\\explorer.exe", true, 0x3103);
+							pushFixture(L"A very long window title that must clip inside the card footer strip", L"C:\\Windows\\System32\\calc.exe", false, 0x3104);
+
+							const AltTabLayout layout = ComputeAltTabLayout(4, 1, 0);
+							auto shift = state.d2d.PushTranslate(
+								(kWf - layout.windowRectDip.w) * 0.5f,
+								(kHf - layout.windowRectDip.h) * 0.5f);
+							RenderAltTabContents(ui, layout, fixtures, 1, 2, true);
+							outName = L"selftest_alttab.png";
+						}
 						state.d2d.EndFrame();
 					}
 					state.anim.EndFrame();
@@ -756,6 +864,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 	SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 	const HRESULT comHr     = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 	const bool    pinBottom = pCmdLine && wcsstr(pCmdLine, L"--wallpaper") != nullptr;
+	// Keyboard takeover is intrinsic to the isolated desktop (no explorer
+	// owns the chords there) and opt-in everywhere else via --takeover-keys.
+	const bool    takeoverKeys = pinBottom || (pCmdLine && wcsstr(pCmdLine, L"--takeover-keys") != nullptr);
 	g_ForceD2D10            = pCmdLine && wcsstr(pCmdLine, L"--d2d10") != nullptr;
 
 	if (pCmdLine && wcsstr(pCmdLine, L"--selftest-spotlight") != nullptr)
@@ -805,7 +916,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 		WS_POPUP | WS_VISIBLE,
 		0, 0, sw, sh,
 		nullptr, nullptr, hInstance,
-		pinBottom ? reinterpret_cast<LPVOID>(1) : nullptr);
+		reinterpret_cast<LPVOID>(static_cast<intptr_t>((pinBottom ? 1 : 0) | (takeoverKeys ? 2 : 0))));
 	if (!hwnd || !g_AppState)
 	{
 		if (SUCCEEDED(comHr)) CoUninitialize();
@@ -846,6 +957,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 		LogShellDiagnostic(L"quick settings creation failed");
 	if (!g_AppState->osd.Create(hInstance, g_ForceD2D10, SystemAnimationsEnabled()))
 		LogShellDiagnostic(L"osd creation failed");
+	if (!g_AppState->altTab.Create(hInstance, hwnd, g_AppState->desktopShell, g_ForceD2D10, SystemAnimationsEnabled()))
+		LogShellDiagnostic(L"alt-tab window creation failed");
+	g_AppState->windowMgr.SetNotifyChanged([] {
+		if (g_AppState) g_AppState->desktopShell.NotifyWindowsChanged();
+	});
 	g_AppState->quickSettings.SetHostedMode(g_AppState->hSuspendEvent != nullptr);
 	g_AppState->panel.SetWallpaperState(g_AppState->wallpaperIndex, kWallpaperCount);
 
@@ -903,6 +1019,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 	g_AppState->desktopShell.RegisterOwnWindow(g_AppState->panel.Handle());
 	g_AppState->desktopShell.RegisterOwnWindow(g_AppState->quickSettings.Handle());
 	g_AppState->desktopShell.RegisterOwnWindow(g_AppState->osd.Handle());
+	g_AppState->desktopShell.RegisterOwnWindow(g_AppState->altTab.Handle());
 	g_AppState->desktopShell.SetPanelHookTarget(g_AppState->panel.Handle());
 	g_AppState->desktopShell.SetPanelStatusPillRectPx(g_AppState->panel.StatusPillScreenRectPx());
 	if (pinBottom && !g_AppState->desktopShell.IsShellRegistered())
@@ -910,7 +1027,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 
 	// Input hooks: Win-key tap targets the desktop host window, the bottom
 	// edge mouse probe posts its state changes straight into the dash window.
-	g_AppState->desktopShell.InstallInputHooks(hwnd, g_AppState->dash.Handle());
+	// Takeover mode additionally swallows the snap/desktop/digit chords and
+	// the whole Alt+Tab family before win32k's own handlers ever see them.
+	g_AppState->desktopShell.InstallInputHooks(hwnd, g_AppState->dash.Handle(), g_AppState->takeoverKeys);
 	g_AppState->dash.OnWindowsChanged();
 	{
 		bool elevated = false;
@@ -923,11 +1042,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 			CloseHandle(token);
 		}
 		wchar_t diag[256]{};
-		swprintf_s(diag, L"startup shellRegistered=%d hookRegistered=%d elevated=%d pinBottom=%d",
+		swprintf_s(diag, L"startup shellRegistered=%d hookRegistered=%d elevated=%d pinBottom=%d takeover=%d",
 			g_AppState->desktopShell.IsShellRegistered() ? 1 : 0,
 			g_AppState->desktopShell.IsShellHookRegistered() ? 1 : 0,
 			elevated ? 1 : 0,
-			pinBottom ? 1 : 0);
+			pinBottom ? 1 : 0,
+			g_AppState->takeoverKeys ? 1 : 0);
 		LogShellDiagnostic(diag);
 	}
 	RegisterHotKey(hwnd, 1, MOD_CONTROL | MOD_SHIFT | MOD_ALT | MOD_NOREPEAT, 'Q');

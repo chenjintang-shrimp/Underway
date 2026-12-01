@@ -26,6 +26,9 @@ import shell.catalog;
 import shell.dash_model;
 import shell.file_search;
 import shell.sys_status;
+import shell.desktop;
+import shell.window_mgr;
+import shell.alt_tab;
 
 namespace
 {
@@ -943,6 +946,274 @@ void TestDashTooltipText()
 
 }
 
+void TestWindowSnapStateMachine()
+{
+	// Full transition table coverage: 9 zones x 4 directions.
+	CHECK(NextSnapZone(SnapZone::Floating, SnapDir::Left)  == SnapZone::LeftHalf);
+	CHECK(NextSnapZone(SnapZone::Floating, SnapDir::Right) == SnapZone::RightHalf);
+	CHECK(NextSnapZone(SnapZone::Floating, SnapDir::Up)    == SnapZone::Maximized);
+	CHECK(NextSnapZone(SnapZone::Floating, SnapDir::Down)  == SnapZone::Minimized);
+
+	CHECK(NextSnapZone(SnapZone::Maximized, SnapDir::Left)  == SnapZone::LeftHalf);
+	CHECK(NextSnapZone(SnapZone::Maximized, SnapDir::Right) == SnapZone::RightHalf);
+	CHECK(NextSnapZone(SnapZone::Maximized, SnapDir::Up)    == SnapZone::Maximized);
+	CHECK(NextSnapZone(SnapZone::Maximized, SnapDir::Down)  == SnapZone::Floating);
+
+	CHECK(NextSnapZone(SnapZone::LeftHalf, SnapDir::Up)    == SnapZone::TopLeft);
+	CHECK(NextSnapZone(SnapZone::LeftHalf, SnapDir::Down)  == SnapZone::BottomLeft);
+	CHECK(NextSnapZone(SnapZone::LeftHalf, SnapDir::Right) == SnapZone::Floating);
+	CHECK(NextSnapZone(SnapZone::LeftHalf, SnapDir::Left)  == SnapZone::LeftHalf);
+
+	CHECK(NextSnapZone(SnapZone::RightHalf, SnapDir::Up)    == SnapZone::TopRight);
+	CHECK(NextSnapZone(SnapZone::RightHalf, SnapDir::Down)  == SnapZone::BottomRight);
+	CHECK(NextSnapZone(SnapZone::RightHalf, SnapDir::Left)  == SnapZone::Floating);
+	CHECK(NextSnapZone(SnapZone::RightHalf, SnapDir::Right) == SnapZone::RightHalf);
+
+	CHECK(NextSnapZone(SnapZone::TopLeft, SnapDir::Up)    == SnapZone::Maximized);
+	CHECK(NextSnapZone(SnapZone::TopLeft, SnapDir::Down)  == SnapZone::LeftHalf);
+	CHECK(NextSnapZone(SnapZone::TopLeft, SnapDir::Right) == SnapZone::TopRight);
+	CHECK(NextSnapZone(SnapZone::TopLeft, SnapDir::Left)  == SnapZone::LeftHalf);
+
+	CHECK(NextSnapZone(SnapZone::BottomLeft, SnapDir::Up)    == SnapZone::LeftHalf);
+	CHECK(NextSnapZone(SnapZone::BottomLeft, SnapDir::Down)  == SnapZone::Minimized);
+	CHECK(NextSnapZone(SnapZone::BottomLeft, SnapDir::Right) == SnapZone::BottomRight);
+	CHECK(NextSnapZone(SnapZone::BottomLeft, SnapDir::Left)  == SnapZone::LeftHalf);
+
+	CHECK(NextSnapZone(SnapZone::TopRight, SnapDir::Up)    == SnapZone::Maximized);
+	CHECK(NextSnapZone(SnapZone::TopRight, SnapDir::Down)  == SnapZone::RightHalf);
+	CHECK(NextSnapZone(SnapZone::TopRight, SnapDir::Left)  == SnapZone::TopLeft);
+	CHECK(NextSnapZone(SnapZone::TopRight, SnapDir::Right) == SnapZone::RightHalf);
+
+	CHECK(NextSnapZone(SnapZone::BottomRight, SnapDir::Up)    == SnapZone::RightHalf);
+	CHECK(NextSnapZone(SnapZone::BottomRight, SnapDir::Down)  == SnapZone::Minimized);
+	CHECK(NextSnapZone(SnapZone::BottomRight, SnapDir::Left)  == SnapZone::BottomLeft);
+	CHECK(NextSnapZone(SnapZone::BottomRight, SnapDir::Right) == SnapZone::RightHalf);
+
+	// Terminal states hold: Minimized never transitions anywhere.
+	CHECK(NextSnapZone(SnapZone::Minimized, SnapDir::Left)  == SnapZone::Minimized);
+	CHECK(NextSnapZone(SnapZone::Minimized, SnapDir::Right) == SnapZone::Minimized);
+	CHECK(NextSnapZone(SnapZone::Minimized, SnapDir::Up)    == SnapZone::Minimized);
+	CHECK(NextSnapZone(SnapZone::Minimized, SnapDir::Down)  == SnapZone::Minimized);
+
+	// Work-area slicing: halves and quadrants share exact midlines — zero gap,
+	// zero overlap at every seam. rcWork = {0,32,1920,1080} → w 1920 h 1048.
+	const RECT rcWork{0, 32, 1920, 1080};
+	const RECT lh = ComputeSnapVisibleRect(rcWork, SnapZone::LeftHalf);
+	const RECT rh = ComputeSnapVisibleRect(rcWork, SnapZone::RightHalf);
+	CHECK(lh.left == 0 && lh.top == 32 && lh.right == 960 && lh.bottom == 1080);
+	CHECK(rh.left == 960 && rh.top == 32 && rh.right == 1920 && rh.bottom == 1080);
+	CHECK(lh.right == rh.left); // the vertical midline seam
+
+	const RECT tl = ComputeSnapVisibleRect(rcWork, SnapZone::TopLeft);
+	const RECT tr = ComputeSnapVisibleRect(rcWork, SnapZone::TopRight);
+	const RECT bl = ComputeSnapVisibleRect(rcWork, SnapZone::BottomLeft);
+	const RECT br = ComputeSnapVisibleRect(rcWork, SnapZone::BottomRight);
+	CHECK(tl.right == tr.left);
+	CHECK(bl.right == br.left);
+	CHECK(tl.bottom == bl.top);
+	CHECK(tr.bottom == br.top);
+	CHECK(bl.top == 32 + 524);
+	CHECK(tl.bottom == 32 + 524);
+
+	const RECT mx = ComputeSnapVisibleRect(rcWork, SnapZone::Maximized);
+	CHECK(mx.left == 0 && mx.top == 32 && mx.right == 1920 && mx.bottom == 1080);
+
+	// Invisible-border compensation grows the RAW window rect outward so the
+	// visible frame lands exactly on the target.
+	FramePadding pad{7, 0, 7, 7};
+	const RECT target{100, 100, 500, 400};
+	const RECT comp = CompensateInvisibleBorders(target, pad);
+	CHECK(comp.left == 93 && comp.top == 100 && comp.right == 507 && comp.bottom == 407);
+
+	// Classification: ideal geometry maps to its zone.
+	CHECK(ClassifyWindowSnapZone(lh, rcWork, false, false) == SnapZone::LeftHalf);
+	CHECK(ClassifyWindowSnapZone(rh, rcWork, false, false) == SnapZone::RightHalf);
+	CHECK(ClassifyWindowSnapZone(tl, rcWork, false, false) == SnapZone::TopLeft);
+	CHECK(ClassifyWindowSnapZone(tr, rcWork, false, false) == SnapZone::TopRight);
+	CHECK(ClassifyWindowSnapZone(bl, rcWork, false, false) == SnapZone::BottomLeft);
+	CHECK(ClassifyWindowSnapZone(br, rcWork, false, false) == SnapZone::BottomRight);
+	CHECK(ClassifyWindowSnapZone(mx, rcWork, false, false) == SnapZone::Maximized);
+
+	// Within the 12px tolerance (fractional-DPI rounding drift) still matches.
+	RECT drifted = lh;
+	drifted.left += 6; drifted.right -= 6; drifted.bottom -= 5;
+	CHECK(ClassifyWindowSnapZone(drifted, rcWork, false, false) == SnapZone::LeftHalf);
+
+	// Beyond tolerance (20px) the window is just floating.
+	RECT off = lh;
+	off.left += 20; off.right += 20;
+	CHECK(ClassifyWindowSnapZone(off, rcWork, false, false) == SnapZone::Floating);
+	RECT arbitrary{200, 150, 900, 600};
+	CHECK(ClassifyWindowSnapZone(arbitrary, rcWork, false, false) == SnapZone::Floating);
+
+	// State flags win over geometry.
+	CHECK(ClassifyWindowSnapZone(lh, rcWork, true, false) == SnapZone::Maximized);
+	CHECK(ClassifyWindowSnapZone(lh, rcWork, false, true) == SnapZone::Minimized);
+	CHECK(ClassifyWindowSnapZone(lh, rcWork, true, true) == SnapZone::Minimized);
+}
+
+void TestWindowMruTracker()
+{
+	auto hwndOf = [](uintptr_t v) { return reinterpret_cast<HWND>(v); };
+	auto makeInfo = [](uintptr_t v, bool minimized = false) {
+		RunningWindowInfo w{};
+		w.hwnd = reinterpret_cast<HWND>(v);
+		w.title = L"w";
+		w.minimized = minimized;
+		return w;
+	};
+
+	// Touch promotes to front and dedups.
+	{
+		WindowMruTracker t;
+		t.Touch(hwndOf(0xA));
+		t.Touch(hwndOf(0xB));
+		t.Touch(hwndOf(0xA));
+		CHECK(t.HwndOrder().size() == 2);
+		CHECK(t.HwndOrder()[0] == hwndOf(0xA));
+		CHECK(t.HwndOrder()[1] == hwndOf(0xB));
+	}
+
+	// Reconcile prunes dead handles; never-activated new windows append AFTER
+	// the recorded region in enumeration order and never steal index 0.
+	{
+		WindowMruTracker t;
+		t.Touch(hwndOf(0xA));
+		t.Touch(hwndOf(0xB));
+		// Live Z order front-first: X (new), B, A, Y (new); C is gone.
+		const std::vector<HWND> live{hwndOf(0xC0), hwndOf(0xB), hwndOf(0xA), hwndOf(0xC1)};
+		t.Reconcile(live);
+		CHECK(t.HwndOrder().size() == 4);
+		CHECK(t.HwndOrder()[0] == hwndOf(0xB)); // B was touched last: recorded MRU keeps the lead
+		CHECK(t.HwndOrder()[1] == hwndOf(0xA));
+		CHECK(t.HwndOrder()[2] == hwndOf(0xC0));
+		CHECK(t.HwndOrder()[3] == hwndOf(0xC1));
+	}
+
+	// Dead handles are dropped from the order entirely.
+	{
+		WindowMruTracker t;
+		t.Touch(hwndOf(0xA));
+		t.Touch(hwndOf(0xB));
+		const std::vector<HWND> live{hwndOf(0xB)};
+		t.Reconcile(live);
+		CHECK(t.HwndOrder().size() == 1);
+		CHECK(t.HwndOrder()[0] == hwndOf(0xB));
+	}
+
+	// Order re-sorts the live list by recency; minimized windows keep their
+	// last-use position instead of sinking.
+	{
+		WindowMruTracker t;
+		t.Touch(hwndOf(0xA));
+		t.Touch(hwndOf(0xB)); // B is the most recent now
+		std::vector<RunningWindowInfo> live;
+		live.push_back(makeInfo(0xC0));
+		live.push_back(makeInfo(0xB));
+		live.push_back(makeInfo(0xA, /*minimized=*/true));
+		const auto ordered = t.Order(live);
+		CHECK(ordered.size() == 3);
+		CHECK(ordered[0].hwnd == hwndOf(0xB));
+		CHECK(ordered[1].hwnd == hwndOf(0xA));
+		CHECK(ordered[1].minimized); // position kept despite minimization
+		CHECK(ordered[2].hwnd == hwndOf(0xC0));
+
+		// Reordering is stable across repeated Order calls.
+		const auto again = t.Order(live);
+		CHECK(again.size() == 3);
+		CHECK(again[0].hwnd == hwndOf(0xB));
+		CHECK(again[1].hwnd == hwndOf(0xA));
+	}
+}
+
+void TestAltTabLayout()
+{
+	// Quick-flip invariant: the second MRU entry is the natural first target
+	// only when the foreground window leads the list.
+	CHECK(InitialAltTabSelection(0, false) == 0);
+	CHECK(InitialAltTabSelection(1, true) == 0);
+	CHECK(InitialAltTabSelection(2, true) == 1);
+	CHECK(InitialAltTabSelection(2, false) == 0);
+	CHECK(InitialAltTabSelection(5, true) == 1);
+
+	// Aspect fit: wide source in a tall-narrow container letterboxes
+	// vertically; portrait source pillarboxes horizontally.
+	{
+		const Rect container{0.f, 0.f, 192.f, 120.f};
+		const Rect wide = FitRectAspect(container, 1920, 1080);
+		CHECK_NEAR(wide.x, 0.f, 1e-4f);
+		CHECK_NEAR(wide.w, 192.f, 1e-4f);
+		CHECK_NEAR(wide.h, 108.f, 1e-3f);
+		CHECK_NEAR(wide.y, 6.f, 1e-3f);
+
+		const Rect tall = FitRectAspect(container, 800, 1600);
+		CHECK_NEAR(tall.h, 120.f, 1e-4f);
+		CHECK_NEAR(tall.w, 60.f, 1e-3f);
+		CHECK_NEAR(tall.x, 66.f, 1e-3f);
+		CHECK_NEAR(tall.y, 0.f, 1e-4f);
+
+		const Rect degenerate = FitRectAspect(container, 0, 0);
+		CHECK(degenerate == container);
+	}
+
+	// Four items: everything visible, exact strip geometry.
+	{
+		const AltTabLayout L = ComputeAltTabLayout(4, 1, 0);
+		CHECK(L.visibleCount == 4);
+		CHECK(L.visibleStart == 0);
+		CHECK_NEAR(L.windowRectDip.w, 2.f * 18.f + 4.f * 200.f + 3.f * 12.f, 1e-4f);
+		CHECK_NEAR(L.windowRectDip.w, 872.f, 1e-4f);
+		// No footer row: symmetric top/bottom padding only.
+		CHECK_NEAR(L.windowRectDip.h, 2.f * 18.f + 156.f, 1e-4f);
+		CHECK(L.cardRects.size() == 4);
+		CHECK_NEAR(L.cardRects[0].x, 18.f, 1e-4f);
+		CHECK_NEAR(L.cardRects[0].y, 18.f, 1e-4f);
+		CHECK_NEAR(L.cardRects[0].w, 200.f, 1e-4f);
+		CHECK_NEAR(L.cardRects[0].h, 156.f, 1e-4f);
+		// Second card follows at cardW + gap pitch.
+		CHECK_NEAR(L.cardRects[1].x, 18.f + 200.f + 12.f, 1e-4f);
+
+		// Thumbnail slot: 4 DIP inset inside the card, bottom strip reserved.
+		CHECK_NEAR(L.thumbRects[0].x, 22.f, 1e-4f);
+		CHECK_NEAR(L.thumbRects[0].y, 22.f, 1e-4f);
+		CHECK_NEAR(L.thumbRects[0].w, 192.f, 1e-4f);
+		CHECK_NEAR(L.thumbRects[0].h, 120.f, 1e-4f);
+
+		// Bottom strip: 18x18 icon, title to its right.
+		CHECK_NEAR(L.cardIconRects[0].x, 26.f, 1e-4f);
+		CHECK_NEAR(L.cardIconRects[0].w, 18.f, 1e-4f);
+		CHECK_NEAR(L.cardTitleRects[0].x, 50.f, 1e-4f);
+		CHECK_NEAR(L.cardTitleRects[0].h, 24.f, 1e-4f);
+	}
+
+	// Seven items: the viewport caps at five and follows the selection.
+	{
+		const AltTabLayout L = ComputeAltTabLayout(7, 5, 0);
+		CHECK(L.visibleCount == 5);
+		CHECK(L.visibleStart == 1); // selection pulled the viewport right
+		CHECK_NEAR(L.windowRectDip.w, 2.f * 18.f + 5.f * 200.f + 4.f * 12.f, 1e-4f);
+		CHECK(L.cardRects.size() == 5);
+
+		// Stepping back to the first item scrolls the viewport home.
+		const AltTabLayout home = ComputeAltTabLayout(7, 0, 2);
+		CHECK(home.visibleStart == 0);
+		CHECK(home.visibleCount == 5);
+
+		// A selection inside the current viewport never scrolls it.
+		const AltTabLayout steady = ComputeAltTabLayout(7, 3, 1);
+		CHECK(steady.visibleStart == 1);
+	}
+
+	// Degenerate sessions produce a valid empty shell.
+	{
+		const AltTabLayout empty = ComputeAltTabLayout(0, 0, 0);
+		CHECK(empty.visibleCount == 0);
+		CHECK(empty.cardRects.empty());
+		CHECK_NEAR(empty.windowRectDip.w, 36.f, 1e-4f);
+		CHECK_NEAR(empty.windowRectDip.h, 2.f * 18.f, 1e-4f);
+	}
+}
+
 int main()
 {
 	TestRect();
@@ -959,6 +1230,9 @@ int main()
 	TestDashPinsFullFreedom();
 	TestDashTooltipText();
 	TestSessionStateMachine();
+	TestWindowSnapStateMachine();
+	TestWindowMruTracker();
+	TestAltTabLayout();
 
 	std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
 	if (g_failures == 0)

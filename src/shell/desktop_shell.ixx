@@ -26,6 +26,93 @@ export inline constexpr UINT WM_APP_WINDOWS_CHANGED  = WM_APP + 3;
 // WM_MOUSEWHEEL fallback can never double-fire.
 export inline constexpr UINT WM_APP_PANEL_WHEEL      = WM_APP + 22;
 
+// Win-combination shortcuts (snap/show-desktop/minimize-all/dash slots),
+// posted to the desktop host window by the low-level keyboard hook while
+// takeover mode is active. The hook swallows every intercepted chord, so the
+// OS never sees them — required because the WinSta0 hotkey table is already
+// owned by the default desktop's explorer and RegisterHotKey cannot be used.
+export inline constexpr UINT WM_APP_WIN_SHORTCUT   = WM_APP + 30; // wParam = WinShortcutAction; only SnapSlot uses lParam = EncodeWinSlotLParam()
+export inline constexpr UINT WM_APP_ALTTAB_STEP    = WM_APP + 31; // wParam = +1 / -1
+export inline constexpr UINT WM_APP_ALTTAB_COMMIT  = WM_APP + 32;
+export inline constexpr UINT WM_APP_ALTTAB_CANCEL  = WM_APP + 33;
+
+export enum class WinShortcutAction : int
+{
+	SnapLeft = 0, SnapRight, SnapUp, SnapDown,
+	ToggleShowDesktop, MinimizeAll, SnapSlot
+};
+
+// SnapSlot lParam encoding: the low byte carries the 0..8 dash slot index,
+// bit 8 remembers whether Shift was held at the hook instant (new instance).
+export inline constexpr LPARAM EncodeWinSlotLParam(int slotIndex, bool shift)
+{
+	return static_cast<LPARAM>((slotIndex & 0xFF) | (shift ? 0x100 : 0));
+}
+export inline int  DecodeWinSlotIndex(LPARAM lParam) { return static_cast<int>(lParam & 0xFF); }
+export inline bool DecodeWinSlotShift(LPARAM lParam) { return (lParam & 0x100) != 0; }
+
+// Pure most-recently-used window ordering tracker. HWND lifetimes are tracked
+// lazily: dead handles are pruned only when a live enumeration is reconciled.
+// Exported for direct unit testing (no window or GPU involved).
+export class WindowMruTracker
+{
+public:
+	// Promote hwnd to the most-recent position (index 0); unknown handles are
+	// inserted there, duplicates collapse to a single entry.
+	void Touch(HWND hwnd)
+	{
+		if (!hwnd) return;
+		mru_.erase(std::remove(mru_.begin(), mru_.end(), hwnd), mru_.end());
+		mru_.insert(mru_.begin(), hwnd);
+	}
+
+	// Drop handles no longer alive; never-before-seen live windows (arriving
+	// in Z order, front first) append AFTER the recorded MRU region in that
+	// same enumeration order, so a window the user never activated never
+	// steals the most-recent slot and recorded relative order is preserved.
+	void Reconcile(const std::vector<HWND>& liveHwnds)
+	{
+		mru_.erase(std::remove_if(mru_.begin(), mru_.end(),
+			[&](HWND h) { return std::find(liveHwnds.begin(), liveHwnds.end(), h) == liveHwnds.end(); }),
+			mru_.end());
+		for (HWND h : liveHwnds)
+		{
+			if (std::find(mru_.begin(), mru_.end(), h) == mru_.end())
+				mru_.push_back(h);
+		}
+	}
+
+	// The live window list re-ordered strictly by recency. Minimized windows
+	// keep their last-use position instead of sinking to the bottom.
+	std::vector<RunningWindowInfo> Order(const std::vector<RunningWindowInfo>& live)
+	{
+		std::vector<HWND> liveHwnds;
+		liveHwnds.reserve(live.size());
+		for (const auto& w : live) liveHwnds.push_back(w.hwnd);
+		Reconcile(liveHwnds);
+
+		std::vector<RunningWindowInfo> out;
+		out.reserve(live.size());
+		for (HWND h : mru_)
+		{
+			for (const auto& w : live)
+			{
+				if (w.hwnd == h)
+				{
+					out.push_back(w);
+					break;
+				}
+			}
+		}
+		return out;
+	}
+
+	const std::vector<HWND>& HwndOrder() const { return mru_; }
+
+private:
+	std::vector<HWND> mru_; // index 0 = most recent
+};
+
 // Manages Win32 Desktop Shell registration on IsolatedDesktop (SetShellWindow,
 // SetTaskmanWindow, RegisterShellHookWindow, SPI_SETWORKAREA), the low-level
 // Win-key tap hook, the bottom-edge mouse probe feeding #dash peeking, the
@@ -46,8 +133,21 @@ public:
 
 	// Installs both low-level hooks: the Win-key tap targeting keyboardTarget
 	// (Spotlight toggle) and the bottom-edge mouse probe targeting dashHwnd.
-	void InstallInputHooks(HWND keyboardTarget, HWND dashHwnd);
+	// takeoverSystemKeys additionally swallows Win+arrows/D/M/digits and the
+	// whole Alt+Tab chord family — use only where no competing shell owns them.
+	void InstallInputHooks(HWND keyboardTarget, HWND dashHwnd, bool takeoverSystemKeys = false);
 	void RemoveInputHooks();
+
+	// The live window list re-ordered by actual recency of activation — the
+	// Alt+Tab switcher's ordering source. Index 0 is the foreground window
+	// (or the most recently foregrounded one).
+	std::vector<RunningWindowInfo> MruOrderedWindows();
+
+	// Resets the keyboard hook's Alt+Tab session flag: the AltTabWindow
+	// watchdog and the mouse-commit path end sessions without an Alt key-up
+	// ever reaching the hook, so they must clear this explicitly or the next
+	// Tab press would keep being swallowed.
+	void ForceResetAltTabHookState();
 
 	bool HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
 	void RefreshRunningWindows();
@@ -103,6 +203,7 @@ private:
 	std::vector<HWND>              ownWindows_;
 	HWND                           lastNonShellFgHwnd_{nullptr};
 	std::function<void(int)>       appCommandCb_;
+	WindowMruTracker               mruTracker_;
 };
 
 module :private;
@@ -113,6 +214,8 @@ HHOOK g_winHook       = nullptr;
 HWND  g_hookTarget    = nullptr;
 bool  g_winDown       = false;
 bool  g_winChordUsed  = false;
+bool  g_takeoverKeys  = false;
+bool  g_altTabActive  = false;
 
 HHOOK g_mouseHook     = nullptr;
 
@@ -136,6 +239,11 @@ LRESULT CALLBACK LowLevelKeyboardProc(int code, WPARAM wParam, LPARAM lParam)
 		const bool  isDown  = wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN;
 		const bool  isUp    = wParam == WM_KEYUP || wParam == WM_SYSKEYUP;
 
+		// Real-time modifier snapshot: chord decisions must reflect the keys
+		// physically held at THIS instant, not the tracked Win state machine.
+		const bool ctrlHeld  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+		const bool shiftHeld = (GetAsyncKeyState(VK_SHIFT)   & 0x8000) != 0;
+
 		if (isWin)
 		{
 			if (isDown)
@@ -155,9 +263,82 @@ LRESULT CALLBACK LowLevelKeyboardProc(int code, WPARAM wParam, LPARAM lParam)
 					PostMessageW(g_hookTarget, WM_APP_TOGGLE_SPOTLIGHT, 0, 0);
 			}
 		}
+		else if (g_takeoverKeys && g_altTabActive)
+		{
+			// Alt+Tab session in progress: the whole chord family is swallowed
+			// so the OS switcher never wakes. Tab/arrow repetition steps, Esc
+			// cancels, and the Alt release commits — that one is PASSED THROUGH
+			// so the system can never end up with a stuck Alt modifier.
+			if (kb->vkCode == VK_TAB)
+			{
+				if (isDown && g_hookTarget)
+					PostMessageW(g_hookTarget, WM_APP_ALTTAB_STEP, static_cast<WPARAM>(shiftHeld ? -1 : +1), 0);
+				return 1;
+			}
+			if ((kb->vkCode == VK_LEFT || kb->vkCode == VK_RIGHT) && isDown)
+			{
+				if (g_hookTarget)
+					PostMessageW(g_hookTarget, WM_APP_ALTTAB_STEP, static_cast<WPARAM>(kb->vkCode == VK_LEFT ? -1 : +1), 0);
+				return 1;
+			}
+			if (kb->vkCode == VK_ESCAPE && isDown)
+			{
+				g_altTabActive = false;
+				if (g_hookTarget)
+					PostMessageW(g_hookTarget, WM_APP_ALTTAB_CANCEL, 0, 0);
+				return 1;
+			}
+			if ((kb->vkCode == VK_LMENU || kb->vkCode == VK_RMENU) && isUp)
+			{
+				g_altTabActive = false;
+				if (g_hookTarget)
+					PostMessageW(g_hookTarget, WM_APP_ALTTAB_COMMIT, 0, 0);
+				return CallNextHookEx(nullptr, code, wParam, lParam);
+			}
+		}
+		else if (g_takeoverKeys && (kb->flags & LLKHF_ALTDOWN) && isDown && kb->vkCode == VK_TAB && !ctrlHeld && !g_winDown)
+		{
+			// Session start: swallow the very first Tab so the built-in win32k
+			// switcher never flashes, then let the host window open the picker.
+			g_altTabActive = true;
+			if (g_hookTarget)
+				PostMessageW(g_hookTarget, WM_APP_ALTTAB_STEP, static_cast<WPARAM>(shiftHeld ? -1 : +1), 0);
+			return 1;
+		}
 		else if (g_winDown && isDown)
 		{
 			g_winChordUsed = true;
+
+			// Win-combination takeover: snap/show-desktop/minimize-all/dash
+			// slots. Chords carrying Ctrl or Alt are left alone so the
+			// suspend/exit combos (Ctrl+Shift+Alt+D/Q) keep working.
+			if (g_takeoverKeys && !ctrlHeld && !(kb->flags & LLKHF_ALTDOWN) && g_hookTarget)
+			{
+				WinShortcutAction action{};
+				bool              matched = true;
+				switch (kb->vkCode)
+				{
+					case VK_LEFT:  action = WinShortcutAction::SnapLeft;  break;
+					case VK_RIGHT: action = WinShortcutAction::SnapRight; break;
+					case VK_UP:    action = WinShortcutAction::SnapUp;    break;
+					case VK_DOWN:  action = WinShortcutAction::SnapDown;  break;
+					case 'D':      action = WinShortcutAction::ToggleShowDesktop; break;
+					case 'M':      action = WinShortcutAction::MinimizeAll;       break;
+					default:       matched = false; break;
+				}
+				if (!matched && kb->vkCode >= '1' && kb->vkCode <= '9')
+				{
+					matched = true;
+					action  = WinShortcutAction::SnapSlot;
+				}
+				if (matched)
+				{
+					const LPARAM slotParam = action == WinShortcutAction::SnapSlot
+						? EncodeWinSlotLParam(static_cast<int>(kb->vkCode - '1'), shiftHeld) : 0;
+					PostMessageW(g_hookTarget, WM_APP_WIN_SHORTCUT, static_cast<WPARAM>(action), slotParam);
+					return 1;
+				}
+			}
 		}
 	}
 	return CallNextHookEx(nullptr, code, wParam, lParam);
@@ -378,10 +559,11 @@ void DesktopShellController::Shutdown()
 	}
 }
 
-void DesktopShellController::InstallInputHooks(HWND keyboardTarget, HWND dashHwnd)
+void DesktopShellController::InstallInputHooks(HWND keyboardTarget, HWND dashHwnd, bool takeoverSystemKeys)
 {
 	RemoveInputHooks();
 	g_hookTarget   = keyboardTarget;
+	g_takeoverKeys = takeoverSystemKeys;
 	g_winDown      = false;
 	g_winChordUsed = false;
 	g_winHook      = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, GetModuleHandleW(nullptr), 0);
@@ -411,7 +593,19 @@ void DesktopShellController::RemoveInputHooks()
 	// controller down anyway.
 	g_winDown      = false;
 	g_winChordUsed = false;
+	g_takeoverKeys = false;
+	g_altTabActive = false;
 	g_inBottomEdge = false;
+}
+
+std::vector<RunningWindowInfo> DesktopShellController::MruOrderedWindows()
+{
+	return mruTracker_.Order(runningWindows_);
+}
+
+void DesktopShellController::ForceResetAltTabHookState()
+{
+	g_altTabActive = false;
 }
 
 void DesktopShellController::NotifyWindowsChanged()
@@ -441,6 +635,12 @@ bool DesktopShellController::HandleMessage(UINT msg, WPARAM wParam, LPARAM lPara
 		case HSHELL_WINDOWACTIVATED:
 		case HSHELL_RUDEAPPACTIVATED:
 		case HSHELL_REDRAW:
+			// Activation events carry the activated hwnd in lParam: feeding it
+			// straight into the MRU tracker keeps the switcher order live even
+			// between enumerations. Dead handles are pruned on the next
+			// Reconcile, so a stale activation can never corrupt the order.
+			if (wParam == HSHELL_WINDOWACTIVATED || wParam == HSHELL_RUDEAPPACTIVATED)
+				mruTracker_.Touch(reinterpret_cast<HWND>(lParam));
 			RefreshRunningWindows();
 			return true;
 		case HSHELL_APPCOMMAND:
@@ -465,8 +665,20 @@ void DesktopShellController::RefreshRunningWindows()
 	{
 		if (fg != desktopHwnd_ &&
 			std::find(ownWindows_.begin(), ownWindows_.end(), fg) == ownWindows_.end())
+		{
 			lastNonShellFgHwnd_ = fg;
+			// The same foreground signal drives MRU recency: only windows that
+			// actually made it into the enumeration may lead the switcher.
+			const bool enumerated = std::any_of(runningWindows_.begin(), runningWindows_.end(),
+				[fg](const RunningWindowInfo& w) { return w.hwnd == fg; });
+			if (enumerated) mruTracker_.Touch(fg);
+		}
 	}
+
+	std::vector<HWND> liveHwnds;
+	liveHwnds.reserve(runningWindows_.size());
+	for (const auto& w : runningWindows_) liveHwnds.push_back(w.hwnd);
+	mruTracker_.Reconcile(liveHwnds);
 }
 
 bool DesktopShellController::IsExeRunning(std::wstring_view exePath) const

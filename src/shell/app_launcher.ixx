@@ -237,7 +237,32 @@ bool ActivateWindow(HWND hwnd)
 	if (!hwnd || !IsWindow(hwnd)) return false;
 	if (IsIconic(hwnd))
 		ShowWindow(hwnd, SW_RESTORE);
-	return SetForegroundWindow(hwnd) != FALSE;
+	if (SetForegroundWindow(hwnd))
+		return true;
+
+	// Foreground-lock resilience ladder. The shell swallows the very keys
+	// that trigger activation (Alt+Tab commit, dash slot activation), so the
+	// bare call is denied whenever the lockout timer, a UAC integrity
+	// boundary or a busy foreground queue is in play. Borrowing the
+	// foreground thread's input queue legitimizes the steal;
+	// SwitchToThisWindow is the final task-switcher backdoor — both
+	// verification steps confirm against GetForegroundWindow afterwards,
+	// never trusting return codes alone.
+	if (HWND fg = GetForegroundWindow())
+	{
+		DWORD fgTid = GetWindowThreadProcessId(fg, nullptr);
+		const DWORD ownTid = GetCurrentThreadId();
+		if (fgTid && fgTid != ownTid && AttachThreadInput(ownTid, fgTid, TRUE))
+		{
+			BringWindowToTop(hwnd);
+			SetForegroundWindow(hwnd);
+			AttachThreadInput(ownTid, fgTid, FALSE);
+			if (GetForegroundWindow() == hwnd)
+				return true;
+		}
+	}
+	SwitchToThisWindow(hwnd, TRUE);
+	return GetForegroundWindow() == hwnd;
 }
 
 LaunchResult LaunchConhostApp(const std::wstring& consoleExe, const std::wstring& workingDir)
