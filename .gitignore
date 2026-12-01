@@ -9,5 +9,10 @@ compile_commands.json
 # Third-party predeployed binaries
 vendor/weasel/
 
+# Isolated-desktop smoke verification harness (local-only forensic tooling:
+# compiled probes, launcher captures and per-run reports must never leak
+# into the repository)
+scratch_smoke/
+
 # macOS
 .DS_Store
