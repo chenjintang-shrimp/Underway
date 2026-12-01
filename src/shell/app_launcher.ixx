@@ -2,7 +2,6 @@ module;
 #include <Windows.h>
 #include <shellapi.h>
 #include <TlHelp32.h>
-#include <ShlObj_core.h>
 #include <ShlObj.h>
 #include <shlwapi.h>
 #include <wrl/client.h>

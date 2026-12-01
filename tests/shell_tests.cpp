@@ -29,6 +29,7 @@ import shell.sys_status;
 import shell.desktop;
 import shell.window_mgr;
 import shell.alt_tab;
+import files.layout;
 
 namespace
 {
@@ -1214,6 +1215,136 @@ void TestAltTabLayout()
 	}
 }
 
+void TestFilesLayoutAndCsdHitTest()
+{
+	auto Overlaps = [](const Rect& a, const Rect& b) {
+		return a.x < b.Right() && b.x < a.Right() && a.y < b.Bottom() && b.y < a.Bottom();
+	};
+
+	// 1. Geometry completeness across both window sizes and sidebar states:
+	// no negative extents, hit targets pairwise disjoint (edge adjacency is
+	// legal), window controls live entirely inside the 46px header strip.
+	for (float w : {1080.f, 640.f})
+		for (float h : {680.f, 420.f})
+			for (bool vis : {true, false})
+			{
+				const FilesShellLayout L = ComputeFilesShellLayout(w, h, vis);
+				for (const Rect* r : {&L.window, &L.sidebarHeader, &L.sidebarBody, &L.mainHeader, &L.mainBody,
+					&L.sidebarToggleBtn, &L.searchBtn, &L.navGroup, &L.backBtn, &L.forwardBtn,
+					&L.breadcrumbBar, &L.splitBtn, &L.viewBtn, &L.winMinBtn, &L.winMaxBtn, &L.winCloseBtn})
+				{
+					CHECK(r->w >= 0.f);
+					CHECK(r->h >= 0.f);
+				}
+				for (const Rect* r : {&L.winMinBtn, &L.winMaxBtn, &L.winCloseBtn})
+				{
+					CHECK(r->y >= 0.f);
+					CHECK(r->Bottom() <= kFilesHeaderH);
+				}
+				// navGroup is the visual container — assert it is exactly tiled
+				// by the two hit halves, then exclude it from the disjoint set.
+				CHECK_NEAR(L.navGroup.x, L.backBtn.x, 1e-4f);
+				CHECK_NEAR(L.navGroup.w, L.backBtn.w + L.forwardBtn.w, 1e-4f);
+				CHECK_NEAR(L.backBtn.Right(), L.forwardBtn.x, 1e-4f);
+				const Rect* hitRects[] = {&L.sidebarToggleBtn, &L.searchBtn, &L.backBtn, &L.forwardBtn,
+					&L.breadcrumbBar, &L.splitBtn, &L.viewBtn, &L.winMinBtn, &L.winMaxBtn, &L.winCloseBtn};
+				for (size_t i = 0; i < std::size(hitRects); ++i)
+					for (size_t j = i + 1; j < std::size(hitRects); ++j)
+						CHECK(!Overlaps(*hitRects[i], *hitRects[j]));
+			}
+
+	// 2. Expanded anchors at the default window size.
+	{
+		const FilesShellLayout L = ComputeFilesShellLayout(1080.f, 680.f, true);
+		CHECK_NEAR(L.mainHeader.x, 216.f, 1e-4f);
+		CHECK_NEAR(L.sidebarToggleBtn.x, 12.f, 1e-4f);
+		CHECK_NEAR(L.searchBtn.x, 176.f, 1e-4f);
+		CHECK_NEAR(L.navGroup.x, 228.f, 1e-4f);
+	}
+
+	// 3. Collapsed: the main region spans the full width and the toggle keeps
+	// its x=12 muscle-memory slot; search and the nav group reflow right.
+	{
+		const FilesShellLayout L = ComputeFilesShellLayout(1080.f, 680.f, false);
+		CHECK_NEAR(L.mainHeader.x, 0.f, 1e-4f);
+		CHECK_NEAR(L.sidebarToggleBtn.x, 12.f, 1e-4f);
+		CHECK_NEAR(L.searchBtn.x, 48.f, 1e-4f);
+		CHECK_NEAR(L.navGroup.x, 84.f, 1e-4f);
+		CHECK_NEAR(L.sidebarBody.w, 0.f, 1e-4f);
+	}
+
+	// 4. Hit regions. Floating: the 6px frame resizes, corners win over edges.
+	{
+		const float w = 1080.f, h = 680.f;
+		const FilesShellLayout L = ComputeFilesShellLayout(w, h, true);
+		CHECK(HitTestCsdWindow(L, 3.f, h / 2.f, false) == CsdHitKind::ResizeLeft);
+		CHECK(HitTestCsdWindow(L, w - 3.f, h / 2.f, false) == CsdHitKind::ResizeRight);
+		CHECK(HitTestCsdWindow(L, w / 2.f, 3.f, false) == CsdHitKind::ResizeTop);
+		CHECK(HitTestCsdWindow(L, w / 2.f, h - 3.f, false) == CsdHitKind::ResizeBottom);
+		CHECK(HitTestCsdWindow(L, 3.f, 3.f, false) == CsdHitKind::ResizeTopLeft);
+		CHECK(HitTestCsdWindow(L, w - 3.f, 3.f, false) == CsdHitKind::ResizeTopRight);
+		CHECK(HitTestCsdWindow(L, 3.f, h - 3.f, false) == CsdHitKind::ResizeBottomLeft);
+		CHECK(HitTestCsdWindow(L, w - 3.f, h - 3.f, false) == CsdHitKind::ResizeBottomRight);
+
+		// Maximized: no resize frame anywhere.
+		const bool anyResize =
+			HitTestCsdWindow(L, 3.f, h / 2.f, true) == CsdHitKind::ResizeLeft ||
+			HitTestCsdWindow(L, w - 3.f, h / 2.f, true) == CsdHitKind::ResizeRight ||
+			HitTestCsdWindow(L, w / 2.f, 3.f, true) == CsdHitKind::ResizeTop ||
+			HitTestCsdWindow(L, w / 2.f, h - 3.f, true) == CsdHitKind::ResizeBottom ||
+			HitTestCsdWindow(L, 3.f, 3.f, true) == CsdHitKind::ResizeTopLeft ||
+			HitTestCsdWindow(L, w - 3.f, 3.f, true) == CsdHitKind::ResizeTopRight ||
+			HitTestCsdWindow(L, 3.f, h - 3.f, true) == CsdHitKind::ResizeBottomLeft ||
+			HitTestCsdWindow(L, w - 3.f, h - 3.f, true) == CsdHitKind::ResizeBottomRight;
+		CHECK(!anyResize);
+
+		// Fitts: slammed into the maximized top-right corner, the close button
+		// must still be the hit — its region extends to the window edge.
+		CHECK(HitTestCsdWindow(L, w - 1.f, 0.f, true) == CsdHitKind::Client);
+		CHECK(HitTestChromeButton(L, w - 1.f, 0.f) == FilesChromeButton::WinClose);
+
+		// The 8px gap between the breadcrumb end and the split button is bare
+		// header — dragging territory.
+		const float gapX = L.breadcrumbBar.Right() + 4.f;
+		CHECK(HitTestCsdWindow(L, gapX, 23.f, false) == CsdHitKind::Caption);
+
+		// Every chrome button center hits its own control and never the caption.
+		struct BtnCase { Rect r; FilesChromeButton want; };
+		const BtnCase cases[] = {
+			{L.sidebarToggleBtn, FilesChromeButton::SidebarToggle},
+			{L.searchBtn,        FilesChromeButton::Search},
+			{L.backBtn,          FilesChromeButton::Back},
+			{L.forwardBtn,       FilesChromeButton::Forward},
+			{L.splitBtn,         FilesChromeButton::Split},
+			{L.viewBtn,          FilesChromeButton::View},
+			{L.winMinBtn,        FilesChromeButton::WinMin},
+			{L.winMaxBtn,        FilesChromeButton::WinMax},
+			{L.winCloseBtn,      FilesChromeButton::WinClose},
+		};
+		for (const BtnCase& c : cases)
+		{
+			const float cx = c.r.CenterX();
+			const float cy = c.r.CenterY();
+			CHECK(HitTestChromeButton(L, cx, cy) == c.want);
+			CHECK(HitTestCsdWindow(L, cx, cy, false) == CsdHitKind::Client);
+		}
+
+		// Body: plain client, no phantom button.
+		CHECK(HitTestCsdWindow(L, w / 2.f, h * 0.75f, false) == CsdHitKind::Client);
+		CHECK(HitTestChromeButton(L, w / 2.f, h * 0.75f) == FilesChromeButton::None);
+	}
+
+	// 5. Collapsed chrome still hits: toggle and search keep working when the
+	// sidebar is folded away.
+	{
+		const FilesShellLayout L = ComputeFilesShellLayout(1080.f, 680.f, false);
+		CHECK(HitTestChromeButton(L, L.sidebarToggleBtn.CenterX(), L.sidebarToggleBtn.CenterY())
+			== FilesChromeButton::SidebarToggle);
+		CHECK(HitTestChromeButton(L, L.searchBtn.CenterX(), L.searchBtn.CenterY())
+			== FilesChromeButton::Search);
+	}
+}
+
 int main()
 {
 	TestRect();
@@ -1233,6 +1364,7 @@ int main()
 	TestWindowSnapStateMachine();
 	TestWindowMruTracker();
 	TestAltTabLayout();
+	TestFilesLayoutAndCsdHitTest();
 
 	std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
 	if (g_failures == 0)

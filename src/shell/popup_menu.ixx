@@ -14,7 +14,7 @@ import shell.layout;
 import shell.color;
 import shell.d2d;
 import shell.anim;
-import shell.ui;
+import shell.ui_core;
 
 export constexpr int kPopupItemHeightDip = 32;
 export constexpr int kPopupPaddingDip = 6;
