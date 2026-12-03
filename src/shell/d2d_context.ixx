@@ -166,6 +166,16 @@ export struct D2DContext
 	bool DrawExeIcon(Rect rect, std::wstring_view exePath, float alpha = 1.f, int iconIndex = 0);
 	bool DrawFileIcon(Rect rect, std::wstring_view path, bool isDirectory, float alpha = 1.f);
 	bool DrawSvgWallpaperCover(Rect rect, UINT resourceId, float alpha = 1.f);
+	// Generic bitmap paint/upload for caller-owned bitmaps (M3 Quick Look).
+	// Bitmaps are device-dependent: callers bind them to `epoch` and discard
+	// them when the epoch rolls, so no epoch argument is needed here — a
+	// bitmap from a dead target simply fails creation upstream.
+	bool DrawBitmap(Rect rect, ID2D1Bitmap* bitmap, float alpha = 1.f);
+	// Uploads raw 32bppPBGRA pixels into a device bitmap on the CURRENT
+	// render target (WIC-source-independent; the Quick Look preview pipeline
+	// decodes on its worker thread and only uploads here, UI-thread-side).
+	Microsoft::WRL::ComPtr<ID2D1Bitmap> CreateBitmapFromMemory(
+		const void* bgraPixels, UINT width, UINT height);
 	// `monospace` switches to Cascadia Mono with a Consolas fallback (the
 	// files path-edit control); every other caller keeps the Segoe UI stack.
 	float MeasureTextWidth(std::wstring_view text, float fontSize, FontWeight weight = FontWeight::Regular, bool monospace = false);
@@ -1852,6 +1862,27 @@ bool D2DContext::DrawSvgWallpaperCover(Rect rect, UINT resourceId, float alpha)
 	if (!bmp || !renderTarget) return false;
 	renderTarget->DrawBitmap(bmp, rect, alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
 	return true;
+}
+
+bool D2DContext::DrawBitmap(Rect rect, ID2D1Bitmap* bitmap, float alpha)
+{
+	if (!renderTarget || !bitmap || rect.w <= 0.f || rect.h <= 0.f) return false;
+	renderTarget->DrawBitmap(bitmap, rect, alpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+	return true;
+}
+
+Microsoft::WRL::ComPtr<ID2D1Bitmap> D2DContext::CreateBitmapFromMemory(
+	const void* bgraPixels, UINT width, UINT height)
+{
+	Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
+	if (!renderTarget || !bgraPixels || width == 0 || height == 0)
+		return bitmap;
+	const D2D1_SIZE_U size{width, height};
+	const D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+		D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+	if (FAILED(renderTarget->CreateBitmap(size, bgraPixels, width * 4, &props, &bitmap)))
+		bitmap.Reset();
+	return bitmap;
 }
 
 void D2DContext::DrawLabel(Rect rect, std::wstring_view text, float fontSize, const Paint& paint,
