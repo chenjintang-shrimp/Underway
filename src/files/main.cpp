@@ -32,9 +32,13 @@ import shell.popup_menu;
 import shell.ime;
 import shell.apps;
 import shell.file_search;
+import shell.svg;
 import files.layout;
 import files.model;
 import files.backend;
+import files.search;
+import files.preview;
+import files.m3_ui;
 import files.transfer_model;
 import files.transfer;
 import files.transfer_ui;
@@ -71,9 +75,39 @@ struct FilesAppState
 	bool         trackingMouse  = false;
 
 	// Navigation core.
-	TabManager      tabs;
-	DirectoryLoader loader;
-	std::wstring    homePath;
+	PaneWorkspace        workspace;
+	DirectoryLoader      loader;
+	DirectorySearchWorker searchWorker;
+	PreviewLoader        previewLoader;
+	std::wstring         homePath;
+
+	// M3: type-to-filter & recursive-search IME controllers (separate from
+	// the path-edit and rename controllers — each edit surface owns one).
+	ImeController filterIme;
+	ImeController searchIme;
+	float         filterCaretTime{0.f};
+	float         searchCaretTime{0.f};
+
+	// M3: Quick Look state machine.
+	struct QuickLookState
+	{
+		bool     active{false};
+		int      rowIndex{-1};           // row inside the active tab's view
+		uint64_t generation{0};
+		PreviewData data;
+		bool     dataReady{false};
+		Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
+		uint64_t bitmapEpoch{0};         // the d2d epoch the bitmap was born in
+		float    textScrollY{0.f};
+		float    appearT{0.f};           // open tween position [0,1]
+	} quickLook;
+
+	// M3: split-divider drag & the Space-key double-message trap.
+	bool  splitterDrag{false};
+	float splitterDragStartX{0.f};
+	float splitterDragStartRatio{0.5f};
+	bool  suppressNextSpaceChar{false};
+	std::wstring pendingSelectPath;   // Open Containing Folder: select after load
 
 	// Sidebar model.
 	std::vector<SidebarPlace>  places;
@@ -141,10 +175,12 @@ static FrameGeometry ComputeFrameGeometry(FilesAppState& s, float w, float h);
 
 // --- view projection ------------------------------------------------------------
 
-// Rebuilds the hidden-filtered, sorted projection of the raw entries. Never
-// touches the disk — Ctrl+H and column sorts are pure view operations. The
-// M2 selection migrates by fullPath so a re-sort or a refresh never silently
-// drops what the user had selected.
+// Rebuilds the hidden-filtered, sorted projection. Never touches the disk —
+// Ctrl+H, column sorts and the M3 type-to-filter are pure view operations.
+// Search mode projects the search results instead (already hidden-filtered
+// worker-side); the type filter then narrows whichever source is active.
+// The M2 selection migrates by fullPath so a re-sort, a filter keystroke or
+// a refresh never silently drops what the user had selected.
 static void RebuildView(TabState& tab, bool showHidden)
 {
 	const std::wstring focusPath =
@@ -152,11 +188,15 @@ static void RebuildView(TabState& tab, bool showHidden)
 			? tab.view[static_cast<size_t>(tab.selectedIndex)].fullPath : std::wstring{};
 	const std::vector<std::wstring> keepSelection = SelectedPaths(tab);
 
+	const std::vector<FileEntry>& source = tab.searchActive ? tab.searchResults : tab.entries;
 	tab.view.clear();
-	tab.view.reserve(tab.entries.size());
-	for (const auto& entry : tab.entries)
-		if (showHidden || !entry.isHidden)
-			tab.view.push_back(entry);
+	tab.view.reserve(source.size());
+	for (const auto& entry : source)
+	{
+		if (!tab.searchActive && !showHidden && entry.isHidden) continue;
+		if (!tab.filterText.empty() && !MatchesFilterTokensCI(entry.name, tab.filterText)) continue;
+		tab.view.push_back(entry);
+	}
 	SortFileEntries(tab.view, tab.sort);
 
 	MigrateSelectionByPaths(tab, keepSelection);
@@ -197,7 +237,7 @@ static bool IsCutDimmed(const FilesAppState& s, const std::wstring& path)
 static void CopySelectionToClipboard(HWND hwnd, bool isCut)
 {
 	auto& s = *g_AppState;
-	TabState* tab = s.tabs.Active();
+	TabState* tab = s.workspace.ActiveTab();
 	if (!tab) return;
 	std::vector<std::wstring> paths = SelectedPaths(*tab);
 	if (paths.empty()) return;
@@ -242,7 +282,7 @@ static void PasteClipboardInto(HWND hwnd, const std::wstring& destDir)
 static void EnterRename(HWND hwnd, int rowIndex)
 {
 	auto& s = *g_AppState;
-	TabState* tab = s.tabs.Active();
+	TabState* tab = s.workspace.ActiveTab();
 	if (!tab || rowIndex < 0 || rowIndex >= static_cast<int>(tab->view.size())) return;
 	const auto& entry = tab->view[static_cast<size_t>(rowIndex)];
 
@@ -264,7 +304,7 @@ static void EnterRename(HWND hwnd, int rowIndex)
 
 	// The row must be on screen before the editor floats over it.
 	const float viewportH = (std::max)(0.f, s.frameH - kFilesHeaderH -
-		(s.tabs.ShouldShowTabBar() ? kFilesTabBarH : 0.f) - kFilesColHeaderH - 16.f);
+		(s.workspace.ActiveTabs().ShouldShowTabBar() ? kFilesTabBarH : 0.f) - kFilesColHeaderH - 16.f);
 	tab->scrollDip = EnsureRowVisibleScroll(tab->scrollDip, static_cast<size_t>(rowIndex), viewportH, kFilesRowH);
 	InvalidateRect(hwnd, nullptr, FALSE);
 }
@@ -295,7 +335,7 @@ static void CommitRename(HWND hwnd)
 	}
 
 	// Same-name no-op: just leave the editor without touching the disk.
-	TabState* tab = s.tabs.Active();
+	TabState* tab = s.workspace.ActiveTab();
 	std::wstring originalName;
 	if (tab)
 		for (const auto& entry : tab->entries)
@@ -333,7 +373,7 @@ static void CommitRename(HWND hwnd)
 static void CreateFolderAndRename(HWND hwnd)
 {
 	auto& s = *g_AppState;
-	TabState* tab = s.tabs.Active();
+	TabState* tab = s.workspace.ActiveTab();
 	if (!tab || tab->currentPath.empty()) return;
 	std::wstring newPath, diskError;
 	if (!CreateNewFolderOnDisk(tab->currentPath, newPath, diskError))
@@ -462,7 +502,7 @@ static Rect RowRectAt(const FilesShellLayout& L, size_t rowIndex, float scrollDi
 static void DeleteSelectionToTrash(HWND hwnd)
 {
 	auto& s = *g_AppState;
-	TabState* tab = s.tabs.Active();
+	TabState* tab = s.workspace.ActiveTab();
 	if (!tab) return;
 	std::vector<std::wstring> paths = SelectedPaths(*tab);
 	if (!paths.empty())
@@ -472,7 +512,7 @@ static void DeleteSelectionToTrash(HWND hwnd)
 static void RequestPermanentDelete(HWND hwnd)
 {
 	auto& s = *g_AppState;
-	TabState* tab = s.tabs.Active();
+	TabState* tab = s.workspace.ActiveTab();
 	if (!tab) return;
 	const std::vector<std::wstring> paths = SelectedPaths(*tab);
 	if (paths.empty()) return;
@@ -507,11 +547,14 @@ struct FrameGeometry
 	BreadcrumbClip                   crumbClip;
 	std::vector<float>               crumbWidths;
 	FilesTabStripLayout              tabs;
+	FilesTabStripLayout              paneTabs[2];   // per-pane tab strips (split mode)
 	std::vector<SidebarRowLayout>    sidebarRows;
 	Rect                             editBar;
 	Rect                             dropdown;
 	Rect                             transferPopover;
 	Rect                             multiSelectPill;
+	Rect                             filterPill;
+	QuickLookLayout                  quickLookGeom;
 };
 
 // Aggregate transfer visibility is the single driver of the on-demand ring:
@@ -551,11 +594,15 @@ static float CrumbSlotWidth(D2DContext& d2d, std::wstring_view label, bool leaf 
 static FrameGeometry ComputeFrameGeometry(FilesAppState& s, float w, float h)
 {
 	FrameGeometry g{};
-	g.shell = ComputeFilesShellLayout(w, h, s.sidebarVisible, s.tabs.ShouldShowTabBar(),
-		CurrentTransferAggregate(s).hasAny);
+	TabManager& activeTabs = s.workspace.ActiveTabs();
+	g.shell = ComputeFilesShellLayout(w, h, s.sidebarVisible,
+		s.workspace.panes[0].ShouldShowTabBar(),
+		CurrentTransferAggregate(s).hasAny,
+		s.workspace.splitEnabled, s.workspace.splitRatio,
+		s.workspace.splitEnabled && s.workspace.panes[1].ShouldShowTabBar());
 
 	// Breadcrumbs of the active path.
-	const TabState* tab = s.tabs.Active();
+	const TabState* tab = s.workspace.ActiveTab();
 	if (tab && !tab->currentPath.empty())
 	{
 		g.crumbs = SplitPathBreadcrumbs(tab->currentPath);
@@ -567,7 +614,13 @@ static FrameGeometry ComputeFrameGeometry(FilesAppState& s, float w, float h)
 	}
 
 	if (g.shell.showTabBar)
-		g.tabs = ComputeTabStripLayout(g.shell.tabBar, s.tabs.tabs.size());
+		g.tabs = ComputeTabStripLayout(g.shell.tabBar, activeTabs.tabs.size());
+	for (int p = 0; p < g.shell.paneCount; ++p)
+	{
+		if (g.shell.panes[p].showTabBar)
+			g.paneTabs[p] = ComputeTabStripLayout(g.shell.panes[p].tabBar,
+				s.workspace.panes[p].tabs.size());
+	}
 
 	if (s.sidebarVisible)
 		g.sidebarRows = ComputeSidebarItemsLayout(g.shell.sidebarBody,
@@ -585,21 +638,36 @@ static FrameGeometry ComputeFrameGeometry(FilesAppState& s, float w, float h)
 	}
 
 	// Transfer popover anchors on the ring button; the multi-select pill
-	// floats at the list viewport's bottom-right corner.
+	// floats at the active pane list viewport's bottom-right corner.
 	if (s.transferPopoverOpen && g.shell.showTransferBtn)
 	{
 		const float contentH = MeasureTransferPopoverContent(s.transferSnap);
 		g.transferPopover = ComputeTransferPopoverRect(g.shell.transferBtn, w, h, contentH);
 	}
-	if (const TabState* tab = s.tabs.Active())
+
+	const int activePaneIdx = s.workspace.splitEnabled ? s.workspace.activePane : 0;
+	if (tab)
 	{
+		// The filter capsule parks at the very corner; the multi-select pill
+		// rides 42 DIP above it while filtering so the two never overlap.
+		if (!tab->filterText.empty())
+		{
+			const float textW = s.d2d.MeasureTextWidth(tab->filterText, 13.f) +
+				(s.filterIme.preedit.empty() ? 0.f : s.d2d.MeasureTextWidth(s.filterIme.preedit, 13.f));
+			g.filterPill = ComputeFilterPillRect(g.shell.panes[activePaneIdx].listViewport, textW);
+		}
 		const int selected = SelectedRowCount(*tab);
 		if (selected >= 2)
 		{
 			const float contentW = MeasureMultiSelectPillContent(s.d2d, selected, SelectedTotalBytes(*tab));
-			g.multiSelectPill = ComputeMultiSelectPillRect(g.shell.listViewport, contentW);
+			const float lift = tab->filterText.empty() ? 0.f : kFilesFilterPillH + 8.f;
+			g.multiSelectPill = ComputeMultiSelectPillRect(g.shell.panes[activePaneIdx].listViewport,
+				contentW, lift);
 		}
 	}
+
+	if (s.quickLook.active)
+		g.quickLookGeom = ComputeQuickLookLayout(w, h);
 	return g;
 }
 
@@ -607,7 +675,7 @@ static FrameGeometry ComputeFrameGeometry(FilesAppState& s, float w, float h)
 static void UpdateRenameImeAnchor(HWND hwnd)
 {
 	auto& s = *g_AppState;
-	TabState* tab = s.tabs.Active();
+	TabState* tab = s.workspace.ActiveTab();
 	if (!tab || s.renameState.rowIndex < 0 || s.renameState.rowIndex >= static_cast<int>(tab->view.size()))
 		return;
 	const FrameGeometry g = ComputeFrameGeometry(s, s.frameW, s.frameH);
@@ -619,41 +687,55 @@ static void UpdateRenameImeAnchor(HWND hwnd)
 	s.renameIme.UpdateAnchor(hwnd, box, offset, 18.f);
 }
 
-// Row rect for view index inside the virtual list (scroll-aware).
-static Rect RowRectAt(const FilesShellLayout& L, size_t rowIndex, float scrollDip)
+// Row rect for view index inside a pane's virtual list (scroll-aware).
+static Rect RowRectAtPane(const PaneLayout& P, size_t rowIndex, float scrollDip)
 {
-	const float x = L.listViewport.x + kFilesRowsInsetX;
-	const float w = L.listViewport.w - kFilesRowsInsetX * 2.f - kFilesScrollbarW;
-	const float y = L.listViewport.y + 8.f + static_cast<float>(rowIndex) * kFilesRowH - scrollDip;
+	const float x = P.listViewport.x + kFilesRowsInsetX;
+	const float w = P.listViewport.w - kFilesRowsInsetX * 2.f - kFilesScrollbarW;
+	const float y = P.listViewport.y + 8.f + static_cast<float>(rowIndex) * kFilesRowH - scrollDip;
 	return {x, y, (std::max)(0.f, w), kFilesRowH};
 }
 
-// View index under a point, or -1 (empty area / outside the list).
-static int HitTestRow(const FilesShellLayout& L, float x, float y, float scrollDip, size_t rowCount)
+// Legacy single-pane forwarder — pane 0 and the top-level shell fields are
+// bit-identical, so single-pane callers keep exactly their old pixels.
+static Rect RowRectAt(const FilesShellLayout& L, size_t rowIndex, float scrollDip)
 {
-	if (!L.listViewport.Contains(x, y)) return -1;
-	const float rowsRight = L.listViewport.Right() - kFilesScrollbarW;
-	if (x < L.listViewport.x + kFilesRowsInsetX || x >= rowsRight) return -1;
-	const float local = y - L.listViewport.y - 8.f + scrollDip;
+	return RowRectAtPane(L.panes[0], rowIndex, scrollDip);
+}
+
+// View index under a point inside a pane, or -1 (empty area / outside).
+static int HitTestRowPane(const PaneLayout& P, float x, float y, float scrollDip, size_t rowCount)
+{
+	if (!P.listViewport.Contains(x, y)) return -1;
+	const float rowsRight = P.listViewport.Right() - kFilesScrollbarW;
+	if (x < P.listViewport.x + kFilesRowsInsetX || x >= rowsRight) return -1;
+	const float local = y - P.listViewport.y - 8.f + scrollDip;
 	if (local < 0.f) return -1;
 	const size_t index = static_cast<size_t>(local / kFilesRowH);
 	return index < rowCount ? static_cast<int>(index) : -1;
 }
 
-// Slim overlay scrollbar metrics.
-static bool ComputeScrollbar(const FilesShellLayout& L, float scrollDip, size_t rowCount,
+// Slim overlay scrollbar metrics for one pane.
+static bool ComputeScrollbarPane(const PaneLayout& P, float scrollDip, size_t rowCount,
 	Rect& outThumb, float& outMaxScroll)
 {
-	const float viewportRows = (std::max)(0.f, L.listViewport.h - 16.f);
+	const float viewportRows = (std::max)(0.f, P.listViewport.h - 16.f);
 	const float contentH = kFilesRowH * static_cast<float>(rowCount);
 	outMaxScroll = (std::max)(0.f, contentH - viewportRows);
 	if (outMaxScroll <= 0.5f) return false;
-	const float trackH = L.scrollbarTrack.h - 16.f;
+	const float trackH = P.scrollbarTrack.h - 16.f;
 	const float thumbH = (std::max)(28.f, trackH * viewportRows / (viewportRows + outMaxScroll));
 	const float travel = trackH - thumbH;
-	const float thumbY = L.scrollbarTrack.y + 8.f + travel * (scrollDip / outMaxScroll);
-	outThumb = {L.scrollbarTrack.x + 2.f, thumbY, 4.f, thumbH};
+	const float thumbY = P.scrollbarTrack.y + 8.f + travel * (scrollDip / outMaxScroll);
+	outThumb = {P.scrollbarTrack.x + 2.f, thumbY, 4.f, thumbH};
 	return true;
+}
+
+// Legacy single-pane forwarder (bit-identical in single-pane mode).
+static bool ComputeScrollbar(const FilesShellLayout& L, float scrollDip, size_t rowCount,
+	Rect& outThumb, float& outMaxScroll)
+{
+	return ComputeScrollbarPane(L.panes[0], scrollDip, rowCount, outThumb, outMaxScroll);
 }
 
 // --- symbolic sidebar icons (hand-drawn, Adwaita stroke language) --------------
@@ -793,9 +875,14 @@ static void PaintHeaderChrome(UiContext& ui, const FrameGeometry& g, FilesAppSta
 		d2d.DrawLine(gx, glyph.y, gx, glyph.y + glyph.h, Gnome::kFg, 0.88f, 1.4f);
 	}
 
-	// Search button (visual only in M1 — type-to-filter is M3).
+	// Search button: while the active tab is searching the button carries
+	// the accent tint — the mode is visible even before looking at the field.
 	{
 		const Rect r = L.searchBtn;
+		const TabState* tab = s.workspace.ActiveTab();
+		const bool searching = tab && tab->searchActive;
+		if (searching)
+			d2d.FillRoundRect(r, 7.f, Gnome::kAccent, 0.26f);
 		const float overlay = overlayFor("files.searchbtn", r);
 		if (overlay > 0.003f)
 			d2d.FillRoundRect(r, 7.f, 0xFFFFFF, overlay);
@@ -804,8 +891,8 @@ static void PaintHeaderChrome(UiContext& ui, const FrameGeometry& g, FilesAppSta
 
 	// Back/forward joint capsule; each half dims when its direction is empty.
 	{
-		const bool canBack = s.tabs.CanGoBack();
-		const bool canFwd  = s.tabs.CanGoForward();
+		const bool canBack = s.workspace.ActiveTabs().CanGoBack();
+		const bool canFwd  = s.workspace.ActiveTabs().CanGoForward();
 		d2d.FillRoundRect(L.navGroup, 8.f, Gnome::kControlBg, 1.f);
 		d2d.DrawLine(L.navGroup.x + 28.5f, 9.f + 5.f, L.navGroup.x + 28.5f, 9.f + 23.f, 0xFFFFFF, 0.08f, 1.f);
 
@@ -1001,18 +1088,21 @@ static void PaintCompletionDropdown(UiContext& ui, const FrameGeometry& g, Files
 }
 
 // Compact tab strip: active tab raised with the accent folder glyph, inactive
-// tabs flat; close buttons fade in for the active/hovered tab only.
-static void PaintTabStrip(UiContext& ui, const FrameGeometry& g, FilesAppState& s)
+// tabs flat; close buttons fade in for the active/hovered tab only. Fully
+// parameterized on the strip geometry + the pane's tab manager so the same
+// painter serves the top strip and both per-pane strips in split mode.
+static void PaintTabStripStrip(UiContext& ui, Rect bar, const FilesTabStripLayout& strip,
+	TabManager& mgr, bool paneActive)
 {
-	if (!g.shell.showTabBar) return;
+	if (bar.h <= 0.f) return;
 	auto& d2d = ui.d2d;
-	d2d.FillRect(g.shell.tabBar, Gnome::kTabBarBg, 1.f);
-	d2d.FillRect(Rect{g.shell.tabBar.x, g.shell.tabBar.Bottom() - 0.5f, g.shell.tabBar.w, 1.f}, 0xFFFFFF, 0.06f);
+	d2d.FillRect(bar, Gnome::kTabBarBg, 1.f);
+	d2d.FillRect(Rect{bar.x, bar.Bottom() - 0.5f, bar.w, 1.f}, 0xFFFFFF, 0.06f);
 
-	for (size_t i = 0; i < g.tabs.tabRects.size() && i < s.tabs.tabs.size(); ++i)
+	for (size_t i = 0; i < strip.tabRects.size() && i < mgr.tabs.size(); ++i)
 	{
-		const Rect r = g.tabs.tabRects[i];
-		const bool active = static_cast<int>(i) == s.tabs.activeIndex;
+		const Rect r = strip.tabRects[i];
+		const bool active = static_cast<int>(i) == mgr.activeIndex;
 		const bool hovered = ui.input.IsHovered(r);
 		if (active)
 		{
@@ -1024,18 +1114,19 @@ static void PaintTabStrip(UiContext& ui, const FrameGeometry& g, FilesAppState& 
 			d2d.FillRoundRect(r, 7.f, 0xFFFFFF, hovered ? 0.06f : 0.03f);
 		}
 
-		const TabState& tab = s.tabs.tabs[i];
+		const TabState& tab = mgr.tabs[i];
 		const std::wstring title = TabTitleForPath(tab.currentPath.empty() ? L"Home" : tab.currentPath);
 		d2d.DrawFileIcon({r.x + 9.f, r.CenterY() - 6.f, 12.f, 12.f}, tab.currentPath, true,
 			active ? 1.f : 0.55f);
 		const Rect textRect{r.x + 26.f, r.y, r.w - 52.f, r.h};
-		d2d.DrawLabel(textRect, title, 12.f, active ? Gnome::kFg : 0xA6A6AE, active ? 1.f : 1.f,
+		d2d.DrawLabel(textRect, title, 12.f,
+			active ? Gnome::kFg : 0xA6A6AE, (active && paneActive) ? 1.f : 0.85f,
 			TextAlign::Left, active ? FontWeight::Medium : FontWeight::Regular);
 
 		// Close button: active tab always shows it, others on hover only.
 		if (active || hovered)
 		{
-			const Rect cr = g.tabs.closeRects[i];
+			const Rect cr = strip.closeRects[i];
 			const bool chov = ui.input.IsHovered(cr);
 			if (chov) d2d.FillCircle(cr.CenterX(), cr.CenterY(), 8.f, 0xFFFFFF, 0.10f);
 			d2d.DrawLine(cr.CenterX() - 3.f, cr.CenterY() - 3.f, cr.CenterX() + 3.f, cr.CenterY() + 3.f, 0x9A9996, 1.f, 1.3f);
@@ -1045,11 +1136,14 @@ static void PaintTabStrip(UiContext& ui, const FrameGeometry& g, FilesAppState& 
 
 	// Plus button.
 	{
-		const Rect pr = g.tabs.plusRect;
-		const bool hovered = ui.input.IsHovered(pr);
-		d2d.FillRoundRect(pr, 6.f, 0xFFFFFF, hovered ? 0.10f : 0.05f);
-		d2d.DrawLine(pr.CenterX(), pr.CenterY() - 5.f, pr.CenterX(), pr.CenterY() + 5.f, 0xB8B8BE, 1.f, 1.5f);
-		d2d.DrawLine(pr.CenterX() - 5.f, pr.CenterY(), pr.CenterX() + 5.f, pr.CenterY(), 0xB8B8BE, 1.f, 1.5f);
+		const Rect pr = strip.plusRect;
+		if (pr.w > 0.f)
+		{
+			const bool hovered = ui.input.IsHovered(pr);
+			d2d.FillRoundRect(pr, 6.f, 0xFFFFFF, hovered ? 0.10f : 0.05f);
+			d2d.DrawLine(pr.CenterX(), pr.CenterY() - 5.f, pr.CenterX(), pr.CenterY() + 5.f, 0xB8B8BE, 1.f, 1.5f);
+			d2d.DrawLine(pr.CenterX() - 5.f, pr.CenterY(), pr.CenterX() + 5.f, pr.CenterY(), 0xB8B8BE, 1.f, 1.5f);
+		}
 	}
 }
 
@@ -1059,7 +1153,7 @@ static void PaintSidebar(UiContext& ui, const FrameGeometry& g, FilesAppState& s
 {
 	if (!s.sidebarVisible) return;
 	auto& d2d = ui.d2d;
-	const TabState* tab = s.tabs.Active();
+	const TabState* tab = s.workspace.ActiveTab();
 
 	size_t bookmarkOrdinal = 0;
 	for (const auto& row : g.sidebarRows)
@@ -1173,45 +1267,55 @@ static void PaintSidebar(UiContext& ui, const FrameGeometry& g, FilesAppState& s
 	}
 }
 
-// Column header with sort arrows + the virtual-scrolled row set. Folders pin
-// above files (the sort itself guarantees it); only the visible band renders.
-static void PaintFileList(UiContext& ui, const FrameGeometry& g, FilesAppState& s)
+// One pane's column header + virtual-scrolled row set. Folders pin above
+// files; only the visible band renders. The M3 additions: the Modified
+// column collapses in narrow panes, and search results wear their relative
+// subpath as a muted suffix after the name.
+static void PaintPane(UiContext& ui, const FrameGeometry& g, FilesAppState& s, int paneIndex)
 {
 	auto& d2d = ui.d2d;
-	const FilesShellLayout& L = g.shell;
-	TabState* tab = s.tabs.Active();
+	const PaneLayout& P = g.shell.panes[paneIndex];
+	TabState* tab = s.workspace.panes[paneIndex].Active();
 	if (!tab) return;
 
+	const bool paneFocused = !s.workspace.splitEnabled || s.workspace.activePane == paneIndex;
+
 	// Column header labels — right-aligned for the numeric columns, sharing
-	// the exact right margin with the row values.
+	// the exact right margin with the row values. Hidden entirely when the
+	// pane is too narrow to carry them.
+	if (P.showColHeader && P.columnHeader.h > 0.f)
 	{
 		constexpr unsigned hdr = 0x8A8A92;
-		const Rect hdrRow = L.columnHeader.Offset(0.f, 2.f);
-		d2d.DrawLabel(L.colName, L"Name", 11.5f, hdr, 1.f, TextAlign::Left, FontWeight::SemiBold);
-		d2d.DrawLabel(L.colSize, L"Size", 11.5f, hdr, 1.f, TextAlign::Right, FontWeight::SemiBold);
-		d2d.DrawLabel(L.colModified, L"Modified", 11.5f, hdr, 1.f, TextAlign::Right, FontWeight::SemiBold);
+		d2d.DrawLabel(P.colName, L"Name", 11.5f, hdr, 1.f, TextAlign::Left, FontWeight::SemiBold);
+		d2d.DrawLabel(P.colSize, L"Size", 11.5f, hdr, 1.f, TextAlign::Right, FontWeight::SemiBold);
+		if (P.showModifiedCol && P.colModified.w > 10.f)
+			d2d.DrawLabel(P.colModified, L"Modified", 11.5f, hdr, 1.f, TextAlign::Right, FontWeight::SemiBold);
 
 		// Direction triangle on the active column.
-		Rect active = tab->sort.column == SortColumn::Name ? L.colName :
-		              tab->sort.column == SortColumn::Size ? L.colSize : L.colModified;
+		Rect active = tab->sort.column == SortColumn::Name ? P.colName :
+		              tab->sort.column == SortColumn::Size ? P.colSize : P.colModified;
+		if (tab->sort.column == SortColumn::Modified && !P.showModifiedCol)
+			active = P.colSize;   // degenerate: the arrow parks on Size
 		float arrowX = tab->sort.column == SortColumn::Name
 			? active.x + d2d.MeasureTextWidth(L"Name", 11.5f, FontWeight::SemiBold) + 6.f
 			: active.x - 10.f;
-		const float cy = L.columnHeader.CenterY();
+		const float cy = P.columnHeader.CenterY();
 		const float dir = tab->sort.ascending ? -1.f : 1.f;
 		d2d.DrawLine(arrowX - 3.f, cy - 1.5f * dir, arrowX, cy + 1.5f * dir, 0x8A8A92, 1.f, 1.3f);
 		d2d.DrawLine(arrowX, cy + 1.5f * dir, arrowX + 3.f, cy - 1.5f * dir, 0x8A8A92, 1.f, 1.3f);
 
-		d2d.FillRect(Rect{L.listViewport.x + kFilesRowsInsetX, L.listViewport.y - 0.5f,
-			L.listViewport.w - kFilesRowsInsetX * 2.f, 1.f}, 0xFFFFFF, 0.06f);
+		d2d.FillRect(Rect{P.listViewport.x + kFilesRowsInsetX, P.listViewport.y - 0.5f,
+			P.listViewport.w - kFilesRowsInsetX * 2.f, 1.f}, 0xFFFFFF, 0.06f);
 	}
 
-	// Loading / error / empty states.
+	// Loading / error / empty states. Search mode has its own copy: scanning
+	// shows the spinner in the search field while the list streams batches,
+	// and a finished scan with zero hits says so instead of "Folder is empty".
 	if (tab->loading)
 	{
 		// Nautilus-style thin rotating arc.
-		const float cx = L.listViewport.CenterX();
-		const float cy = L.listViewport.y + L.listViewport.h * 0.35f;
+		const float cx = P.listViewport.CenterX();
+		const float cy = P.listViewport.y + P.listViewport.h * 0.35f;
 		const float turns = s.spinTime * 1.6f;
 		const float a0 = std::fmod(turns, 1.f) * 6.2831853f;
 		for (int seg = 0; seg < 24; ++seg)
@@ -1229,42 +1333,53 @@ static void PaintFileList(UiContext& ui, const FrameGeometry& g, FilesAppState& 
 	}
 	else if (!tab->errorText.empty())
 	{
-		d2d.DrawLabel({L.listViewport.x, L.listViewport.y + L.listViewport.h * 0.3f, L.listViewport.w, 30.f},
+		d2d.DrawLabel({P.listViewport.x, P.listViewport.y + P.listViewport.h * 0.3f, P.listViewport.w, 30.f},
 			tab->errorText, 13.f, Gnome::kFgMuted, 0.9f, TextAlign::Center, FontWeight::Medium);
 	}
 	else if (tab->view.empty())
 	{
-		d2d.DrawLabel({L.listViewport.x, L.listViewport.y + L.listViewport.h * 0.3f, L.listViewport.w, 30.f},
-			L"Folder is empty", 13.f, Gnome::kFgMuted, 0.8f, TextAlign::Center, FontWeight::Medium);
+		const wchar_t* emptyText =
+			tab->searchActive && !tab->searchQuery.empty() && !tab->searching ? L"No results" :
+			!tab->filterText.empty() ? L"No matches" :
+			L"Folder is empty";
+		d2d.DrawLabel({P.listViewport.x, P.listViewport.y + P.listViewport.h * 0.3f, P.listViewport.w, 30.f},
+			emptyText, 13.f, Gnome::kFgMuted, 0.8f, TextAlign::Center, FontWeight::Medium);
 	}
 	else
 	{
-		const float viewportH = (std::max)(0.f, L.listViewport.h - 16.f);
+		const float viewportH = (std::max)(0.f, P.listViewport.h - 16.f);
 		const VisibleRowRange range = ComputeVisibleRowRange(tab->scrollDip, viewportH, kFilesRowH, tab->view.size());
-		auto clip = d2d.PushClip(L.listViewport);
+		auto clip = d2d.PushClip(P.listViewport);
 
 		// Clock fixture: converted once per frame, not per row.
 		SYSTEMTIME nowLocal{};
 		GetLocalTime(&nowLocal);
 
+		// Inactive panes dim their row accents a notch so the active pane is
+		// the only saturated one (GNOME Files split-view language).
+		const float paneDim = paneFocused ? 1.f : 0.72f;
+
 		for (size_t i = range.begin; i < range.end; ++i)
 		{
 			const auto& entry = tab->view[i];
-			const Rect row = RowRectAt(L, i, tab->scrollDip);
+			const Rect row = RowRectAtPane(P, i, tab->scrollDip);
 			// M2: mask-aware multi-selection; the keyboard focus row reads
 			// exactly like the other selected rows (GNOME Files behaviour).
 			const bool selected = IsRowSelected(*tab, static_cast<int>(i));
 			const bool cutDim = IsCutDimmed(s, entry.fullPath);
-			const bool hovered = ui.input.IsHovered(row) && ui.input.mouseY >= L.listViewport.y;
+			const bool hovered = ui.input.IsHovered(row) && ui.input.mouseY >= P.listViewport.y;
 
 			if (selected)
 			{
-				d2d.FillRoundRect(row, 10.f, Gnome::kAccent, 0.22f);
-				d2d.DrawRoundRect(row.Inset(0.5f), 9.5f, Gnome::kAccent, 0.48f, 1.f);
+				d2d.FillRoundRect(row, 10.f, Gnome::kAccent, 0.22f * paneDim);
+				d2d.DrawRoundRect(row.Inset(0.5f), 9.5f, Gnome::kAccent, 0.48f * paneDim, 1.f);
 			}
 			else
 			{
-				const float overlay = OverlayAlpha(ui, AnimId::Make("files.row", static_cast<int>(i)),
+				// The anim id mixes the pane in: both panes may show row i
+				// simultaneously in split mode and tweens must never share.
+				const float overlay = OverlayAlpha(ui,
+					AnimId::Make("files.row", paneIndex * 4096 + static_cast<int>(i)),
 					hovered, ui.input.IsPressed(row), 0.06f, 0.10f);
 				if (overlay > 0.003f)
 					d2d.FillRoundRect(row, 10.f, 0xFFFFFF, overlay);
@@ -1272,17 +1387,40 @@ static void PaintFileList(UiContext& ui, const FrameGeometry& g, FilesAppState& 
 
 			// Cut sources fade to half alpha until the paste lands or the
 			// clipboard changes underneath them.
-			const float rowAlpha = cutDim ? 0.5f : 1.f;
+			const float rowAlpha = (cutDim ? 0.5f : 1.f) * paneDim;
 			const unsigned nameRgb = selected ? Gnome::kFg : 0xF2F2F5;
 			const unsigned metaRgb = selected ? 0xD8E6F8 : 0x9A9996;
 
 			// Icon + name.
 			const Rect iconRect{row.x + kFilesRowInnerPad, row.CenterY() - 8.f, 16.f, 16.f};
 			d2d.DrawFileIcon(iconRect, entry.fullPath, entry.isDirectory, rowAlpha);
-			const float nameRight = L.colSize.x - 12.f;
+			const float nameRight = P.colSize.x - 12.f;
 			Rect nameRect{row.x + kFilesRowNameX, row.y, (std::max)(0.f, nameRight - row.x - kFilesRowNameX), row.h};
 			d2d.DrawLabel(nameRect, entry.name, 13.5f, nameRgb, rowAlpha, TextAlign::Left,
 				selected ? FontWeight::SemiBold : FontWeight::Regular);
+
+			// M3 search results: the relative subpath rides after the name
+			// as muted small text — it is the ONLY way two same-named hits
+			// in different folders stay distinguishable.
+			if (tab->searchActive && !tab->searchRoot.empty())
+			{
+				const std::wstring rel = RelativeSubpathDisplay(tab->searchRoot, entry.fullPath);
+				if (!rel.empty())
+				{
+					const size_t sep = rel.find_last_of(L'\\');
+					const std::wstring dirPart = sep == std::wstring::npos ? std::wstring{} : rel.substr(0, sep);
+					if (!dirPart.empty())
+					{
+						const float nameW = d2d.MeasureTextWidth(entry.name, 13.5f,
+							selected ? FontWeight::SemiBold : FontWeight::Regular);
+						const Rect relRect{row.x + kFilesRowNameX + nameW + 8.f, row.y,
+							(std::max)(0.f, nameRect.w - nameW - 12.f), row.h};
+						if (relRect.w > 24.f)
+							d2d.DrawLabel(relRect, dirPart, 11.5f, 0x8A8A92, rowAlpha * 0.85f,
+								TextAlign::Left, FontWeight::Regular);
+					}
+				}
+			}
 
 			// Size: folders show their item count, files the human size.
 			std::wstring sizeText;
@@ -1290,28 +1428,63 @@ static void PaintFileList(UiContext& ui, const FrameGeometry& g, FilesAppState& 
 				sizeText = L"—";
 			else
 				sizeText = FormatFileSize(entry.size);
-			d2d.DrawLabel({L.colSize.x, row.y, L.colSize.w, row.h}, sizeText, 12.f, metaRgb, rowAlpha,
+			d2d.DrawLabel({P.colSize.x, row.y, P.colSize.w, row.h}, sizeText, 12.f, metaRgb, rowAlpha,
 				TextAlign::Right, FontWeight::Regular);
 
-			// Modified.
-			FILETIME localFt{};
-			SYSTEMTIME stampLocal{};
-			std::wstring modified;
-			if (FileTimeToLocalFileTime(&entry.mtimeUtc, &localFt) &&
-				FileTimeToSystemTime(&localFt, &stampLocal))
-				modified = FormatModifiedTime(stampLocal, nowLocal);
-			d2d.DrawLabel({L.colModified.x, row.y, L.colModified.w, row.h}, modified, 12.f, metaRgb, rowAlpha,
-				TextAlign::Right, FontWeight::Regular);
+			// Modified (collapses with the column in narrow panes).
+			if (P.showModifiedCol && P.colModified.w > 10.f)
+			{
+				FILETIME localFt{};
+				SYSTEMTIME stampLocal{};
+				std::wstring modified;
+				if (FileTimeToLocalFileTime(&entry.mtimeUtc, &localFt) &&
+					FileTimeToSystemTime(&localFt, &stampLocal))
+					modified = FormatModifiedTime(stampLocal, nowLocal);
+				d2d.DrawLabel({P.colModified.x, row.y, P.colModified.w, row.h}, modified, 12.f, metaRgb, rowAlpha,
+					TextAlign::Right, FontWeight::Regular);
+			}
 		}
 
 		// Slim overlay scrollbar.
 		Rect thumb{};
 		float maxScroll = 0.f;
-		if (ComputeScrollbar(L, tab->scrollDip, tab->view.size(), thumb, maxScroll))
+		if (ComputeScrollbarPane(P, tab->scrollDip, tab->view.size(), thumb, maxScroll))
 		{
 			d2d.FillRoundRect(thumb, 2.f, 0xFFFFFF, 0.18f);
 		}
 	}
+}
+
+// Rebuilds the Quick Look device bitmap on the render thread when the data
+// changed or the device epoch rolled. Images upload straight from the
+// worker's BGRA buffer; SVGs rasterize through the shared in-memory SVG
+// pipeline at device pixels.
+static void RefreshQuickLookBitmap(FilesAppState& s)
+{
+	if (!s.quickLook.active || !s.quickLook.dataReady) return;
+	const PreviewData& data = s.quickLook.data;
+	if (data.kind != PreviewKind::Image && data.kind != PreviewKind::Svg) return;
+	if (s.quickLook.bitmap && s.quickLook.bitmapEpoch == s.d2d.epoch) return;
+
+	s.quickLook.bitmap.Reset();
+	if (data.kind == PreviewKind::Image)
+	{
+		if (!data.bgraPixels.empty() && data.pixelsW && data.pixelsH)
+			s.quickLook.bitmap = s.d2d.CreateBitmapFromMemory(
+				data.bgraPixels.data(), data.pixelsW, data.pixelsH);
+	}
+	else
+	{
+		// SVG: rasterize at the physical stage size so the preview is crisp
+		// even when maximized; viewBox dims feed the aspect fit.
+		const float maxW = 640.f * s.d2d.currentDpi / 96.f;
+		const float maxH = 420.f * s.d2d.currentDpi / 96.f;
+		float vbW = 0.f, vbH = 0.f;
+		s.quickLook.bitmap = RasterizeSvgMemory(
+			s.d2d.d2dFactory.Get(), s.d2d.renderTarget.Get(),
+			data.svgXml, maxW, maxH, vbW, vbH);
+	}
+	s.quickLook.bitmapEpoch = s.d2d.epoch;
 }
 
 // The whole frame. Pure painting — every hit rectangle comes from the same
@@ -1338,32 +1511,84 @@ static void RenderFilesContents(UiContext& ui, FilesAppState& s, bool zoomed)
 		d2d.FillRect(Rect{kFilesSidebarW - 0.5f, 0.f, 1.f, h}, 0xFFFFFF, 0.07f);
 
 	PaintHeaderChrome(ui, g, s, zoomed);
+
+	// The breadcrumb bar's slot mutates into the search field while the tab
+	// is searching — same rect, completely different surface.
+	TabState* activeTab = s.workspace.ActiveTab();
 	if (s.editingPath)
 		PaintPathEdit(ui, g, s);
+	else if (activeTab && activeTab->searchActive)
+		RenderSearchBar(ui, g.shell.breadcrumbBar, activeTab->searchQuery,
+			s.searchIme.preedit, activeTab->searching,
+			std::fmod(s.spinTime * 1.2f, 1.f), s.searchCaretTime);
 	else
 		PaintBreadcrumbs(ui, g);
-	PaintTabStrip(ui, g, s);
+
+	// Tab strips: the single top strip OR one per pane in split mode.
+	if (!s.workspace.splitEnabled)
+	{
+		PaintTabStripStrip(ui, g.shell.tabBar, g.tabs, s.workspace.panes[0], true);
+	}
+	else
+	{
+		for (int p = 0; p < g.shell.paneCount; ++p)
+		{
+			if (!g.shell.panes[p].showTabBar) continue;
+			PaintTabStripStrip(ui, g.shell.panes[p].tabBar, g.paneTabs[p],
+				s.workspace.panes[p], s.workspace.activePane == p);
+		}
+	}
+
 	PaintSidebar(ui, g, s);
-	PaintFileList(ui, g, s);
+
+	// Panes: header strips (split only) then each list.
+	for (int p = 0; p < g.shell.paneCount; ++p)
+	{
+		if (s.workspace.splitEnabled && g.shell.panes[p].paneHeader.h > 0.f)
+		{
+			const TabState* ptab = s.workspace.panes[p].Active();
+			RenderPaneHeader(ui, g.shell.panes[p].paneHeader,
+				ptab ? ptab->currentPath : std::wstring{},
+				s.workspace.activePane == p);
+		}
+		PaintPane(ui, g, s, p);
+	}
+
+	// The split divider itself: a hairline with a hover glow.
+	if (g.shell.splitEnabled && g.shell.splitterRect.w > 0.f)
+	{
+		const bool hov = ui.input.IsHovered(g.shell.splitterRect) || s.splitterDrag;
+		d2d.FillRect(Rect{g.shell.splitterRect.CenterX() - 0.5f, g.shell.splitterRect.y + 4.f,
+			1.f, (std::max)(0.f, g.shell.splitterRect.h - 8.f)}, 0xFFFFFF, hov ? 0.30f : 0.12f);
+	}
+
 	if (s.editingPath)
 		PaintCompletionDropdown(ui, g, s);
 
-	// --- M2 overlay stack, bottom to top: summary pill → rename editor →
-	// transfer popover → confirm card. Everything hit-tests in the same
-	// order inverted (topmost first).
-	if (const TabState* tab = s.tabs.Active())
+	// --- Overlay stack, bottom to top: filter capsule → summary pill →
+	// rename editor → transfer popover → Quick Look → confirm card.
+	// Everything hit-tests in the same order inverted (topmost first).
+	if (activeTab && !activeTab->filterText.empty() && g.filterPill.w > 0.f)
 	{
-		const int selected = SelectedRowCount(*tab);
+		RenderFilterPill(ui, g.filterPill, activeTab->filterText, s.filterIme.preedit,
+			true, s.filterCaretTime);
+	}
+
+	if (activeTab)
+	{
+		const int selected = SelectedRowCount(*activeTab);
 		if (selected >= 2 && g.multiSelectPill.w > 0.f)
-			RenderMultiSelectPill(ui, g.multiSelectPill, selected, SelectedTotalBytes(*tab));
+			RenderMultiSelectPill(ui, g.multiSelectPill, selected, SelectedTotalBytes(*activeTab));
 	}
 
 	if (s.renameState.active)
 	{
-		if (const TabState* tab = s.tabs.Active();
-			tab && s.renameState.rowIndex >= 0 && s.renameState.rowIndex < static_cast<int>(tab->view.size()))
+		if (const TabState* rtab = s.workspace.ActiveTab();
+			rtab && s.renameState.rowIndex >= 0 && s.renameState.rowIndex < static_cast<int>(rtab->view.size()))
 		{
-			const Rect rowRect = RowRectAt(g.shell, static_cast<size_t>(s.renameState.rowIndex), tab->scrollDip);
+			const int rp = s.workspace.splitEnabled ? s.workspace.activePane : 0;
+			const Rect rowRect = RowRectAtPane(g.shell.panes[rp],
+				static_cast<size_t>(s.renameState.rowIndex), rtab->scrollDip);
 			RenderInlineRenameBox(ui, rowRect, s.renameState, s.renameCaretTime);
 		}
 	}
@@ -1383,6 +1608,17 @@ static void RenderFilesContents(UiContext& ui, FilesAppState& s, bool zoomed)
 		ui.anim.TweenFloat(AnimId::Make("files.transferpop", 0), 0.f, 0.14f, ease::OutCubic);
 	}
 
+	// Quick Look: the 160ms ease-out tween drives appearT; the bitmap is
+	// (re)built lazily on this thread because D2D bitmaps are device-bound.
+	if (s.quickLook.active && g.quickLookGeom.card.w > 0.f)
+	{
+		RefreshQuickLookBitmap(s);
+		RenderQuickLookOverlay(ui, g.quickLookGeom, w, h,
+			s.quickLook.data, s.quickLook.bitmap.Get(),
+			s.quickLook.textScrollY, std::fmod(s.spinTime * 1.2f, 1.f),
+			s.quickLook.appearT);
+	}
+
 	if (s.confirmDialog.active)
 	{
 		const Rect card = ComputeConfirmCardRect(w, h);
@@ -1399,6 +1635,13 @@ static bool NeedsFramePump(const FilesAppState& s)
 	if (CurrentTransferAggregate(s).hasActive) return true;
 	if (s.renameState.active) return true;   // caret blink
 	if (s.transferPopoverOpen) return true;  // open tween + live rows
+	if (s.quickLook.active) return true;     // appear tween + loading spinner
+	if (const TabState* tab = const_cast<FilesAppState&>(s).workspace.ActiveTab())
+	{
+		if (tab && tab->searching) return true;      // search arc spinner
+		if (tab && !tab->filterText.empty()) return true;  // filter caret blink
+		if (tab && tab->searchActive) return true;   // search caret blink
+	}
 	return s.anim.HasActiveAnimations();
 }
 
@@ -1411,9 +1654,20 @@ static void RenderFilesFrame(HWND hwnd, bool zoomed)
 	if (state.renameState.active) state.renameCaretTime += dt;
 	if (CurrentTransferAggregate(state).hasActive) state.spinTime += dt;
 	{
-		TabState* tab = state.tabs.Active();
+		TabState* tab = state.workspace.ActiveTab();
 		state.loadingSpin = tab && tab->loading;
+		if (tab && tab->searching) state.spinTime += dt;
+		if (tab && !tab->filterText.empty()) state.filterCaretTime += dt;
+		if (tab && tab->searchActive) state.searchCaretTime += dt;
 	}
+	// Quick Look appear tween: 160ms ease-out, driven by wall-clock dt
+	// (single-owner rule — the render loop owns this float exclusively).
+	if (state.quickLook.active && state.quickLook.appearT < 1.f)
+	{
+		state.quickLook.appearT = (std::min)(1.f, state.quickLook.appearT + dt / 0.16f);
+		if (state.quickLook.appearT >= 1.f) state.quickLook.appearT = 1.f;
+	}
+	if (state.quickLook.active) state.spinTime += dt;
 
 	if (state.d2d.BeginFrame(hwnd))
 	{
@@ -1455,25 +1709,30 @@ static void RequestLoad(HWND hwnd, TabState& tab)
 static void NavigateTo(HWND hwnd, std::wstring path)
 {
 	if (path.empty()) return;
-	TabState* tab = g_AppState->tabs.Active();
+	TabState* tab = g_AppState->workspace.ActiveTab();
 	if (!tab) return;
-	g_AppState->tabs.Navigate(std::move(path));
+	g_AppState->workspace.ActiveTabs().Navigate(std::move(path));
 	SetWindowTextW(hwnd, (TabTitleForPath(tab->currentPath) + L" — Underway Files").c_str());
-	RequestLoad(hwnd, *g_AppState->tabs.Active());
+	RequestLoad(hwnd, *g_AppState->workspace.ActiveTab());
 }
 
 static void RefreshActive(HWND hwnd)
 {
-	TabState* tab = g_AppState->tabs.Active();
+	TabState* tab = g_AppState->workspace.ActiveTab();
 	if (!tab) return;
 	tab->generation++;
 	RequestLoad(hwnd, *tab);
 }
 
-static void SwitchTabTo(HWND hwnd, int index)
+// Switches a pane's active tab. pane < 0 means the workspace-active pane;
+// clicking inside an inactive pane passes that pane explicitly.
+static void SwitchTabTo(HWND hwnd, int index, int pane = -1)
 {
-	g_AppState->tabs.SwitchTo(index);
-	TabState* tab = g_AppState->tabs.Active();
+	auto& ws = g_AppState->workspace;
+	TabManager& mgr = ws.panes[pane < 0 ? ws.activePane : pane];
+	mgr.SwitchTo(index);
+	if (pane >= 0) ws.activePane = pane;
+	TabState* tab = g_AppState->workspace.ActiveTab();
 	if (!tab) return;
 	SetWindowTextW(hwnd, (TabTitleForPath(tab->currentPath) + L" — Underway Files").c_str());
 	// A tab that never loaded its contents gets its first enumeration now.
@@ -1485,16 +1744,164 @@ static void SwitchTabTo(HWND hwnd, int index)
 	InvalidateRect(hwnd, nullptr, FALSE);
 }
 
-static void CloseTabAt(HWND hwnd, int index)
+// Closes a tab inside a pane. A split pane that runs out of tabs collapses
+// the split instead of dying (PaneWorkspace::CloseTabIn does the merge) —
+// only a single-pane window closing its last tab actually dies.
+static void CloseTabAt(HWND hwnd, int index, int pane = -1)
 {
-	if (g_AppState->tabs.CloseTab(index))
+	auto& ws = g_AppState->workspace;
+	const int p = pane < 0 ? (ws.splitEnabled ? ws.activePane : 0) : pane;
+	if (ws.CloseTabIn(p, index))
 	{
 		DestroyWindow(hwnd);
 		return;
 	}
-	TabState* tab = g_AppState->tabs.Active();
+	TabState* tab = ws.ActiveTab();
 	if (tab)
 		SetWindowTextW(hwnd, (TabTitleForPath(tab->currentPath) + L" — Underway Files").c_str());
+	InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// M3: opens a new tab in the active pane cloning the source tab's path AND
+// view mode (search/filter state rides along — Ctrl+T is "duplicate").
+static void DuplicateActiveTabNew(HWND hwnd)
+{
+	auto& s = *g_AppState;
+	auto& ws = s.workspace;
+	TabState* src = ws.ActiveTab();
+	if (!src) return;
+	ws.NewTabIn(ws.activePane, src->currentPath);
+	if (TabState* dst = ws.ActiveTab())
+	{
+		// Hidden visibility is app-level, not per-tab — the clone inherits
+		// the per-tab view state only.
+		dst->filterText    = src->filterText;
+		dst->searchActive  = src->searchActive;
+		dst->searchQuery   = src->searchQuery;
+		dst->searchResults = src->searchResults;
+		dst->searching = false;
+		dst->sort          = src->sort;
+		RebuildView(*dst, s.showHidden);
+	}
+	SwitchTabTo(hwnd, ws.ActiveTabs().activeIndex);
+}
+
+// --- M3: recursive search lifecycle -----------------------------------------
+//
+// The search root is snapshotted at entry so navigation DURING a search
+// never re-roots the query — searching is a view mode of the tab, not of
+// the current directory. Search results never extend the back history.
+
+static void EnterSearchMode(HWND hwnd)
+{
+	auto& s = *g_AppState;
+	TabState* tab = s.workspace.ActiveTab();
+	if (!tab) return;
+	LeavePathEdit(hwnd);
+	if (!tab->searchActive)
+	{
+		tab->searchActive  = true;
+		tab->searchRoot = tab->currentPath;
+		tab->searchQuery.clear();
+		tab->searchResults.clear();
+		tab->searching = false;
+	}
+	// Search mode and the type-to-filter capsule are mutually exclusive
+	// text surfaces: entering one abandons the other.
+	tab->filterText.clear();
+	s.filterIme.ClearPreedit();
+	s.searchIme.ClearPreedit();
+	s.searchCaretTime = 0.f;
+	InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+static void ExitSearchMode(HWND hwnd)
+{
+	auto& s = *g_AppState;
+	TabState* tab = s.workspace.ActiveTab();
+	if (!tab || !tab->searchActive) return;
+	tab->searchActive = false;
+	tab->searching = false;
+	tab->searchResults.clear();
+	++tab->searchGen;   // in-flight batches die against the generation fence
+	s.searchIme.ClearPreedit();
+	RebuildView(*tab, s.showHidden);
+	InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// (Re)launches the recursive scan for the tab's current query. Called on
+// every keystroke; the worker-side generation fence and debounce absorb the
+// storm. An empty query shows the unfiltered full recursive listing.
+static void LaunchSearchQuery(HWND hwnd, TabState& tab)
+{
+	auto& s = *g_AppState;
+	++tab.searchGen;
+	if (tab.searchQuery.empty())
+	{
+		tab.searching = false;
+		tab.searchResults.clear();
+		RebuildView(tab, s.showHidden);
+		InvalidateRect(hwnd, nullptr, FALSE);
+		return;
+	}
+	tab.searching = true;
+	s.searchWorker.Request(hwnd, tab.id, tab.searchGen, tab.searchRoot, tab.searchQuery, s.showHidden);
+	RebuildView(tab, s.showHidden);
+	InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// --- M3: Quick Look lifecycle -------------------------------------------------
+
+static void QuickLookShowRow(HWND hwnd, int rowIndex);
+
+static void OpenQuickLook(HWND hwnd)
+{
+	auto& s = *g_AppState;
+	TabState* tab = s.workspace.ActiveTab();
+	if (!tab || tab->selectedIndex < 0 ||
+		tab->selectedIndex >= static_cast<int>(tab->view.size()))
+		return;
+	s.quickLook.active   = true;
+	s.quickLook.appearT  = 0.f;
+	s.quickLook.rowIndex = -1;   // forces the request in ShowRow
+	QuickLookShowRow(hwnd, tab->selectedIndex);
+	InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+static void CloseQuickLook(HWND hwnd)
+{
+	auto& s = *g_AppState;
+	if (!s.quickLook.active) return;
+	s.quickLook.active = false;
+	s.quickLook.bitmap.Reset();
+	InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// Points Quick Look at a row of the active tab and issues the preview
+// request when the target actually changed. Arrow-key cycling lands here.
+static void QuickLookShowRow(HWND hwnd, int rowIndex)
+{
+	auto& s = *g_AppState;
+	TabState* tab = s.workspace.ActiveTab();
+	if (!tab || rowIndex < 0 || rowIndex >= static_cast<int>(tab->view.size())) return;
+	if (s.quickLook.rowIndex == rowIndex) return;
+	s.quickLook.rowIndex = rowIndex;
+	SelectSingleRow(*tab, rowIndex);
+	const FileEntry& entry = tab->view[static_cast<size_t>(rowIndex)];
+	++s.quickLook.generation;
+	s.quickLook.textScrollY = 0.f;
+	s.quickLook.bitmap.Reset();
+	// Instant placeholder: name/size/mtime are free; the heavy content
+	// (pixels, lines, child counts) streams in through the worker.
+	PreviewData placeholder{};
+	placeholder.kind     = PreviewKind::Loading;
+	placeholder.fileName = entry.name;
+	placeholder.fullPath = entry.fullPath;
+	placeholder.fileSize = entry.size;
+	placeholder.mtimeUtc = entry.mtimeUtc;
+	s.quickLook.data      = placeholder;
+	s.quickLook.dataReady = false;
+	s.previewLoader.Request(hwnd, s.quickLook.generation, entry);
 	InvalidateRect(hwnd, nullptr, FALSE);
 }
 
@@ -1506,8 +1913,9 @@ static void OpenEntry(HWND hwnd, const FileEntry& entry, bool newTab)
 	{
 		if (newTab)
 		{
-			g_AppState->tabs.NewTab(entry.fullPath);
-			SwitchTabTo(hwnd, g_AppState->tabs.activeIndex);
+			auto& ws = g_AppState->workspace;
+			ws.NewTabIn(ws.activePane, entry.fullPath);
+			SwitchTabTo(hwnd, ws.ActiveTabs().activeIndex);
 		}
 		else
 		{
@@ -1518,6 +1926,30 @@ static void OpenEntry(HWND hwnd, const FileEntry& entry, bool newTab)
 	{
 		LaunchFileOrFolderOnDesktop(entry.fullPath, false);
 	}
+}
+
+// Ctrl+D or the split chrome button: toggles the dual-pane workspace.
+// PaneWorkspace::ToggleSplit owns the merge/clone semantics — enabling
+// clones the active tab's location into the fresh right pane (true return
+// = that clone needs its first enumeration), disabling keeps whichever
+// pane was active.
+static void ToggleSplitPane(HWND hwnd)
+{
+	auto& s = *g_AppState;
+	auto& ws = s.workspace;
+	const bool freshRightTab = ws.ToggleSplit();
+	if (freshRightTab)
+	{
+		// NewTab only creates the shell of a tab — loads flow through
+		// RequestLoad, and the right pane's clone has never enumerated.
+		if (TabState* right = ws.panes[1].Active(); right && !right->currentPath.empty())
+		{
+			right->generation++;
+			RequestLoad(hwnd, *right);
+		}
+	}
+	if (!ws.splitEnabled) s.splitterDrag = false;
+	InvalidateRect(hwnd, nullptr, FALSE);
 }
 
 // --- path editing -----------------------------------------------------------------
@@ -1535,7 +1967,7 @@ static void UpdateCompletions(HWND hwnd)
 static void EnterPathEdit(HWND hwnd)
 {
 	auto& s = *g_AppState;
-	TabState* tab = s.tabs.Active();
+	TabState* tab = s.workspace.ActiveTab();
 	s.editingPath = true;
 	s.editText    = tab ? tab->currentPath : std::wstring{};
 	s.editCaret   = s.editText.size();
@@ -1580,6 +2012,35 @@ static void UpdateImeAnchorFiles(HWND hwnd)
 	s.ime.UpdateAnchor(hwnd, g.editBar, offset, 18.f);
 }
 
+// M3: IME anchors for the search field (breadcrumb bar slot) and the filter
+// capsule — both are end-caret surfaces, so the anchor sits right after the
+// committed text plus the preedit width.
+static void UpdateSearchImeAnchorFiles(HWND hwnd)
+{
+	auto& s = *g_AppState;
+	TabState* tab = s.workspace.ActiveTab();
+	if (!tab) return;
+	const FrameGeometry g = ComputeFrameGeometry(s, s.frameW, s.frameH);
+	constexpr float kFont = 12.5f;
+	float offset = 32.f + s.d2d.MeasureTextWidth(tab->searchQuery, kFont);
+	if (!s.searchIme.preedit.empty())
+		offset += s.d2d.MeasureTextWidth(s.searchIme.preedit, kFont);
+	s.searchIme.UpdateAnchor(hwnd, g.shell.breadcrumbBar, offset, 18.f);
+}
+
+static void UpdateFilterImeAnchorFiles(HWND hwnd)
+{
+	auto& s = *g_AppState;
+	TabState* tab = s.workspace.ActiveTab();
+	if (!tab || tab->filterText.empty()) return;
+	const FrameGeometry g = ComputeFrameGeometry(s, s.frameW, s.frameH);
+	constexpr float kFont = 13.f;
+	float offset = 34.f + s.d2d.MeasureTextWidth(tab->filterText, kFont);
+	if (!s.filterIme.preedit.empty())
+		offset += s.d2d.MeasureTextWidth(s.filterIme.preedit, kFont);
+	s.filterIme.UpdateAnchor(hwnd, g.filterPill, offset, 18.f);
+}
+
 // --- context menu --------------------------------------------------------------------
 
 static std::vector<PopupMenuItem> ToPopupItems(const std::vector<FilesMenuItem>& src)
@@ -1599,11 +2060,16 @@ static void ShowFilesMenu(HWND hwnd, FilesMenuTarget target, int rowIndex, int b
 	// Paste only exists when the clipboard actually carries files (the
 	// zero-disabled-placeholders red line); multi-select rows collapse into
 	// the bulk-action menu.
+	TabState* tab = s.workspace.ActiveTab();
 	int selectedCount = 0;
-	if (const TabState* tab = s.tabs.Active())
+	if (tab)
 		selectedCount = SelectedRowCount(*tab);
+	// Search-result rows earn the "Open Containing Folder" escape hatch —
+	// only meaningful while the tab is actually in search mode.
+	const bool inSearch = tab && tab->searchActive &&
+		(target == FilesMenuTarget::FolderRow || target == FilesMenuTarget::FileRow);
 	const auto items = BuildFilesContextMenuItems(target, bookmarked, s.showHidden,
-		ClipboardHasFiles(), selectedCount);
+		ClipboardHasFiles(), selectedCount, inSearch);
 	if (items.empty()) return;
 
 	s.menuTarget      = target;
@@ -1617,7 +2083,7 @@ static void ShowFilesMenu(HWND hwnd, FilesMenuTarget target, int rowIndex, int b
 static void DispatchMenuAction(HWND hwnd, int id)
 {
 	auto& s = *g_AppState;
-	TabState* tab = s.tabs.Active();
+	TabState* tab = s.workspace.ActiveTab();
 
 	const FileEntry* rowEntry = nullptr;
 	if (tab && s.menuRowIndex >= 0 && s.menuRowIndex < static_cast<int>(tab->view.size()))
@@ -1638,8 +2104,8 @@ static void DispatchMenuAction(HWND hwnd, int id)
 		case kFilesOpenNewTab:
 			if (!s.menuTargetPath.empty())
 			{
-				s.tabs.NewTab(s.menuTargetPath);
-				SwitchTabTo(hwnd, s.tabs.activeIndex);
+				s.workspace.NewTabIn(s.workspace.activePane, s.menuTargetPath);
+				SwitchTabTo(hwnd, s.workspace.ActiveTabs().activeIndex);
 			}
 			else if (rowEntry && rowEntry->isDirectory)
 			{
@@ -1704,12 +2170,29 @@ static void DispatchMenuAction(HWND hwnd, int id)
 			break;
 		case kFilesToggleHidden:
 			s.showHidden = !s.showHidden;
-			for (auto& t : s.tabs.tabs)
+			for (auto& mgr : s.workspace.panes)
+				for (auto& t : mgr.tabs)
+				{
+					RebuildView(t, s.showHidden);
+					t.scrollDip = 0.f;
+				}
+			break;
+		case kFilesRevealInFolder:
+		{
+			// Reveal-in-folder: exit the search view, navigate at the parent
+			// and arm the pending select so the loaded row lights up.
+			std::wstring target = s.menuTargetPath;
+			if (target.empty() && rowEntry) target = rowEntry->fullPath;
+			if (!target.empty())
 			{
-				RebuildView(t, s.showHidden);
-				t.scrollDip = 0.f;
+				if (tab && tab->searchActive) ExitSearchMode(hwnd);
+				s.pendingSelectPath = target;
+				const std::wstring parent = ParentDirectoryPath(target);
+				if (!parent.empty())
+					NavigateTo(hwnd, parent);
 			}
 			break;
+		}
 	}
 	InvalidateRect(hwnd, nullptr, FALSE);
 }
@@ -1726,9 +2209,14 @@ struct FilesHit
 		// per-task actions, the rename editor swallows its own rect.
 		TransferButton, TransferPopoverBody, TransferPause, TransferCancel,
 		TransferSkip, TransferReplace, TransferKeepBoth, TransferApplyAll, TransferDismiss,
-		ConfirmYes, ConfirmNo, RenameEditor
+		ConfirmYes, ConfirmNo, RenameEditor,
+		// M3: search field clear button, filter capsule clear, the pane
+		// divider drag strip and the Quick Look overlay's pieces.
+		SearchBarClear, FilterClear, Splitter,
+		QuickLookBody, QuickLookOpenExternal, QuickLookClose, QuickLookPrev, QuickLookNext
 	} kind{Kind::None};
 	int      index{-1};        // row/tab/bookmark/crumb index
+	int      paneIndex{0};     // which pane owns a tab/row/scrollbar hit
 	uint64_t popoverTaskId{0}; // transfer-popover row actions address tasks by id
 	size_t   bookmarkOrdinal{0};
 };
@@ -1760,6 +2248,7 @@ static FilesHit HitTestFilesUi(FilesAppState& s, const FrameGeometry& g, float x
 {
 	FilesHit hit{};
 	const FilesShellLayout& L = g.shell;
+	const TabState* activeTab = s.workspace.ActiveTab();
 
 	// The confirm card is modal: while it is up only its buttons exist.
 	if (s.confirmDialog.active)
@@ -1771,6 +2260,36 @@ static FilesHit HitTestFilesUi(FilesAppState& s, const FrameGeometry& g, float x
 			default: break;
 		}
 		return hit;
+	}
+
+	// Quick Look floats right under the confirm card: clicks inside belong
+	// to the overlay (the open-externally corner is the one actionable
+	// piece); clicks outside pass through and DISMISS it in the up handler.
+	if (s.quickLook.active && g.quickLookGeom.card.w > 0.f)
+	{
+		switch (HitTestQuickLook(g.quickLookGeom, x, y))
+		{
+			case QuickLookHit::OpenBtn:
+				hit.kind = FilesHit::Kind::QuickLookOpenExternal;
+				return hit;
+			case QuickLookHit::CloseBtn:
+				hit.kind = FilesHit::Kind::QuickLookClose;
+				return hit;
+			case QuickLookHit::PrevBtn:
+				hit.kind = FilesHit::Kind::QuickLookPrev;
+				return hit;
+			case QuickLookHit::NextBtn:
+				hit.kind = FilesHit::Kind::QuickLookNext;
+				return hit;
+			case QuickLookHit::Stage:
+			case QuickLookHit::Card:
+				hit.kind = FilesHit::Kind::QuickLookBody;
+				return hit;
+			default:
+				break;
+		}
+		// The backdrop: fall through to ordinary chrome hit-testing so the
+		// dismissal logic can see what was clicked.
 	}
 
 	// The transfer popover floats above the list: rows inside hit their own
@@ -1802,7 +2321,7 @@ static FilesHit HitTestFilesUi(FilesAppState& s, const FrameGeometry& g, float x
 	// The rename editor swallows clicks over the edited row.
 	if (s.renameState.active)
 	{
-		if (const TabState* rtab = s.tabs.Active();
+		if (const TabState* rtab = s.workspace.ActiveTab();
 			rtab && s.renameState.rowIndex >= 0 && s.renameState.rowIndex < static_cast<int>(rtab->view.size()))
 		{
 			const Rect rowRect = RowRectAt(L, static_cast<size_t>(s.renameState.rowIndex), rtab->scrollDip);
@@ -1826,9 +2345,23 @@ static FilesHit HitTestFilesUi(FilesAppState& s, const FrameGeometry& g, float x
 		}
 	}
 
-	// Breadcrumb / edit bar.
+	// Breadcrumb / edit bar / search field. The search clear button is the
+	// only interactive piece inside the search field itself.
 	if (!s.editingPath && L.breadcrumbBar.Contains(x, y))
 	{
+		if (activeTab && activeTab->searchActive)
+		{
+			if (!activeTab->searchQuery.empty() &&
+				ComputeSearchBarClearRect(L.breadcrumbBar).Contains(x, y))
+			{
+				hit.kind = FilesHit::Kind::SearchBarClear;
+				return hit;
+			}
+			// Clicking inside the search field itself is a no-op: keyboard
+			// focus already lives there — never fall into path edit.
+			hit.kind = FilesHit::Kind::None;
+			return hit;
+		}
 		const int seg = HitTestBreadcrumb(g, x, y);
 		if (seg >= 0)
 		{
@@ -1849,30 +2382,84 @@ static FilesHit HitTestFilesUi(FilesAppState& s, const FrameGeometry& g, float x
 		return hit;
 	}
 
-	// Tab strip.
-	if (L.showTabBar && L.tabBar.Contains(x, y))
+	// The split divider is a drag strip — it beats the pane contents but
+	// loses to the floating pills below (they overlap it never in practice).
+	if (L.splitEnabled && L.splitterRect.Contains(x, y))
 	{
-		for (size_t i = 0; i < g.tabs.closeRects.size(); ++i)
-		{
-			if (g.tabs.closeRects[i].Contains(x, y))
-			{
-				hit.kind = FilesHit::Kind::TabClose;
-				hit.index = static_cast<int>(i);
-				return hit;
-			}
-		}
-		for (size_t i = 0; i < g.tabs.tabRects.size(); ++i)
-		{
-			if (g.tabs.tabRects[i].Contains(x, y))
-			{
-				hit.kind = FilesHit::Kind::TabItem;
-				hit.index = static_cast<int>(i);
-				return hit;
-			}
-		}
-		if (g.tabs.plusRect.Contains(x, y))
-			hit.kind = FilesHit::Kind::TabPlus;
+		hit.kind = FilesHit::Kind::Splitter;
 		return hit;
+	}
+
+	// The floating filter capsule's clear button — the capsule itself is
+	// passive (typing already has focus).
+	if (activeTab && !activeTab->filterText.empty() && g.filterPill.w > 0.f &&
+		ComputeFilterPillClearRect(g.filterPill).Contains(x, y))
+	{
+		hit.kind = FilesHit::Kind::FilterClear;
+		hit.paneIndex = s.workspace.activePane;
+		return hit;
+	}
+
+	// Tab strip(s): the single top strip in single-pane mode, one strip per
+	// pane when split. The pane owns every tab action — clicking a tab in
+	// the OTHER pane also activates that pane.
+	if (!s.workspace.splitEnabled)
+	{
+		if (L.showTabBar && L.tabBar.Contains(x, y))
+		{
+			for (size_t i = 0; i < g.tabs.closeRects.size(); ++i)
+			{
+				if (g.tabs.closeRects[i].Contains(x, y))
+				{
+					hit.kind = FilesHit::Kind::TabClose;
+					hit.index = static_cast<int>(i);
+					return hit;
+				}
+			}
+			for (size_t i = 0; i < g.tabs.tabRects.size(); ++i)
+			{
+				if (g.tabs.tabRects[i].Contains(x, y))
+				{
+					hit.kind = FilesHit::Kind::TabItem;
+					hit.index = static_cast<int>(i);
+					return hit;
+				}
+			}
+			if (g.tabs.plusRect.Contains(x, y))
+				hit.kind = FilesHit::Kind::TabPlus;
+			return hit;
+		}
+	}
+	else
+	{
+		for (int p = 0; p < g.shell.paneCount; ++p)
+		{
+			const PaneLayout& P = g.shell.panes[p];
+			if (!P.showTabBar || !P.tabBar.Contains(x, y)) continue;
+			const FilesTabStripLayout& strip = g.paneTabs[p];
+			hit.paneIndex = p;
+			for (size_t i = 0; i < strip.closeRects.size(); ++i)
+			{
+				if (strip.closeRects[i].Contains(x, y))
+				{
+					hit.kind = FilesHit::Kind::TabClose;
+					hit.index = static_cast<int>(i);
+					return hit;
+				}
+			}
+			for (size_t i = 0; i < strip.tabRects.size(); ++i)
+			{
+				if (strip.tabRects[i].Contains(x, y))
+				{
+					hit.kind = FilesHit::Kind::TabItem;
+					hit.index = static_cast<int>(i);
+					return hit;
+				}
+			}
+			if (strip.plusRect.Contains(x, y))
+				hit.kind = FilesHit::Kind::TabPlus;
+			return hit;
+		}
 	}
 
 	// Sidebar rows.
@@ -1902,36 +2489,44 @@ static FilesHit HitTestFilesUi(FilesAppState& s, const FrameGeometry& g, float x
 		return hit;
 	}
 
-	// Column headers.
-	if (L.columnHeader.Contains(x, y))
+	// Pane contents: column headers, scrollbars and rows, walked per pane so
+	// a click in the inactive pane is still attributed correctly.
+	for (int p = 0; p < g.shell.paneCount; ++p)
 	{
-		hit.kind = FilesHit::Kind::ColumnHeader;
-		if (L.colSize.Contains(x, y)) hit.index = 1;
-		else if (L.colModified.Contains(x, y)) hit.index = 2;
-		else hit.index = 0;
-		return hit;
-	}
+		const PaneLayout& P = g.shell.panes[p];
+		TabState* ptab = s.workspace.panes[p].Active();
+		if (!ptab) continue;
 
-	// Scrollbar strip (drag handled separately through capture).
-	TabState* tab = s.tabs.Active();
-	if (tab && L.scrollbarTrack.Contains(x, y))
-	{
-		Rect thumb{};
-		float maxScroll = 0.f;
-		if (ComputeScrollbar(L, tab->scrollDip, tab->view.size(), thumb, maxScroll))
+		if (P.columnHeader.h > 0.f && P.columnHeader.Contains(x, y))
 		{
-			hit.kind = FilesHit::Kind::Scrollbar;
+			hit.kind = FilesHit::Kind::ColumnHeader;
+			hit.paneIndex = p;
+			if (P.colSize.Contains(x, y)) hit.index = 1;
+			else if (P.colModified.Contains(x, y)) hit.index = 2;
+			else hit.index = 0;
 			return hit;
 		}
-	}
 
-	// List rows / empty list area.
-	if (L.listViewport.Contains(x, y) && tab)
-	{
-		const int row = HitTestRow(L, x, y, tab->scrollDip, tab->view.size());
-		hit.kind = row >= 0 ? FilesHit::Kind::ListRow : FilesHit::Kind::ListEmpty;
-		hit.index = row;
-		return hit;
+		if (P.scrollbarTrack.Contains(x, y))
+		{
+			Rect thumb{};
+			float maxScroll = 0.f;
+			if (ComputeScrollbarPane(P, ptab->scrollDip, ptab->view.size(), thumb, maxScroll))
+			{
+				hit.kind = FilesHit::Kind::Scrollbar;
+				hit.paneIndex = p;
+				return hit;
+			}
+		}
+
+		if (P.listViewport.Contains(x, y))
+		{
+			const int row = HitTestRowPane(P, x, y, ptab->scrollDip, ptab->view.size());
+			hit.kind = row >= 0 ? FilesHit::Kind::ListRow : FilesHit::Kind::ListEmpty;
+			hit.index = row;
+			hit.paneIndex = p;
+			return hit;
+		}
 	}
 
 	return hit;
@@ -2055,10 +2650,41 @@ static bool HandleEditKey(HWND hwnd, WPARAM key)
 }
 
 // Navigation/list keys outside the path edit mode.
+// Focus-row movement shared by list mode, filter mode and Quick Look
+// cycling. Returns the new focus row index (clamped), or -1 when nothing
+// moved (empty view).
+static int MoveRowFocus(TabState& tab, WPARAM key, float viewportH)
+{
+	if (tab.view.empty()) return -1;
+	const int visibleRows = (std::max)(1, static_cast<int>(viewportH / kFilesRowH));
+	int next = tab.selectedIndex;
+	switch (key)
+	{
+		case VK_UP:    next = tab.selectedIndex <= 0 ? 0 : tab.selectedIndex - 1; break;
+		case VK_DOWN:  next = tab.selectedIndex < 0 ? 0 : tab.selectedIndex + 1; break;
+		case VK_PRIOR: next = tab.selectedIndex < 0 ? 0 : (std::max)(0, tab.selectedIndex - visibleRows); break;
+		case VK_NEXT:  next = tab.selectedIndex < 0 ? 0 : tab.selectedIndex + visibleRows; break;
+		case VK_HOME:  next = 0; break;
+		case VK_END:   next = static_cast<int>(tab.view.size()) - 1; break;
+		default: return -1;
+	}
+	return (std::clamp)(next, 0, static_cast<int>(tab.view.size()) - 1);
+}
+
+// Viewport height of the active pane's list area — the one geometry input
+// the keyboard paths need.
+static float ActivePaneViewportH(FilesAppState& s)
+{
+	const FrameGeometry g = ComputeFrameGeometry(s, s.frameW, s.frameH);
+	const int p = s.workspace.splitEnabled ? s.workspace.activePane : 0;
+	return (std::max)(0.f, g.shell.panes[p].listViewport.h - 16.f);
+}
+
+// Navigation/list keys outside every text-edit mode.
 static void HandleListKey(HWND hwnd, WPARAM key)
 {
 	auto& s = *g_AppState;
-	TabState* tab = s.tabs.Active();
+	TabState* tab = s.workspace.ActiveTab();
 	const bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
 	const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 
@@ -2078,30 +2704,34 @@ static void HandleListKey(HWND hwnd, WPARAM key)
 						LaunchFileOrFolderOnDesktop(tab->currentPath, true);
 					return;
 				}
-				if (tab)
-				{
-					s.tabs.NewTab(tab->currentPath);
-					SwitchTabTo(hwnd, s.tabs.activeIndex);
-				}
+				// Ctrl+T duplicates the active tab — path AND view mode.
+				DuplicateActiveTabNew(hwnd);
+				return;
+			case 'D':
+				ToggleSplitPane(hwnd);
+				return;
+			case 'F':
+				EnterSearchMode(hwnd);
 				return;
 			case 'W':
-				CloseTabAt(hwnd, s.tabs.activeIndex);
+				CloseTabAt(hwnd, s.workspace.ActiveTabs().activeIndex);
 				return;
 			case 'H':
 				s.showHidden = !s.showHidden;
-				for (auto& t : s.tabs.tabs)
-				{
-					RebuildView(t, s.showHidden);
-					t.scrollDip = 0.f;
-				}
+				for (auto& mgr : s.workspace.panes)
+					for (auto& t : mgr.tabs)
+					{
+						RebuildView(t, s.showHidden);
+						t.scrollDip = 0.f;
+					}
 				InvalidateRect(hwnd, nullptr, FALSE);
 				return;
 			case 'R':
 				RefreshActive(hwnd);
 				return;
 			case VK_TAB:
-				s.tabs.CycleTab(shift ? -1 : 1);
-				SwitchTabTo(hwnd, s.tabs.activeIndex);
+				s.workspace.ActiveTabs().CycleTab(shift ? -1 : 1);
+				SwitchTabTo(hwnd, s.workspace.ActiveTabs().activeIndex);
 				return;
 			case 'A':
 				if (tab) SelectAllRows(*tab);
@@ -2156,13 +2786,13 @@ static void HandleListKey(HWND hwnd, WPARAM key)
 	// Alt+Left / Alt+Right (the menu key arrives as part of the combo).
 	if ((GetKeyState(VK_MENU) & 0x8000) != 0)
 	{
-		if (key == VK_LEFT && s.tabs.GoBack())
+		if (key == VK_LEFT && s.workspace.ActiveTabs().GoBack())
 		{
 			SetWindowTextW(hwnd, (TabTitleForPath(tab->currentPath) + L" — Underway Files").c_str());
 			RequestLoad(hwnd, *tab);
 			return;
 		}
-		if (key == VK_RIGHT && s.tabs.GoForward())
+		if (key == VK_RIGHT && s.workspace.ActiveTabs().GoForward())
 		{
 			SetWindowTextW(hwnd, (TabTitleForPath(tab->currentPath) + L" — Underway Files").c_str());
 			RequestLoad(hwnd, *tab);
@@ -2177,21 +2807,9 @@ static void HandleListKey(HWND hwnd, WPARAM key)
 
 	// Selection movement.
 	if (tab->view.empty()) return;
-	const float viewportH = (std::max)(0.f, s.frameH - kFilesHeaderH -
-		(s.tabs.ShouldShowTabBar() ? kFilesTabBarH : 0.f) - kFilesColHeaderH - 16.f);
-	const int visibleRows = (std::max)(1, static_cast<int>(viewportH / kFilesRowH));
-	int next = tab->selectedIndex;
-	switch (key)
-	{
-		case VK_UP:    next = tab->selectedIndex <= 0 ? 0 : tab->selectedIndex - 1; break;
-		case VK_DOWN:  next = tab->selectedIndex < 0 ? 0 : tab->selectedIndex + 1; break;
-		case VK_PRIOR: next = tab->selectedIndex < 0 ? 0 : (std::max)(0, tab->selectedIndex - visibleRows); break;
-		case VK_NEXT:  next = tab->selectedIndex < 0 ? 0 : tab->selectedIndex + visibleRows; break;
-		case VK_HOME:  next = 0; break;
-		case VK_END:   next = static_cast<int>(tab->view.size()) - 1; break;
-		default: return;
-	}
-	next = (std::clamp)(next, 0, static_cast<int>(tab->view.size()) - 1);
+	const float viewportH = ActivePaneViewportH(s);
+	const int next = MoveRowFocus(*tab, key, viewportH);
+	if (next < 0) return;
 	if (shift)
 		SelectRangeTo(*tab, next);
 	else
@@ -2200,6 +2818,100 @@ static void HandleListKey(HWND hwnd, WPARAM key)
 	tab->scrollDip = ClampScrollOffset(tab->scrollDip, viewportH, kFilesRowH, tab->view.size());
 	s.input.mouseX = s.input.mouseY = -1.f;  // hover must not fight the keyboard
 	InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// M3 search-mode key handling. Typing arrives via WM_CHAR; this layer owns
+// control keys only. True = consumed.
+static bool HandleSearchKey(HWND hwnd, WPARAM key)
+{
+	auto& s = *g_AppState;
+	TabState* tab = s.workspace.ActiveTab();
+	if (!tab) return true;
+
+	switch (key)
+	{
+		case VK_ESCAPE:
+			ExitSearchMode(hwnd);
+			return true;
+		case VK_BACK:
+			if (!tab->searchQuery.empty())
+			{
+				tab->searchQuery.pop_back();
+				s.searchCaretTime = 0.f;
+				LaunchSearchQuery(hwnd, *tab);
+			}
+			return true;
+		case VK_RETURN:
+			if (tab->selectedIndex >= 0 && tab->selectedIndex < static_cast<int>(tab->view.size()))
+				OpenEntry(hwnd, tab->view[static_cast<size_t>(tab->selectedIndex)], false);
+			return true;
+		case VK_TAB:
+			// Focus hops to the file list: the arrow keys now move the
+			// selection AND Quick-Look-style browsing; re-entering the field
+			// is Ctrl+F or a click.
+			return true;
+	}
+
+	// Arrow navigation drives the row focus inside the result list.
+	if (key == VK_UP || key == VK_DOWN || key == VK_PRIOR || key == VK_NEXT ||
+		key == VK_HOME || key == VK_END)
+	{
+		const float viewportH = ActivePaneViewportH(s);
+		const int next = MoveRowFocus(*tab, key, viewportH);
+		if (next >= 0)
+		{
+			SelectSingleRow(*tab, next);
+			tab->scrollDip = EnsureRowVisibleScroll(tab->scrollDip, static_cast<size_t>(next), viewportH, kFilesRowH);
+			tab->scrollDip = ClampScrollOffset(tab->scrollDip, viewportH, kFilesRowH, tab->view.size());
+			s.input.mouseX = s.input.mouseY = -1.f;
+		}
+		InvalidateRect(hwnd, nullptr, FALSE);
+		return true;
+	}
+	return true;   // the search field swallows everything else (no leaks)
+}
+
+// M3 filter-mode keys: Backspace shrinks the filter (empty filter exits the
+// mode), arrows/browse keys still move the row focus. True = consumed.
+static bool HandleFilterKey(HWND hwnd, WPARAM key)
+{
+	auto& s = *g_AppState;
+	TabState* tab = s.workspace.ActiveTab();
+	if (!tab) return true;
+
+	switch (key)
+	{
+		case VK_BACK:
+			if (!tab->filterText.empty())
+			{
+				tab->filterText.pop_back();
+				s.filterCaretTime = 0.f;
+				RebuildView(*tab, s.showHidden);
+				InvalidateRect(hwnd, nullptr, FALSE);
+			}
+			return true;
+		case VK_RETURN:
+			if (tab->selectedIndex >= 0 && tab->selectedIndex < static_cast<int>(tab->view.size()))
+				OpenEntry(hwnd, tab->view[static_cast<size_t>(tab->selectedIndex)], false);
+			return true;
+	}
+
+	if (key == VK_UP || key == VK_DOWN || key == VK_PRIOR || key == VK_NEXT ||
+		key == VK_HOME || key == VK_END)
+	{
+		const float viewportH = ActivePaneViewportH(s);
+		const int next = MoveRowFocus(*tab, key, viewportH);
+		if (next >= 0)
+		{
+			SelectSingleRow(*tab, next);
+			tab->scrollDip = EnsureRowVisibleScroll(tab->scrollDip, static_cast<size_t>(next), viewportH, kFilesRowH);
+			tab->scrollDip = ClampScrollOffset(tab->scrollDip, viewportH, kFilesRowH, tab->view.size());
+			s.input.mouseX = s.input.mouseY = -1.f;
+		}
+		InvalidateRect(hwnd, nullptr, FALSE);
+		return true;
+	}
+	return false;   // F2/Del/… pass through to the ordinary list keys
 }
 
 // Forward for the message loop (defined with the paint path below).
@@ -2215,7 +2927,7 @@ static FilesShellLayout CurrentLayout(HWND hwnd)
 		static_cast<float>(rc.right - rc.left) * scale,
 		static_cast<float>(rc.bottom - rc.top) * scale,
 		g_AppState ? g_AppState->sidebarVisible : true,
-		g_AppState ? g_AppState->tabs.ShouldShowTabBar() : false,
+		g_AppState ? g_AppState->workspace.ActiveTabs().ShouldShowTabBar() : false,
 		g_AppState ? CurrentTransferAggregate(*g_AppState).hasAny : false);
 }
 
@@ -2319,9 +3031,13 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 
 			// First tab: positional path or home, then the initial enumeration.
 			const std::wstring initial = g_pendingInitialPath.empty() ? state->homePath : g_pendingInitialPath;
-			state->tabs.NewTab(initial.empty() ? std::wstring(L"C:\\") : initial);
+			state->workspace.NewTabIn(0, initial.empty() ? std::wstring(L"C:\\") : initial);
 			SetWindowTextW(hwnd, (TabTitleForPath(initial) + L" — Underway Files").c_str());
-			RequestLoad(hwnd, *state->tabs.Active());
+			RequestLoad(hwnd, *state->workspace.ActiveTab());
+			// M3: recursive search & preview workers start with the window;
+			// both are generation-fenced so teardown order never matters.
+			state->searchWorker.Start(hwnd);
+			state->previewLoader.Start(hwnd);
 			return 0;
 		}
 
@@ -2363,25 +3079,31 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 			if (!g_AppState) return 0;
 			const int tabId = static_cast<int>(wParam);
 			const uint64_t generation = static_cast<uint64_t>(lParam);
-			for (auto& tab : g_AppState->tabs.tabs)
+			for (auto& mgr : g_AppState->workspace.panes)
 			{
-				if (tab.id != tabId) continue;
-				std::vector<FileEntry> entries;
-				std::wstring error;
-				if (!g_AppState->loader.TakeCompleted(tabId, generation, entries, error))
-					break;  // stale completion — a newer navigation owns this tab
-				tab.entries = std::move(entries);
-				tab.errorText = std::move(error);
-				tab.loading = false;
-				RebuildView(tab, g_AppState->showHidden);
-				tab.scrollDip = 0.f;
-				break;
+				bool found = false;
+				for (auto& tab : mgr.tabs)
+				{
+					if (tab.id != tabId) continue;
+					std::vector<FileEntry> entries;
+					std::wstring error;
+					if (!g_AppState->loader.TakeCompleted(tabId, generation, entries, error))
+						break;  // stale completion — a newer navigation owns this tab
+					tab.entries = std::move(entries);
+					tab.errorText = std::move(error);
+					tab.loading = false;
+					RebuildView(tab, g_AppState->showHidden);
+					tab.scrollDip = 0.f;
+					found = true;
+					break;
+				}
+				if (found) break;
 			}
 			// Ctrl+Shift+N handoff: the folder just landed — drop straight into
 			// renaming it on whichever row carries the pending path.
 			if (!g_AppState->pendingRenamePath.empty())
 			{
-				TabState* active = g_AppState->tabs.Active();
+				TabState* active = g_AppState->workspace.ActiveTab();
 				if (active)
 					for (size_t i = 0; i < active->view.size(); ++i)
 						if (active->view[i].fullPath == g_AppState->pendingRenamePath)
@@ -2389,6 +3111,21 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 							SelectSingleRow(*active, static_cast<int>(i));
 							g_AppState->pendingRenamePath.clear();
 							EnterRename(hwnd, static_cast<int>(i));
+							break;
+						}
+			}
+			// M3 Open Containing Folder handoff: select the revealed row.
+			if (!g_AppState->pendingSelectPath.empty())
+			{
+				TabState* active = g_AppState->workspace.ActiveTab();
+				if (active)
+					for (size_t i = 0; i < active->view.size(); ++i)
+						if (active->view[i].fullPath == g_AppState->pendingSelectPath)
+						{
+							SelectSingleRow(*active, static_cast<int>(i));
+							g_AppState->pendingSelectPath.clear();
+							const float vpH = (std::max)(0.f, g_AppState->frameH - kFilesHeaderH - kFilesColHeaderH - 16.f);
+							active->scrollDip = EnsureRowVisibleScroll(active->scrollDip, i, vpH, kFilesRowH);
 							break;
 						}
 			}
@@ -2411,26 +3148,46 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 					g_AppState->trackingMouse = true;
 				}
 
-				// Scrollbar drag in flight.
-				if (g_AppState->scrollbarDrag)
+							// Splitter drag in flight: the ratio follows the cursor inside the
+			// content band; the layout clamps both panes to their minimums.
+			if (g_AppState->splitterDrag)
+			{
+				const FilesShellLayout L = CurrentLayout(hwnd);
+				const float usableW = (std::max)(1.f, L.mainBody.w);
+				float ratio = g_AppState->splitterDragStartRatio +
+					(x - g_AppState->splitterDragStartX) / usableW;
+				ratio = (std::clamp)(ratio, kFilesMinSplitRatio, kFilesMaxSplitRatio);
+				if (ratio != g_AppState->workspace.splitRatio)
 				{
-					TabState* tab = g_AppState->tabs.Active();
-					if (tab)
-					{
-						const FilesShellLayout L = CurrentLayout(hwnd);
-						Rect thumb{};
-						float maxScroll = 0.f;
-						ComputeScrollbar(L, tab->scrollDip, tab->view.size(), thumb, maxScroll);
-						const float trackH = L.scrollbarTrack.h - 16.f;
-						const float viewportRows = (std::max)(0.f, L.listViewport.h - 16.f);
-						const float contentH = kFilesRowH * static_cast<float>(tab->view.size());
-						const float thumbH = (std::max)(28.f, trackH * viewportRows / (std::max)(viewportRows, contentH));
-						const float travel = (std::max)(1.f, trackH - thumbH);
-						const float pos = (y - L.scrollbarTrack.y - 8.f - g_AppState->scrollbarGrabOffset) / travel;
-						tab->scrollDip = (std::clamp)(pos * maxScroll, 0.f, maxScroll);
-					}
+					g_AppState->workspace.splitRatio = ratio;
+					InvalidateRect(hwnd, nullptr, FALSE);
 				}
-				InvalidateRect(hwnd, nullptr, FALSE);
+				return 0;
+			}
+
+			// Scrollbar drag in flight — pane-aware: the drag belongs to the
+			// pane the press started in, even across a split.
+			if (g_AppState->scrollbarDrag)
+			{
+				TabState* tab = g_AppState->workspace.ActiveTab();
+				if (tab)
+				{
+					const FilesShellLayout L = CurrentLayout(hwnd);
+					const int dp = g_AppState->workspace.splitEnabled ? g_AppState->workspace.activePane : 0;
+					const PaneLayout& P = L.panes[dp];
+					Rect thumb{};
+					float maxScroll = 0.f;
+					ComputeScrollbarPane(P, tab->scrollDip, tab->view.size(), thumb, maxScroll);
+					const float trackH = P.scrollbarTrack.h - 16.f;
+					const float viewportRows = (std::max)(0.f, P.listViewport.h - 16.f);
+					const float contentH = kFilesRowH * static_cast<float>(tab->view.size());
+					const float thumbH = (std::max)(28.f, trackH * viewportRows / (std::max)(viewportRows, contentH));
+					const float travel = (std::max)(1.f, trackH - thumbH);
+					const float pos = (y - P.scrollbarTrack.y - 8.f - g_AppState->scrollbarGrabOffset) / travel;
+					tab->scrollDip = (std::clamp)(pos * maxScroll, 0.f, maxScroll);
+				}
+			}
+			InvalidateRect(hwnd, nullptr, FALSE);
 			}
 			return 0;
 		}
@@ -2445,23 +3202,50 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 			}
 			return 0;
 
-		case WM_MOUSEWHEEL:
+			case WM_MOUSEWHEEL:
+	{
+		if (g_AppState)
 		{
-			if (g_AppState)
+			auto& s = *g_AppState;
+			POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+			ScreenToClient(hwnd, &pt);
+			const float mx = static_cast<float>(pt.x) * DipScale(hwnd);
+			const float my = static_cast<float>(pt.y) * DipScale(hwnd);
+			const float delta = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)) / WHEEL_DELTA;
+
+			// Quick Look text previews scroll their content instead of the list.
+			if (s.quickLook.active)
 			{
-				TabState* tab = g_AppState->tabs.Active();
-				if (tab && !tab->view.empty())
+				const FrameGeometry g = ComputeFrameGeometry(s, s.frameW, s.frameH);
+				if (g.quickLookGeom.card.w > 0.f && g.quickLookGeom.card.Contains(mx, my) &&
+					s.quickLook.dataReady && s.quickLook.data.kind == PreviewKind::Text)
 				{
-					const FilesShellLayout L = CurrentLayout(hwnd);
-					const float viewportRows = (std::max)(0.f, L.listViewport.h - 16.f);
-					const float delta = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)) / WHEEL_DELTA;
-					tab->scrollDip -= delta * 3.f * kFilesRowH;
-					tab->scrollDip = ClampScrollOffset(tab->scrollDip, viewportRows, kFilesRowH, tab->view.size());
+					s.quickLook.textScrollY -= delta * 60.f;
+					s.quickLook.textScrollY = (std::max)(0.f, s.quickLook.textScrollY);
 					InvalidateRect(hwnd, nullptr, FALSE);
+					return 0;
 				}
 			}
-			return 0;
+
+			// The wheel scrolls the pane UNDER THE CURSOR, not necessarily
+			// the active one — hovering the inactive pane and scrolling must
+			// never fling the wrong list.
+			const FilesShellLayout L = CurrentLayout(hwnd);
+			for (int p = 0; p < L.paneCount; ++p)
+			{
+				if (!L.panes[p].listViewport.Contains(mx, my)) continue;
+				if (TabState* ptab = s.workspace.panes[p].Active(); ptab && !ptab->view.empty())
+				{
+					const float viewportRows = (std::max)(0.f, L.panes[p].listViewport.h - 16.f);
+					ptab->scrollDip -= delta * 3.f * kFilesRowH;
+					ptab->scrollDip = ClampScrollOffset(ptab->scrollDip, viewportRows, kFilesRowH, ptab->view.size());
+					InvalidateRect(hwnd, nullptr, FALSE);
+				}
+				break;
+			}
 		}
+		return 0;
+	}
 
 		case WM_LBUTTONDOWN:
 		{
@@ -2495,35 +3279,61 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 					CancelRename(hwnd);
 			}
 
-			if (hit.kind == FilesHit::Kind::Scrollbar)
+					// Clicking anywhere inside a pane (rows, headers, whitespace) makes
+		// it the active one — the activation itself never selects rows, the
+		// row logic below does.
+		if ((hit.kind == FilesHit::Kind::ListRow || hit.kind == FilesHit::Kind::ListEmpty ||
+			hit.kind == FilesHit::Kind::ColumnHeader || hit.kind == FilesHit::Kind::Scrollbar ||
+			hit.kind == FilesHit::Kind::TabItem || hit.kind == FilesHit::Kind::TabClose ||
+			hit.kind == FilesHit::Kind::TabPlus) &&
+			hit.paneIndex != s.workspace.activePane && s.workspace.splitEnabled)
+		{
+			s.workspace.activePane = hit.paneIndex;
+		}
+
+		if (hit.kind == FilesHit::Kind::Splitter)
+		{
+			s.splitterDrag = true;
+			s.splitterDragStartX = s.input.pressX;
+			s.splitterDragStartRatio = s.workspace.splitRatio;
+		}
+
+		// Quick Look dismissal on the press: clicks outside the card close it.
+		if (!s.confirmDialog.active && s.quickLook.active &&
+			hit.kind != FilesHit::Kind::QuickLookBody &&
+			hit.kind != FilesHit::Kind::QuickLookOpenExternal)
+			CloseQuickLook(hwnd);
+
+		if (hit.kind == FilesHit::Kind::Scrollbar)
+		{
+			s.scrollbarDrag = true;
+			TabState* tab = s.workspace.panes[hit.paneIndex].Active();
+			if (tab)
 			{
-				s.scrollbarDrag = true;
-				TabState* tab = s.tabs.Active();
-				if (tab)
+				Rect thumb{};
+				float maxScroll = 0.f;
+				const PaneLayout& P = g.shell.panes[hit.paneIndex];
+				if (ComputeScrollbarPane(P, tab->scrollDip, tab->view.size(), thumb, maxScroll))
 				{
-					Rect thumb{};
-					float maxScroll = 0.f;
-					if (ComputeScrollbar(g.shell, tab->scrollDip, tab->view.size(), thumb, maxScroll))
+					if (thumb.Contains(s.input.pressX, s.input.pressY))
 					{
-						if (thumb.Contains(s.input.pressX, s.input.pressY))
-						{
-							s.scrollbarGrabOffset = s.input.pressY - thumb.y;
-						}
-						else
-						{
-							// Track click: page up/down toward the cursor.
-							const float viewportRows = (std::max)(0.f, g.shell.listViewport.h - 16.f);
-							const float page = viewportRows - kFilesRowH;
-							tab->scrollDip += s.input.pressY < thumb.y ? -page : page;
-							tab->scrollDip = ClampScrollOffset(tab->scrollDip, viewportRows, kFilesRowH, tab->view.size());
-							s.scrollbarGrabOffset = thumb.h * 0.5f;
-						}
+						s.scrollbarGrabOffset = s.input.pressY - thumb.y;
+					}
+					else
+					{
+						// Track click: page up/down toward the cursor.
+						const float viewportRows = (std::max)(0.f, P.listViewport.h - 16.f);
+						const float page = viewportRows - kFilesRowH;
+						tab->scrollDip += s.input.pressY < thumb.y ? -page : page;
+						tab->scrollDip = ClampScrollOffset(tab->scrollDip, viewportRows, kFilesRowH, tab->view.size());
+						s.scrollbarGrabOffset = thumb.h * 0.5f;
 					}
 				}
 			}
-			InvalidateRect(hwnd, nullptr, FALSE);
-			return 0;
 		}
+		InvalidateRect(hwnd, nullptr, FALSE);
+		return 0;
+	}
 
 		case WM_LBUTTONUP:
 		{
@@ -2534,8 +3344,9 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 			const float y = MouseYDip(hwnd, lParam);
 			s.input.mouseX    = x;
 			s.input.mouseY    = y;
-			s.input.mouseDown = false;
-			s.scrollbarDrag   = false;
+					s.input.mouseDown = false;
+		s.scrollbarDrag   = false;
+		s.splitterDrag    = false;
 
 			const FrameGeometry g = ComputeFrameGeometry(s, s.frameW, s.frameH);
 
@@ -2559,23 +3370,33 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 						SendMessageW(hwnd, WM_CLOSE, 0, 0);
 						break;
 					case FilesChromeButton::Back:
-						if (s.tabs.GoBack())
+						if (s.workspace.ActiveTabs().GoBack())
 						{
-							TabState* tab = s.tabs.Active();
+							TabState* tab = s.workspace.ActiveTab();
 							SetWindowTextW(hwnd, (TabTitleForPath(tab->currentPath) + L" — Underway Files").c_str());
 							RequestLoad(hwnd, *tab);
 						}
 						break;
-					case FilesChromeButton::Forward:
-						if (s.tabs.GoForward())
-						{
-							TabState* tab = s.tabs.Active();
-							SetWindowTextW(hwnd, (TabTitleForPath(tab->currentPath) + L" — Underway Files").c_str());
-							RequestLoad(hwnd, *tab);
-						}
-						break;
-					default:
-						break;
+									case FilesChromeButton::Forward:
+					if (s.workspace.ActiveTabs().GoForward())
+					{
+						TabState* tab = s.workspace.ActiveTab();
+						SetWindowTextW(hwnd, (TabTitleForPath(tab->currentPath) + L" — Underway Files").c_str());
+						RequestLoad(hwnd, *tab);
+					}
+					break;
+				case FilesChromeButton::Search:
+				{
+					TabState* tab = s.workspace.ActiveTab();
+					if (tab && tab->searchActive) ExitSearchMode(hwnd);
+					else EnterSearchMode(hwnd);
+					break;
+				}
+				case FilesChromeButton::Split:
+					ToggleSplitPane(hwnd);
+					break;
+				default:
+					break;
 				}
 				s.input.pressX = s.input.pressY = -1.f;
 				InvalidateRect(hwnd, nullptr, FALSE);
@@ -2595,19 +3416,67 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 					case FilesHit::Kind::BreadcrumbEmpty:
 						EnterPathEdit(hwnd);
 						break;
-					case FilesHit::Kind::TabItem:
-						SwitchTabTo(hwnd, hitUp.index);
-						break;
-					case FilesHit::Kind::TabClose:
-						CloseTabAt(hwnd, hitUp.index);
-						break;
-					case FilesHit::Kind::TabPlus:
+									case FilesHit::Kind::TabItem:
+					SwitchTabTo(hwnd, hitUp.index, hitUp.paneIndex);
+					break;
+				case FilesHit::Kind::TabClose:
+					CloseTabAt(hwnd, hitUp.index, hitUp.paneIndex);
+					break;
+				case FilesHit::Kind::SearchBarClear:
+				{
+					// The clear button wipes the query but keeps the mode —
+					// the user is still searching, just starting over.
+					if (TabState* ctab = s.workspace.ActiveTab())
 					{
-						TabState* tab = s.tabs.Active();
-						s.tabs.NewTab(tab ? tab->currentPath : std::wstring{});
-						SwitchTabTo(hwnd, s.tabs.activeIndex);
-						break;
+						ctab->searchQuery.clear();
+						s.searchIme.ClearPreedit();
+						LaunchSearchQuery(hwnd, *ctab);
 					}
+					break;
+				}
+				case FilesHit::Kind::FilterClear:
+				{
+					if (TabState* ctab = s.workspace.ActiveTab())
+					{
+						ctab->filterText.clear();
+						s.filterIme.ClearPreedit();
+						RebuildView(*ctab, s.showHidden);
+					}
+					break;
+				}
+				case FilesHit::Kind::QuickLookOpenExternal:
+				{
+					if (TabState* qtab = s.workspace.ActiveTab();
+						qtab && s.quickLook.rowIndex >= 0 &&
+						s.quickLook.rowIndex < static_cast<int>(qtab->view.size()))
+						LaunchFileOrFolderOnDesktop(
+							qtab->view[static_cast<size_t>(s.quickLook.rowIndex)].fullPath, false);
+					CloseQuickLook(hwnd);
+					break;
+				}
+				case FilesHit::Kind::QuickLookClose:
+					CloseQuickLook(hwnd);
+					break;
+				case FilesHit::Kind::QuickLookPrev:
+				case FilesHit::Kind::QuickLookNext:
+				{
+					if (TabState* qtab = s.workspace.ActiveTab())
+					{
+						const int dir = hitUp.kind == FilesHit::Kind::QuickLookPrev ? -1 : 1;
+						const int count = static_cast<int>(qtab->view.size());
+						if (count > 0 && s.quickLook.rowIndex >= 0)
+						{
+							const int next = (s.quickLook.rowIndex + dir + count) % count;
+							QuickLookShowRow(hwnd, next);
+						}
+					}
+					break;
+				}
+				case FilesHit::Kind::QuickLookBody:
+					break;   // swallowed — scrolling is wheel-driven
+					case FilesHit::Kind::TabPlus:
+						DuplicateActiveTabNew(hwnd);
+						break;
 					case FilesHit::Kind::SidebarPlace:
 						if (hitUp.index < static_cast<int>(s.places.size()))
 							NavigateTo(hwnd, s.places[static_cast<size_t>(hitUp.index)].path);
@@ -2632,7 +3501,7 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 						break;
 					}
 					case FilesHit::Kind::ListRow:
-						if (TabState* tab = s.tabs.Active())
+						if (TabState* tab = s.workspace.ActiveTab())
 						{
 							const bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
 							const bool shift = (GetKeyState(VK_SHIFT)  & 0x8000) != 0;
@@ -2647,7 +3516,7 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 						}
 						break;
 					case FilesHit::Kind::ListEmpty:
-						if (TabState* tab = s.tabs.Active())
+						if (TabState* tab = s.workspace.ActiveTab())
 							SelectSingleRow(*tab, -1);   // click into empty space deselects all
 						break;
 					case FilesHit::Kind::TransferButton:
@@ -2697,7 +3566,7 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 						s.confirmDialog.active = false;
 						if (action == 1)
 						{
-							if (TabState* tab = s.tabs.Active())
+							if (TabState* tab = s.workspace.ActiveTab())
 							{
 								const std::vector<std::wstring> paths = SelectedPaths(*tab);
 								if (!paths.empty()) s.transfers.EnqueuePermanentDelete(paths);
@@ -2720,10 +3589,11 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 					case FilesHit::Kind::RenameEditor:
 					case FilesHit::Kind::TransferPopoverBody:
 						break;   // swallowed — the widget owns these pixels
-					case FilesHit::Kind::ColumnHeader:
+									case FilesHit::Kind::ColumnHeader:
+				{
+					s.workspace.activePane = hitUp.paneIndex;
+					if (TabState* tab = s.workspace.panes[hitUp.paneIndex].Active())
 					{
-						if (TabState* tab = s.tabs.Active())
-						{
 							const SortColumn col = hitUp.index == 1 ? SortColumn::Size :
 							                       hitUp.index == 2 ? SortColumn::Modified : SortColumn::Name;
 							if (tab->sort.column == col)
@@ -2760,7 +3630,7 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 			const FilesHit hit = HitTestFilesUi(s, g, x, y);
 			if (hit.kind == FilesHit::Kind::ListRow && hit.index >= 0)
 			{
-				TabState* tab = s.tabs.Active();
+				TabState* tab = s.workspace.ActiveTab();
 				if (tab && hit.index < static_cast<int>(tab->view.size()))
 					OpenEntry(hwnd, tab->view[static_cast<size_t>(hit.index)], false);
 			}
@@ -2777,20 +3647,20 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 			const FilesHit hit = HitTestFilesUi(s, g, x, y);
 			if (hit.kind == FilesHit::Kind::ListRow && hit.index >= 0)
 			{
-				TabState* tab = s.tabs.Active();
+				TabState* tab = s.workspace.ActiveTab();
 				if (tab && hit.index < static_cast<int>(tab->view.size()) &&
 					tab->view[static_cast<size_t>(hit.index)].isDirectory)
 					OpenEntry(hwnd, tab->view[static_cast<size_t>(hit.index)], true);
 			}
-			else if (hit.kind == FilesHit::Kind::TabItem)
-			{
-				CloseTabAt(hwnd, hit.index);
-			}
-			else if (hit.kind == FilesHit::Kind::Breadcrumb)
-			{
-				s.tabs.NewTab(g.crumbs[static_cast<size_t>(hit.index)].fullPath);
-				SwitchTabTo(hwnd, s.tabs.activeIndex);
-			}
+					else if (hit.kind == FilesHit::Kind::TabItem)
+		{
+			CloseTabAt(hwnd, hit.index, hit.paneIndex);
+		}
+		else if (hit.kind == FilesHit::Kind::Breadcrumb)
+		{
+			s.workspace.NewTabIn(s.workspace.activePane, g.crumbs[static_cast<size_t>(hit.index)].fullPath);
+			SwitchTabTo(hwnd, s.workspace.ActiveTabs().activeIndex);
+		}
 			return 0;
 		}
 
@@ -2798,10 +3668,10 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 		{
 			if (!g_AppState) return 0;
 			const int which = GET_XBUTTON_WPARAM(wParam);
-			TabState* tab = g_AppState->tabs.Active();
+			TabState* tab = g_AppState->workspace.ActiveTab();
 			if (!tab) return 0;
-			const bool navigated = which == XBUTTON1 ? g_AppState->tabs.GoBack() :
-			                       which == XBUTTON2 ? g_AppState->tabs.GoForward() : false;
+			const bool navigated = which == XBUTTON1 ? g_AppState->workspace.ActiveTabs().GoBack() :
+			                       which == XBUTTON2 ? g_AppState->workspace.ActiveTabs().GoForward() : false;
 			if (navigated)
 			{
 				SetWindowTextW(hwnd, (TabTitleForPath(tab->currentPath) + L" — Underway Files").c_str());
@@ -2828,7 +3698,7 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 
 			if (hit.kind == FilesHit::Kind::ListRow && hit.index >= 0)
 			{
-				TabState* tab = s.tabs.Active();
+				TabState* tab = s.workspace.ActiveTab();
 				if (tab && hit.index < static_cast<int>(tab->view.size()))
 				{
 					// Explorer rule: right-clicking a row INSIDE the current
@@ -2860,7 +3730,7 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 			else if (hit.kind == FilesHit::Kind::ListEmpty)
 			{
 				target = FilesMenuTarget::EmptyArea;
-				TabState* tab = s.tabs.Active();
+				TabState* tab = s.workspace.ActiveTab();
 				if (tab) targetPath = tab->currentPath;
 			}
 			else
@@ -2894,7 +3764,7 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 						g_AppState->confirmDialog.active = false;
 						if (action == 1)
 						{
-							if (TabState* tab = g_AppState->tabs.Active())
+							if (TabState* tab = g_AppState->workspace.ActiveTab())
 							{
 								const std::vector<std::wstring> paths = SelectedPaths(*tab);
 								if (!paths.empty()) g_AppState->transfers.EnqueuePermanentDelete(paths);
@@ -2921,72 +3791,215 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 					}
 					return 0;   // the editor is modal-ish: stray keys never leak to the list
 				}
-				if (wParam == VK_ESCAPE && g_AppState->transferPopoverOpen)
+							// M3: Quick Look keys — Esc/Space close, Enter opens externally,
+			// arrows cycle the preview through the list. Everything else
+			// (including Ctrl combos) falls through to the lower levels.
+			if (g_AppState->quickLook.active)
+			{
+				TabState* qtab = g_AppState->workspace.ActiveTab();
+				if (wParam == VK_ESCAPE || wParam == VK_SPACE)
+				{
+					if (wParam == VK_SPACE) g_AppState->suppressNextSpaceChar = true;
+					CloseQuickLook(hwnd);
+					return 0;
+				}
+				if (wParam == VK_RETURN)
+				{
+					if (qtab && g_AppState->quickLook.rowIndex >= 0 &&
+						g_AppState->quickLook.rowIndex < static_cast<int>(qtab->view.size()))
+						LaunchFileOrFolderOnDesktop(
+							qtab->view[static_cast<size_t>(g_AppState->quickLook.rowIndex)].fullPath, false);
+					CloseQuickLook(hwnd);
+					return 0;
+				}
+				if (wParam == VK_UP || wParam == VK_DOWN || wParam == VK_PRIOR ||
+					wParam == VK_NEXT || wParam == VK_HOME || wParam == VK_END)
+				{
+					if (qtab)
+					{
+						const float viewportH = ActivePaneViewportH(*g_AppState);
+						const int next = MoveRowFocus(*qtab, wParam, viewportH);
+						if (next >= 0)
+						{
+							qtab->scrollDip = EnsureRowVisibleScroll(qtab->scrollDip,
+								static_cast<size_t>(next), viewportH, kFilesRowH);
+							qtab->scrollDip = ClampScrollOffset(qtab->scrollDip, viewportH, kFilesRowH, qtab->view.size());
+							QuickLookShowRow(hwnd, next);
+						}
+					}
+					return 0;
+				}
+				if (wParam == VK_LEFT || wParam == VK_RIGHT) return 0;   // no lateral cycling in list view
+				// Anything else falls through — Ctrl+C/F2/Del keep working
+				// against the focused row behind the overlay.
+			}
+
+			// Escape peeling, topmost first: transfer popover → search mode →
+			// type-to-filter. Each layer eats exactly one press.
+			if (wParam == VK_ESCAPE)
+			{
+				if (g_AppState->transferPopoverOpen)
 				{
 					g_AppState->transferPopoverOpen = false;
 					InvalidateRect(hwnd, nullptr, FALSE);
 					return 0;
 				}
-				if (g_AppState->editingPath)
+				if (TabState* etab = g_AppState->workspace.ActiveTab())
 				{
-					if (HandleEditKey(hwnd, wParam)) return 0;
+					if (etab->searchActive)
+					{
+						ExitSearchMode(hwnd);
+						return 0;
+					}
+					if (!etab->filterText.empty())
+					{
+						etab->filterText.clear();
+						g_AppState->filterIme.ClearPreedit();
+						RebuildView(*etab, g_AppState->showHidden);
+						InvalidateRect(hwnd, nullptr, FALSE);
+						return 0;
+					}
 				}
-				else
-				{
+			}
+
+			if (g_AppState->editingPath)
+			{
+				if (HandleEditKey(hwnd, wParam)) return 0;
+				return 0;
+			}
+
+			// Space in plain list mode opens Quick Look; the char twin is
+			// suppressed so it never starts a filter with a space.
+			TabState* ktab = g_AppState->workspace.ActiveTab();
+			if (ktab && wParam == VK_SPACE &&
+				(GetKeyState(VK_CONTROL) & 0x8000) == 0 && ktab->filterText.empty() &&
+				!ktab->searchActive)
+			{
+				g_AppState->suppressNextSpaceChar = true;
+				OpenQuickLook(hwnd);
+				return 0;
+			}
+
+			// Search mode: Ctrl combos still belong to the list (copy,
+			// new tab, …); everything else is the query editor's.
+			if (ktab && ktab->searchActive)
+			{
+				if ((GetKeyState(VK_CONTROL) & 0x8000) != 0)
 					HandleListKey(hwnd, wParam);
-					return 0;
-				}
-			}
-			break;
-
-		case WM_CHAR:
-			if (g_AppState && g_AppState->renameState.active)
-			{
-				const wchar_t ch = static_cast<wchar_t>(wParam);
-				if (ch >= 0x20)
-				{
-					RenameInsertChar(g_AppState->renameState, ch);
-					g_AppState->renameState.errorText.clear();
-					UpdateRenameScroll();
-					UpdateRenameImeAnchor(hwnd);
-					InvalidateRect(hwnd, nullptr, FALSE);
-				}
+				else
+					HandleSearchKey(hwnd, wParam);
 				return 0;
 			}
-			if (g_AppState && g_AppState->editingPath)
-			{
-				EditInsertChar(hwnd, static_cast<wchar_t>(wParam));
-				return 0;
-			}
-			break;
 
-		case WM_SETFOCUS:
-		case WM_IME_STARTCOMPOSITION:
-			if (g_AppState && g_AppState->editingPath)
-				UpdateImeAnchorFiles(hwnd);
-			else if (g_AppState && g_AppState->renameState.active)
-				UpdateRenameImeAnchor(hwnd);
+			// Filter mode: control keys pass to the ordinary list handler
+			// when the filter layer declines them.
+			if (ktab && !ktab->filterText.empty() && (GetKeyState(VK_CONTROL) & 0x8000) == 0)
+			{
+				if (HandleFilterKey(hwnd, wParam)) return 0;
+			}
+			HandleListKey(hwnd, wParam);
 			return 0;
+		}
+		break;
 
-		case WM_IME_COMPOSITION:
+			case WM_CHAR:
+	{
+		if (!g_AppState) break;
+		const wchar_t ch = static_cast<wchar_t>(wParam);
+
+		// The Space that opens/closes Quick Look must never ALSO type —
+		// swallow exactly one char twin per suppressed keydown.
+		if (g_AppState->suppressNextSpaceChar && ch == L' ')
 		{
-			if (!g_AppState) break;
-			if (g_AppState->renameState.active)
+			g_AppState->suppressNextSpaceChar = false;
+			return 0;
+		}
+
+		if (g_AppState->confirmDialog.active) return 0;   // modal: typing dies
+
+		if (g_AppState->renameState.active)
+		{
+			if (ch >= 0x20)
 			{
-				auto ev = g_AppState->renameIme.HandleComposition(hwnd, lParam);
-				if (ev.hasCommit)
-				{
-					for (const wchar_t ch : ev.committed)
-						RenameInsertChar(g_AppState->renameState, ch);
-					g_AppState->renameState.errorText.clear();
-					UpdateRenameScroll();
-				}
-				if (ev.preeditChanged || ev.hasCommit)
-					InvalidateRect(hwnd, nullptr, FALSE);
+				RenameInsertChar(g_AppState->renameState, ch);
+				g_AppState->renameState.errorText.clear();
+				UpdateRenameScroll();
 				UpdateRenameImeAnchor(hwnd);
-				return 0;
+				InvalidateRect(hwnd, nullptr, FALSE);
 			}
-			if (!g_AppState->editingPath) break;
+			return 0;
+		}
+		if (g_AppState->editingPath)
+		{
+			EditInsertChar(hwnd, ch);
+			return 0;
+		}
+		if (g_AppState->quickLook.active)
+			return 0;   // the overlay owns the keyboard while it is up
+
+		TabState* ctab = g_AppState->workspace.ActiveTab();
+		if (!ctab) break;
+
+		if (ctab->searchActive)
+		{
+			if (ch >= 0x20)
+			{
+				ctab->searchQuery.push_back(ch);
+				g_AppState->searchCaretTime = 0.f;
+				LaunchSearchQuery(hwnd, *ctab);
+			}
+			return 0;
+		}
+
+		// Type-to-filter: every printable character outside the other text
+		// surfaces narrows the current view (GNOME Files typeahead).
+		if (ch >= 0x20 && (GetKeyState(VK_CONTROL) & 0x8000) == 0)
+		{
+			ctab->filterText.push_back(ch);
+			g_AppState->filterCaretTime = 0.f;
+			RebuildView(*ctab, g_AppState->showHidden);
+			InvalidateRect(hwnd, nullptr, FALSE);
+			return 0;
+		}
+		break;
+	}
+
+			case WM_SETFOCUS:
+	case WM_IME_STARTCOMPOSITION:
+		if (g_AppState && g_AppState->editingPath)
+			UpdateImeAnchorFiles(hwnd);
+		else if (g_AppState && g_AppState->renameState.active)
+			UpdateRenameImeAnchor(hwnd);
+		else if (g_AppState)
+		{
+			if (TabState* tab = g_AppState->workspace.ActiveTab())
+			{
+				if (tab->searchActive) UpdateSearchImeAnchorFiles(hwnd);
+				else if (!tab->filterText.empty()) UpdateFilterImeAnchorFiles(hwnd);
+			}
+		}
+		return 0;
+
+			case WM_IME_COMPOSITION:
+	{
+		if (!g_AppState) break;
+		if (g_AppState->renameState.active)
+		{
+			auto ev = g_AppState->renameIme.HandleComposition(hwnd, lParam);
+			if (ev.hasCommit)
+			{
+				for (const wchar_t ch : ev.committed)
+					RenameInsertChar(g_AppState->renameState, ch);
+				g_AppState->renameState.errorText.clear();
+				UpdateRenameScroll();
+			}
+			if (ev.preeditChanged || ev.hasCommit)
+				InvalidateRect(hwnd, nullptr, FALSE);
+			UpdateRenameImeAnchor(hwnd);
+			return 0;
+		}
+		if (g_AppState->editingPath)
+		{
 			auto ev = g_AppState->ime.HandleComposition(hwnd, lParam);
 			if (ev.hasCommit)
 			{
@@ -3004,6 +4017,44 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 			UpdateImeAnchorFiles(hwnd);
 			return 0;
 		}
+		// M3: the search field and the filter capsule compose through their
+		// own IME controllers — preedit renders inline in both surfaces.
+		if (TabState* itab = g_AppState->workspace.ActiveTab())
+		{
+			if (itab->searchActive)
+			{
+				auto ev = g_AppState->searchIme.HandleComposition(hwnd, lParam);
+				if (ev.hasCommit)
+				{
+					itab->searchQuery += ev.committed;
+					g_AppState->searchCaretTime = 0.f;
+					LaunchSearchQuery(hwnd, *itab);
+				}
+				else if (ev.preeditChanged)
+				{
+					InvalidateRect(hwnd, nullptr, FALSE);
+				}
+				return 0;
+			}
+			if (!itab->filterText.empty() || !g_AppState->filterIme.preedit.empty())
+			{
+				auto ev = g_AppState->filterIme.HandleComposition(hwnd, lParam);
+				if (ev.hasCommit)
+				{
+					itab->filterText += ev.committed;
+					g_AppState->filterCaretTime = 0.f;
+					RebuildView(*itab, g_AppState->showHidden);
+					InvalidateRect(hwnd, nullptr, FALSE);
+				}
+				else if (ev.preeditChanged)
+				{
+					InvalidateRect(hwnd, nullptr, FALSE);
+				}
+				return 0;
+			}
+		}
+		break;
+	}
 
 		case WM_IME_REQUEST:
 			if (wParam == IMR_QUERYCHARPOSITION && g_AppState && g_AppState->editingPath)
@@ -3022,14 +4073,16 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 			}
 			return DefWindowProcW(hwnd, msg, wParam, lParam);
 
-		case WM_IME_ENDCOMPOSITION:
-			if (g_AppState)
-			{
-				g_AppState->ime.ClearPreedit();
-				g_AppState->renameIme.ClearPreedit();
-				InvalidateRect(hwnd, nullptr, FALSE);
-			}
-			return 0;
+			case WM_IME_ENDCOMPOSITION:
+		if (g_AppState)
+		{
+			g_AppState->ime.ClearPreedit();
+			g_AppState->renameIme.ClearPreedit();
+			g_AppState->filterIme.ClearPreedit();
+			g_AppState->searchIme.ClearPreedit();
+			InvalidateRect(hwnd, nullptr, FALSE);
+		}
+		return 0;
 
 		case WM_PAINT:
 		{
@@ -3058,7 +4111,59 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 			DestroyWindow(hwnd);
 			return 0;
 
-		case WM_APP_FILES_TRANSFER_UPDATE:
+		case WM_APP_FILES_SEARCH_RESULTS:
+	{
+		// Recursive search batch: find the owning tab by id, drop stale
+		// generations, merge the cumulative snapshot into the projection.
+		if (!g_AppState) return 0;
+		auto& s = *g_AppState;
+		const uint32_t tabId = static_cast<uint32_t>(wParam);
+		const uint64_t gen = static_cast<uint64_t>(lParam);
+		for (auto& mgr : s.workspace.panes)
+		{
+			bool hit = false;
+			for (auto& tab : mgr.tabs)
+			{
+				if (tab.id != tabId) continue;
+				hit = true;
+				if (!tab.searchActive || gen != tab.searchGen) break;
+				std::vector<FileEntry> results;
+				bool done = false;
+				if (!s.searchWorker.TakeResults(tabId, gen, results, done)) break;
+				tab.searchResults = std::move(results);
+				if (done) tab.searching = false;
+				RebuildView(tab, s.showHidden);
+				// The projection can only grow or shuffle — keep the scroll
+				// inside the new bounds.
+				const float vpH = (std::max)(0.f, s.frameH - kFilesHeaderH - kFilesColHeaderH - 16.f);
+				tab.scrollDip = ClampScrollOffset(tab.scrollDip, vpH, kFilesRowH, tab.view.size());
+				break;
+			}
+			if (hit) break;
+		}
+		InvalidateRect(hwnd, nullptr, FALSE);
+		return 0;
+	}
+
+	case WM_APP_FILES_PREVIEW_READY:
+	{
+		// Quick Look preview: the generation fence decides whether this data
+		// still describes the row under the overlay.
+		if (!g_AppState) return 0;
+		auto& s = *g_AppState;
+		const uint64_t gen = static_cast<uint64_t>(wParam);
+		if (!s.quickLook.active || gen != s.quickLook.generation) return 0;
+		PreviewData data;
+		if (!s.previewLoader.TakeCompleted(gen, data)) return 0;
+		s.quickLook.data = std::move(data);
+		s.quickLook.dataReady = true;
+		s.quickLook.textScrollY = 0.f;
+		s.quickLook.bitmap.Reset();   // rebuilt lazily on the render thread
+		InvalidateRect(hwnd, nullptr, FALSE);
+		return 0;
+	}
+
+	case WM_APP_FILES_TRANSFER_UPDATE:
 		{
 			if (!g_AppState) return 0;
 			auto& s = *g_AppState;
@@ -3073,13 +4178,15 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 			}
 			s.transferApplyAll = std::move(live);
 
-			// Directory mutations: refresh every tab parked on a mutated dir.
+			// Directory mutations: refresh every tab parked on a mutated dir —
+			// both panes (the mutation may well be visible in the other one).
 			// Reloads go through the ordinary loader so the mutation storm
 			// self-coalesces (one refresh per navigation generation).
 			const std::vector<std::wstring> mutated = s.transfers.TakeMutatedDirectories();
 			if (!mutated.empty())
 			{
-				for (auto& tab : s.tabs.tabs)
+				for (auto& mgr : s.workspace.panes)
+				for (auto& tab : mgr.tabs)
 				{
 					if (tab.loading) continue;
 					for (const auto& dir : mutated)
@@ -3146,7 +4253,11 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 				g_AppState->transfers.CancelAllAndStop();
 				// The loader posts into this window — stop it BEFORE the state
 				// dies so no completion can arrive at a dangling state object.
+				// The M3 workers follow the same rule: search and preview
+				// threads join before any state they capture can die.
 				g_AppState->loader.Stop();
+				g_AppState->searchWorker.Stop();
+				g_AppState->previewLoader.Stop();
 				g_AppState->popup.Destroy();
 				delete g_AppState;
 				g_AppState = nullptr;
@@ -3248,6 +4359,11 @@ static int RunFilesSelfTest()
 	const bool transferState = selftestState == L"transfer";
 	const bool conflictState = selftestState == L"conflict";
 	const bool renameState   = selftestState == L"rename";
+	// M3 visual states: the type-to-filter capsule, the Quick Look overlay
+	// and the split-pane workspace.
+	const bool filterState   = selftestState == L"filter";
+	const bool quicklookState = selftestState == L"quicklook";
+	const bool dualpaneState = selftestState == L"dualpane";
 	if (collapsed)
 		state.sidebarVisible = false;
 
@@ -3256,17 +4372,17 @@ static int RunFilesSelfTest()
 	g_AppState = &state;
 
 	// Fixture model: two tabs at the spec path, one bookmark, two drives.
-	state.tabs.NewTab(L"D:\\sectl\\GoingThrough\\src");
-	TabState* tab = state.tabs.Active();
+	state.workspace.NewTabIn(0, L"D:\\sectl\\GoingThrough\\src");
+	TabState* tab = state.workspace.ActiveTab();
 	tab->entries = SelftestEntries();
 	RebuildView(*tab, false);
 	tab->selectedIndex = 0;
 	if (!collapsed)
-		state.tabs.NewTab(L"C:\\Users\\jimmy\\Downloads");
-	state.tabs.SwitchTo(0);
+		state.workspace.NewTabIn(0, L"C:\\Users\\jimmy\\Downloads");
+	state.workspace.ActiveTabs().SwitchTo(0);
 	// NewTab may reallocate the tab vector — the earlier pointer is dead the
 	// moment a second tab exists. Anything fixture-side MUST re-fetch.
-	tab = state.tabs.Active();
+	tab = state.workspace.ActiveTab();
 
 	state.places = {
 		{L"Home",      L"C:\\Users\\jimmy",            PlaceIcon::Home},
@@ -3366,6 +4482,90 @@ static int RunFilesSelfTest()
 		state.renameCaretTime      = 0.2f;   // deterministic: caret visible half
 	}
 
+	if (filterState)
+	{
+		// Type-to-filter mid-flight: the capsule floats bottom-right with a
+		// narrowed list, two rows selected so BOTH pills compose, and the
+		// caret frozen in its visible half.
+		tab->filterText = L"shell";
+		RebuildView(*tab, false);
+		SelectSingleRow(*tab, 0);
+		if (tab->view.size() > 1)
+			ToggleSelectRow(*tab, 1);
+		state.filterCaretTime = 0.2f;
+	}
+
+	if (quicklookState)
+	{
+		// Quick Look over a text file: deterministic content — no disk, no
+		// worker. The overlay sits mid-tween with scrollable text lines.
+		SelectSingleRow(*tab, 1);
+		state.quickLook.active    = true;
+		state.quickLook.rowIndex  = 1;
+		state.quickLook.generation = 1;
+		state.quickLook.appearT   = 1.f;   // fully materialized for the capture
+		PreviewData data{};
+		data.kind     = PreviewKind::Text;
+		data.fileName = tab->view[1].name;
+		data.fullPath = tab->view[1].fullPath;
+		data.fileSize = tab->view[1].size;
+		data.mtimeUtc = tab->view[1].mtimeUtc;
+		for (int line = 0; line < 40; ++line)
+			data.textLines.push_back(L"// files.search - recursive scanning worker, line " +
+				std::to_wstring(line + 1) + L" of the fixture preview content");
+		state.quickLook.data        = data;
+		state.quickLook.dataReady   = true;
+		state.quickLook.textScrollY = 34.f;
+	}
+
+	if (dualpaneState)
+	{
+		// Split workspace: left pane stays in src (search mode mid-flight so
+		// the search field and the subpath suffixes are exercised), right
+		// pane clones into Downloads. The divider sits at the golden ratio.
+		tab->searchActive = true;
+		tab->searchRoot   = tab->currentPath;
+		tab->searchQuery  = L"shell";
+		tab->searching    = true;   // the spinner arc renders in the field
+		// Synthetic recursive hits in two different subdirectories: the
+		// muted subpath suffix after the name is the visual under test.
+		auto hit = [&](const wchar_t* subdir, const wchar_t* name, uint64_t size, bool dir) {
+			FileEntry e{};
+			e.name = name;
+			e.fullPath = tab->searchRoot + L"\\" + subdir + L"\\" + name;
+			e.size = size;
+			e.mtimeUtc = tab->entries[0].mtimeUtc;
+			e.isDirectory = dir;
+			return e;
+		};
+		tab->searchResults = {
+			hit(L"shell", L"shell_log.ixx", 3174, false),
+			hit(L"shell", L"shell_layout.ixx", 9830, false),
+			hit(L"files", L"files_shell_probe.tmp", 512, false),
+			hit(L"shell", L"shell", 0, true),
+		};
+		RebuildView(*tab, false);
+		SelectSingleRow(*tab, 0);
+
+		state.workspace.splitEnabled = true;
+		state.workspace.splitRatio   = 0.55f;
+		state.workspace.NewTabIn(1, L"C:\\Users\\jimmy\\Downloads");
+		if (TabState* right = state.workspace.panes[1].Active())
+		{
+			right->entries = SelftestEntries();
+			// Rename a couple of entries so the panes read as different folders.
+			for (auto& e : right->entries)
+			{
+				const size_t sep = e.fullPath.find_last_of(L'\\');
+				const std::wstring leaf = sep == std::wstring::npos ? e.fullPath : e.fullPath.substr(sep + 1);
+				e.fullPath = L"C:\\Users\\jimmy\\Downloads\\" + leaf;
+			}
+			RebuildView(*right, false);
+		}
+		state.workspace.activePane = 0;
+		state.searchCaretTime = 0.2f;
+	}
+
 	Microsoft::WRL::ComPtr<IWICBitmap>        wicBitmap;
 	Microsoft::WRL::ComPtr<ID2D1RenderTarget> wicTarget;
 	HRESULT hr = state.d2d.wicFactory->CreateBitmap(kW, kH,
@@ -3393,14 +4593,20 @@ static int RunFilesSelfTest()
 		// Blink determinism: the warmup accumulated caret time — reset to the
 		// visible half of the cycle so the capture frame always shows the caret.
 		state.renameCaretTime = 0.2f;
+		state.filterCaretTime = 0.2f;
+		state.searchCaretTime = 0.2f;
+		if (quicklookState) state.quickLook.appearT = 1.f;
 		RenderFilesFrame(nullptr, false);
 
-		const wchar_t* outName = editPath      ? L"selftest_files_m1_path.png" :
-		                         collapsed     ? L"selftest_files_m1_collapsed.png" :
-		                         transferState ? L"selftest_files_m2_transfer.png" :
-		                         conflictState ? L"selftest_files_m2_conflict.png" :
-		                         renameState   ? L"selftest_files_m2_rename.png" :
-		                                         L"selftest_files_m1.png";
+		const wchar_t* outName = editPath       ? L"selftest_files_m1_path.png" :
+		                         collapsed      ? L"selftest_files_m1_collapsed.png" :
+		                         transferState  ? L"selftest_files_m2_transfer.png" :
+		                         conflictState  ? L"selftest_files_m2_conflict.png" :
+		                         renameState    ? L"selftest_files_m2_rename.png" :
+		                         filterState    ? L"selftest_files_m3_filter.png" :
+		                         quicklookState ? L"selftest_files_m3_quicklook.png" :
+		                         dualpaneState  ? L"selftest_files_m3_dualpane.png" :
+		                                          L"selftest_files_m1.png";
 		rc = WriteWicPng(state.d2d.wicFactory.Get(), wicBitmap.Get(), outName);
 		if (rc == 0)
 			wprintf(L"selftest-files: wrote %ls (%ux%u)\n", outName, kW, kH);
@@ -3435,8 +4641,9 @@ static int Verify(int& failures, bool cond, const wchar_t* what)
 	return cond ? 0 : 1;
 }
 
-// Forward: the M2 engine smoke lives below the M1 harness body.
+// Forward: the M2/M3 engine smokes live below the M1 harness body.
 static void VerifyTransferEngine(int& failures);
+static void VerifyM3Backends(int& failures);
 static int RunFilesVerify(const std::wstring& probeDir)
 {
 	int failures = 0;
@@ -3619,8 +4826,247 @@ static int RunFilesVerify(const std::wstring& probeDir)
 	// compared, then cleaned up wholesale.
 	VerifyTransferEngine(failures);
 
+	// 8. M3 backends: recursive search generation fencing and the preview
+	// loader's real decodes, both against a deterministic temp tree.
+	VerifyM3Backends(failures);
+
 	wprintf(failures == 0 ? L"verify: ALL PASSED\n" : L"verify: %d failures\n", failures);
 	return failures == 0 ? 0 : 1;
+}
+
+// --- M3 backend smoke: recursive search + preview loader -------------------------
+
+// The shared file/tree helpers live in the M2 section below.
+static void RemoveTreeQuiet(const std::wstring& path);
+static bool WriteBytes(const std::wstring& path, const void* data, size_t size);
+
+// Pumps window messages until `take()` reports a result or the deadline
+// passes; returns whatever the last take() produced.
+template <typename F>
+static bool PumpUntil(F&& take, int maxMillis)
+{
+	for (int waited = 0; waited < maxMillis; waited += 10)
+	{
+		MSG msg{};
+		while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { /* swallow */ }
+		if (take()) return true;
+		Sleep(10);
+	}
+	return false;
+}
+
+static void VerifyM3Backends(int& failures)
+{
+	wchar_t tempBase[MAX_PATH]{};
+	GetTempPathW(MAX_PATH, tempBase);
+	const std::wstring root = std::wstring(tempBase) + L"uw_m3_verify_" + std::to_wstring(GetCurrentProcessId());
+	RemoveTreeQuiet(root);
+	CreateDirectoryW(root.c_str(), nullptr);
+	CreateDirectoryW((root + L"\\sub").c_str(), nullptr);
+	CreateDirectoryW((root + L"\\sub\\deep").c_str(), nullptr);
+
+	// A small deterministic text payload so the text preview has content.
+	const std::string probeText =
+		"first line of the probe\n"
+		"second line with\ta tab\n"
+		"third and final line\n";
+	WriteBytes(root + L"\\uw_m3_probe_a.txt", probeText.data(), probeText.size());
+	WriteBytes(root + L"\\sub\\uw_m3_probe_b.txt", probeText.data(), probeText.size());
+	WriteBytes(root + L"\\sub\\deep\\uw_m3_probe_c.txt", probeText.data(), probeText.size());
+	WriteBytes(root + L"\\uw_m3_probe_hidden.txt", probeText.data(), probeText.size());
+	WriteBytes(root + L"\\unrelated.bin", "\x00\x01\x02\x03", 4);
+	SetFileAttributesW((root + L"\\uw_m3_probe_hidden.txt").c_str(), FILE_ATTRIBUTE_HIDDEN);
+	// The svg deliberately does NOT carry the probe token: the hit-count
+	// assertions below pin exactly the three .txt probes.
+	const std::string svg =
+		"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\">"
+		"<rect width=\"24\" height=\"24\" fill=\"#FF0000\"/></svg>";
+	WriteBytes(root + L"\\uw_m3_icon.svg", svg.data(), svg.size());
+	// A hand-built 24bpp BMP: BITMAPFILEHEADER + BITMAPINFOHEADER, 4x2 pixels
+	// (4px * 3 bytes = 12 — exactly one 4-byte-aligned row, zero padding).
+	{
+		const uint32_t rowBytes = 4 * 3;
+		const uint32_t pixelBytes = rowBytes * 2;
+		const uint32_t fileSize = 14 + 40 + pixelBytes;
+		std::vector<char> bmp(fileSize, 0);
+		auto put32 = [&](size_t at, uint32_t v) { memcpy(bmp.data() + at, &v, 4); };
+		auto put16 = [&](size_t at, uint16_t v) { memcpy(bmp.data() + at, &v, 2); };
+		bmp[0] = 'B'; bmp[1] = 'M';
+		put32(2, fileSize);
+		put32(10, 54);          // pixel data offset
+		put32(14, 40);          // info header size
+		put32(18, 4);           // width
+		put32(22, 2);           // height (bottom-up)
+		put16(26, 1);           // planes
+		put16(28, 24);          // bpp
+		put32(34, pixelBytes);
+		// Solid red rows (BGR order): the content never matters, decode does.
+		// Guard the red channel against the row-padding byte at the tail.
+		for (uint32_t i = 54; i + 2 < fileSize; i += 3) bmp[i + 2] = static_cast<char>(0xE0);
+		WriteBytes(root + L"\\uw_m3_img.bmp", bmp.data(), bmp.size());
+	}
+
+	HWND sink = CreateWindowExW(0, L"Static", nullptr, 0, 0, 0, 0, 0,
+		HWND_MESSAGE, nullptr, nullptr, nullptr);
+	Verify(failures, sink != nullptr, L"m3 sink window created");
+
+	// 8a. Recursive search: generation-fenced, debounced, recursive descent.
+	{
+		DirectorySearchWorker worker{};
+		worker.Start(sink);
+		worker.Request(sink, 5, 100, root, L"uw_m3_probe", false);
+
+		std::vector<FileEntry> hits;
+		bool done = false;
+		std::vector<FileEntry> batch;
+		bool batchDone = false;
+		bool finished = PumpUntil([&] {
+			if (worker.TakeResults(5, 100, batch, batchDone))
+			{
+				hits.insert(hits.end(), batch.begin(), batch.end());
+				if (batchDone) { done = true; return true; }
+			}
+			return false;
+		}, 20000);
+		Verify(failures, finished && done, L"recursive search completes");
+		int fileHits = 0;
+		bool sawDeep = false;
+		bool sawHidden = false;
+		for (const auto& e : hits)
+		{
+			if (e.isDirectory) continue;
+			++fileHits;
+			if (e.fullPath.find(L"deep") != std::wstring::npos) sawDeep = true;
+			if (e.name.find(L"hidden") != std::wstring::npos) sawHidden = true;
+		}
+		Verify(failures, fileHits == 3, L"exactly the three visible probe txt files hit");
+		Verify(failures, sawDeep, L"descent reaches the deepest nesting");
+		Verify(failures, !sawHidden, L"hidden file excluded when not requested");
+
+		// Hidden-inclusive rerun: the hidden probe must now appear.
+		worker.Request(sink, 5, 101, root, L"uw_m3_probe_hidden", true);
+		hits.clear();
+		done = false;
+		finished = PumpUntil([&] {
+			if (worker.TakeResults(5, 101, batch, batchDone))
+			{
+				hits.insert(hits.end(), batch.begin(), batch.end());
+				if (batchDone) { done = true; return true; }
+			}
+			return false;
+		}, 20000);
+		Verify(failures, finished && done, L"hidden-inclusive search completes");
+		bool foundHidden = false;
+		for (const auto& e : hits)
+			if (e.name == L"uw_m3_probe_hidden.txt") foundHidden = true;
+		Verify(failures, foundHidden, L"hidden file found when requested");
+
+		// Generation fencing, content-proven: generation 104 starts scanning
+		// the ENTIRE repo (slow, thousands of files) and is superseded on
+		// the same tick by generation 105 against the small temp root. Every
+		// hit that ever lands for 105 must live inside the temp root — one
+		// leaked repo path means a superseded scan bled into the new one.
+		// (Probing TakeResults with a wrong generation is not a meaningful
+		// test: the consume-once slot erases either way, so refusal and
+		// emptiness are indistinguishable through the API.)
+		worker.Request(sink, 5, 104, L"D:\\sectl\\GoingThrough", L"ixx", false);
+		// Wait until generation 104 is provably LIVE — a first repo batch
+		// must land before the supersede, otherwise the debounce could eat
+		// 104 entirely and the leak assertion below would prove nothing.
+		bool scanLive = false;
+		PumpUntil([&] {
+			if (worker.TakeResults(5, 104, batch, batchDone))
+			{
+				scanLive = !batch.empty();
+				return true;   // parked batch consumed either way
+			}
+			return false;
+		}, 20000);
+		Verify(failures, scanLive, L"repo-wide scan demonstrably running before supersede");
+		worker.Request(sink, 5, 105, root, L"uw_m3_probe", false);
+		hits.clear();
+		done = false;
+		finished = PumpUntil([&] {
+			if (worker.TakeResults(5, 105, batch, batchDone))
+			{
+				hits.insert(hits.end(), batch.begin(), batch.end());
+				if (batchDone) { done = true; return true; }
+			}
+			return false;
+		}, 20000);
+		Verify(failures, finished && done, L"superseding generation completes");
+		bool leaked = false;
+		for (const auto& e : hits)
+			if (e.fullPath.find(root) != 0) leaked = true;
+		Verify(failures, !leaked, L"no hit leaks from the superseded repo-wide scan");
+		Verify(failures, !hits.empty(), L"superseding scan still finds the probes");
+		worker.Stop();
+	}
+
+	// 8b. Preview loader: real decodes through the real worker thread.
+	{
+		PreviewLoader loader{};
+		loader.Start(sink);
+		auto makeEntry = [&](const std::wstring& full, const wchar_t* name, bool dir) {
+			FileEntry e{};
+			e.name = name;
+			e.fullPath = full;
+			e.isDirectory = dir;
+			if (!dir)
+			{
+				if (HANDLE h = CreateFileW(full.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+					h != INVALID_HANDLE_VALUE)
+				{
+					LARGE_INTEGER sz{};
+					GetFileSizeEx(h, &sz);
+					e.size = static_cast<uint64_t>(sz.QuadPart);
+					CloseHandle(h);
+				}
+			}
+			return e;
+		};
+		auto await = [&](uint64_t gen, PreviewData& out) {
+			return PumpUntil([&] { return loader.TakeCompleted(gen, out); }, 15000);
+		};
+
+		// Text: the probe file decodes into its real lines with tab expansion.
+		loader.Request(sink, 200, makeEntry(root + L"\\uw_m3_probe_a.txt", L"uw_m3_probe_a.txt", false));
+		PreviewData data{};
+		Verify(failures, await(200, data), L"text preview arrives");
+		Verify(failures, data.kind == PreviewKind::Text, L"txt classifies as text");
+		Verify(failures, data.textLines.size() == 3, L"three lines decoded");
+		if (data.textLines.size() == 3)
+		{
+			Verify(failures, data.textLines[0] == L"first line of the probe", L"first line exact");
+			Verify(failures, data.textLines[1].find(L"    ") != std::wstring::npos, L"tab expands to spaces");
+		}
+
+		// SVG: raw XML captured for UI-thread rasterization.
+		loader.Request(sink, 201, makeEntry(root + L"\\uw_m3_icon.svg", L"uw_m3_icon.svg", false));
+		Verify(failures, await(201, data), L"svg preview arrives");
+		Verify(failures, data.kind == PreviewKind::Svg, L"svg classifies as svg");
+		Verify(failures, data.svgXml.find("viewBox") != std::string::npos, L"svg xml payload captured");
+
+		// BMP: the hand-built bitmap decodes through WIC at native size.
+		loader.Request(sink, 202, makeEntry(root + L"\\uw_m3_img.bmp", L"uw_m3_img.bmp", false));
+		Verify(failures, await(202, data), L"bmp preview arrives");
+		Verify(failures, data.kind == PreviewKind::Image, L"bmp classifies as image");
+		Verify(failures, data.nativeW == 4 && data.nativeH == 2, L"bmp decodes at native 4x2");
+		Verify(failures, !data.bgraPixels.empty(), L"bmp pixels materialise");
+
+		// Folder: child count counts exactly what is inside.
+		CreateDirectoryW((root + L"\\folderprobe").c_str(), nullptr);
+		WriteBytes(root + L"\\folderprobe\\one.txt", "x", 1);
+		WriteBytes(root + L"\\folderprobe\\two.txt", "x", 1);
+		loader.Request(sink, 203, makeEntry(root + L"\\folderprobe", L"folderprobe", true));
+		Verify(failures, await(203, data), L"folder preview arrives");
+		Verify(failures, data.kind == PreviewKind::Folder, L"directory classifies as folder");
+		Verify(failures, data.childCount == 2, L"child count exact");
+		loader.Stop();
+	}
+
+	if (sink) DestroyWindow(sink);
+	RemoveTreeQuiet(root);
 }
 
 // --- transfer engine smoke (M2) -------------------------------------------------
