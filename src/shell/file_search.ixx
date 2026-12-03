@@ -62,6 +62,21 @@ export bool ExpandAssocCommand(std::wstring_view commandTemplate, std::wstring_v
 // Fallback SQL for the SystemIndex when ISearchQueryHelper is unavailable.
 export std::wstring BuildWindowsSearchSql(std::wstring_view query, size_t maxResults = 12);
 
+// Pure string construction of a SystemIndex SQL query scoped to a directory
+// subtree: "D:\sectl\GoingThrough" -> SCOPE='file:D:/sectl/GoingThrough'.
+// Backslashes become forward slashes, single quotes are doubled, control
+// characters are stripped.
+export std::wstring BuildScopedWindowsSearchSql(
+	std::wstring_view rootDir, std::wstring_view query, size_t maxResults = 100);
+
+// Runs one synchronous scoped SystemIndex OLE DB query; the caller must invoke
+// it on a worker thread in STA. Returns false when Windows Search is
+// unavailable, the connection fails or the query errors out — the caller then
+// falls back to a filesystem scan. On success `out` receives the hits.
+export bool QueryScopedWindowsSearch(
+	std::wstring_view rootDir, std::wstring_view query,
+	std::vector<FileSearchEntry>& out, size_t maxResults = 100);
+
 // Background STA worker querying the Windows Search index with a 120ms
 // debounce; results are posted back as WM_APP_SEARCH_RESULTS(generation).
 export class WindowsSearchWorker
@@ -490,12 +505,185 @@ std::wstring BuildWindowsSearchSql(std::wstring_view query, size_t maxResults)
 		else escaped += ch;
 	}
 	std::wstring sql = L"SELECT TOP " + std::to_wstring(maxResults)
+	+ L" System.ItemNameDisplay, System.ItemPathDisplay, System.ItemType"
+	+ L" FROM SystemIndex"
+	+ L" WHERE System.ItemNameDisplay LIKE '%" + escaped + L"%'"
+	+ L" AND System.ItemPathDisplay IS NOT NULL"
+	+ L" ORDER BY System.DateModified DESC";
+	return sql;
+}
+
+std::wstring BuildScopedWindowsSearchSql(std::wstring_view rootDir, std::wstring_view query, size_t maxResults)
+{
+	auto sanitize = [](std::wstring_view input, bool pathChars) {
+		std::wstring out;
+		out.reserve(input.size() + 8);
+		for (wchar_t ch : input)
+		{
+			if (ch < 32) continue;              // strip control characters
+			if (ch == L'\'') { out += L"''"; continue; }
+			if (pathChars && ch == L'\\') { out += L'/'; continue; }
+			out += ch;
+		}
+		return out;
+	};
+	std::wstring scope = sanitize(rootDir, true);
+	while (scope.size() > 3 && scope.back() == L'/') scope.pop_back();
+	std::wstring escaped = sanitize(query, false);
+
+	std::wstring sql = L"SELECT TOP " + std::to_wstring(maxResults)
 		+ L" System.ItemNameDisplay, System.ItemPathDisplay, System.ItemType"
 		+ L" FROM SystemIndex"
-		+ L" WHERE System.ItemNameDisplay LIKE '%" + escaped + L"%'"
+		+ L" WHERE SCOPE='file:" + scope + L"'"
+		+ L" AND System.ItemNameDisplay LIKE '%" + escaped + L"%'"
 		+ L" AND System.ItemPathDisplay IS NOT NULL"
 		+ L" ORDER BY System.DateModified DESC";
 	return sql;
+}
+
+bool QueryScopedWindowsSearch(std::wstring_view rootDir, std::wstring_view query,
+	std::vector<FileSearchEntry>& out, size_t maxResults)
+{
+	out.clear();
+	if (rootDir.empty() || query.empty()) return false;
+
+	// One-shot OLE DB connection to SystemIndex, mirroring the Spotlight
+	// worker's inline chain verbatim — only the SQL source differs (scoped).
+	Microsoft::WRL::ComPtr<IDBCreateCommand> commandFactory;
+	{
+		Microsoft::WRL::ComPtr<IDataInitialize> dataInit;
+		HRESULT hr = CoCreateInstance(kClsIdMsdainitialize, nullptr, CLSCTX_INPROC_SERVER,
+			kIidIDataInitialize, reinterpret_cast<void**>(dataInit.GetAddressOf()));
+		if (FAILED(hr) || !dataInit) return false;
+		Microsoft::WRL::ComPtr<IUnknown> dsRaw;
+		hr = dataInit->GetDataSource(nullptr, CLSCTX_INPROC_SERVER,
+			const_cast<LPOLESTR>(L"Provider=Search.CollatorDSO;Extended Properties='Application=Windows'"),
+			kIidIDBInitialize, dsRaw.GetAddressOf());
+		Microsoft::WRL::ComPtr<IDBInitialize> ds;
+		if (FAILED(hr) || !dsRaw ||
+			!FsQueryInterface(dsRaw.Get(), kIidIDBInitialize, ds) || !ds)
+			return false;
+		if (FAILED(ds->Initialize())) return false;
+		Microsoft::WRL::ComPtr<IDBCreateSession> session;
+		if (!FsQueryInterface(ds.Get(), kIidIDBCreateSession, session) || !session)
+			return false;
+		Microsoft::WRL::ComPtr<IUnknown> cfRaw;
+		hr = session->CreateSession(nullptr, kIidIDBCreateCommand, cfRaw.GetAddressOf());
+		if (FAILED(hr) || !cfRaw ||
+			!FsQueryInterface(cfRaw.Get(), kIidIDBCreateCommand, commandFactory) || !commandFactory)
+			return false;
+	}
+
+	std::wstring sql = BuildScopedWindowsSearchSql(rootDir, query, maxResults);
+
+	// Row retrieval over a fixed-size row buffer, copied from
+	// WindowsSearchWorker::ThreadMain with the recursion-scope SQL.
+	struct SearchRowBuffer
+	{
+		DBSTATUS nameStatus;
+		DBSTATUS pathStatus;
+		DBSTATUS typeStatus;
+		wchar_t  name[260];
+		wchar_t  path[1024];
+		wchar_t  type[64];
+	};
+
+	bool executed = false;
+	Microsoft::WRL::ComPtr<IUnknown> cmdRaw;
+	if (FAILED(commandFactory->CreateCommand(nullptr, IID_IUnknown, cmdRaw.GetAddressOf())) || !cmdRaw)
+		return false;
+	Microsoft::WRL::ComPtr<ICommandText> commandText;
+	if (!FsQueryInterface(cmdRaw.Get(), kIidICommandText, commandText) ||
+		FAILED(commandText->SetCommandText(kDbGuidDefault, sql.c_str())))
+		return false;
+	Microsoft::WRL::ComPtr<IAccessor> accessor;
+	HACCESSOR hAccessor = DB_NULL_HACCESSOR;
+	if (!FsQueryInterface(commandText.Get(), kIidIAccessor, accessor))
+		return false;
+
+	SearchRowBuffer rowBuf{};
+	DBBINDING bindings[3]{};
+	for (int i = 0; i < 3; ++i)
+	{
+		bindings[i].dwPart     = DBPART_VALUE | DBPART_STATUS;
+		bindings[i].eParamIO   = DBPARAMIO_NOTPARAM;
+		bindings[i].iOrdinal   = static_cast<DBORDINAL>(i + 1);
+		bindings[i].wType      = DBTYPE_WSTR;
+		bindings[i].pTypeInfo  = nullptr;
+		bindings[i].pObject    = nullptr;
+		bindings[i].pBindExt   = nullptr;
+		bindings[i].dwMemOwner = DBMEMOWNER_CLIENTOWNED;
+		bindings[i].bPrecision = 0;
+		bindings[i].bScale     = 0;
+	}
+	bindings[0].obValue  = offsetof(SearchRowBuffer, name);
+	bindings[0].obStatus = offsetof(SearchRowBuffer, nameStatus);
+	bindings[0].cbMaxLen = sizeof(rowBuf.name);
+	bindings[1].obValue  = offsetof(SearchRowBuffer, path);
+	bindings[1].obStatus = offsetof(SearchRowBuffer, pathStatus);
+	bindings[1].cbMaxLen = sizeof(rowBuf.path);
+	bindings[2].obValue  = offsetof(SearchRowBuffer, type);
+	bindings[2].obStatus = offsetof(SearchRowBuffer, typeStatus);
+	bindings[2].cbMaxLen = sizeof(rowBuf.type);
+
+	if (FAILED(accessor->CreateAccessor(DBACCESSOR_ROWDATA, 3, bindings,
+			sizeof(SearchRowBuffer), &hAccessor, nullptr)))
+		return false;
+
+	Microsoft::WRL::ComPtr<IUnknown> rowsetRaw;
+	Microsoft::WRL::ComPtr<IRowset> rowset;
+	if (SUCCEEDED(commandText->Execute(nullptr, kIidIRowset, nullptr, nullptr,
+			rowsetRaw.GetAddressOf())) && rowsetRaw &&
+		FsQueryInterface(rowsetRaw.Get(), kIidIRowset, rowset))
+	{
+		executed = true;
+		for (;;)
+		{
+			HROW   hRow    = 0;
+			HROW*  pRows   = &hRow;
+			DBCOUNTITEM obtained = 0;
+			HRESULT hrRows = rowset->GetNextRows(DB_NULL_HCHAPTER, 0, 1, &obtained, &pRows);
+			if (FAILED(hrRows) || obtained == 0 || !hRow) break;
+
+			memset(&rowBuf, 0, sizeof(rowBuf));
+			if (SUCCEEDED(rowset->GetData(hRow, hAccessor, &rowBuf)) &&
+				rowBuf.pathStatus == DBSTATUS_S_OK)
+			{
+				rowBuf.name[259]  = L'\0';
+				rowBuf.path[1023] = L'\0';
+				rowBuf.type[63]   = L'\0';
+				std::wstring path = rowBuf.path;
+				std::wstring name = rowBuf.nameStatus == DBSTATUS_S_OK ? rowBuf.name : L"";
+				std::wstring type = rowBuf.typeStatus == DBSTATUS_S_OK ? rowBuf.type : L"";
+
+				bool skip = path.empty() || FsContainsCI(path, L"$Recycle.Bin");
+				std::error_code ec;
+				if (!skip && !std::filesystem::exists(std::filesystem::path(path), ec))
+					skip = true;
+
+				if (!skip)
+				{
+					FileSearchEntry fe{};
+					std::filesystem::path p(path);
+					if (name.empty()) name = p.filename().wstring();
+					bool isDir = FsContainsCI(type, L"Directory") ||
+						std::filesystem::is_directory(p, ec);
+					ec.clear();
+					fe.name        = std::move(name);
+					fe.fullPath    = path;
+					fe.parentDir   = p.parent_path().wstring();
+					fe.isDirectory = isDir;
+					fe.fromIndex   = true;
+					if (!isDir)
+						fe.extension = FsLower(p.extension().wstring());
+					out.push_back(std::move(fe));
+				}
+			}
+			rowset->ReleaseRows(1, &hRow, nullptr, nullptr, nullptr);
+		}
+	}
+	accessor->ReleaseAccessor(hAccessor, nullptr);
+	return executed;
 }
 
 // ---------------------------------------------------------------------------

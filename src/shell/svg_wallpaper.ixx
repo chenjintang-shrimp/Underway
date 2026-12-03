@@ -23,6 +23,18 @@ export Microsoft::WRL::ComPtr<ID2D1Bitmap> RasterizeEmbeddedSvg(
 	float              widthDip,
 	float              heightDip);
 
+// Rasterizes in-memory SVG markup, aspect-preserving contain-fit onto a
+// transparent backing (Quick Look preview). Reports the parsed viewBox
+// dimensions (the 1920x1080 fallback applies when no viewBox is present).
+export Microsoft::WRL::ComPtr<ID2D1Bitmap> RasterizeSvgMemory(
+	ID2D1Factory*      factory,
+	ID2D1RenderTarget* hostTarget,
+	std::string_view   xml,
+	float              maxW,
+	float              maxH,
+	float&             outVbW,
+	float&             outVbH);
+
 module :private;
 
 namespace
@@ -315,6 +327,31 @@ static bool BuildPolygonGeometry(
 	return SUCCEEDED(sink->Close());
 }
 
+// Open-figure variant for <polyline>: same geometry pipeline but the figure
+// stays open so strokes do not close the loop. Filling an open figure is
+// still meaningful — D2D implicitly closes it, matching the SVG spec.
+static bool BuildPolylineGeometry(
+	ID2D1Factory*                             factory,
+	const std::vector<D2D1_POINT_2F>&         pts,
+	Microsoft::WRL::ComPtr<ID2D1PathGeometry>& outGeom,
+	D2D1_RECT_F&                              outBounds)
+{
+	if (pts.size() < 2) return false;
+	if (FAILED(factory->CreatePathGeometry(&outGeom))) return false;
+	Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+	if (FAILED(outGeom->Open(&sink))) return false;
+
+	outBounds = {pts[0].x, pts[0].y, pts[0].x, pts[0].y};
+	sink->BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
+	for (size_t i = 1; i < pts.size(); ++i)
+	{
+		sink->AddLine(pts[i]);
+		ExpandBounds(outBounds, pts[i].x, pts[i].y);
+	}
+	sink->EndFigure(D2D1_FIGURE_END_OPEN);
+	return SUCCEEDED(sink->Close());
+}
+
 static bool BuildPathGeometryMLZ(
 	ID2D1Factory*                              factory,
 	std::string_view                           d,
@@ -405,25 +442,23 @@ static bool BuildPathGeometryMLZ(
 }
 } // namespace
 
-Microsoft::WRL::ComPtr<ID2D1Bitmap> RasterizeEmbeddedSvg(
+namespace
+{
+// Shared rasterization core: cover-fit with opaque backdrop for the embedded
+// wallpaper, contain-fit with transparent backing for Quick Look previews.
+Microsoft::WRL::ComPtr<ID2D1Bitmap> RasterizeSvgXmlCore(
 	ID2D1Factory*      factory,
 	ID2D1RenderTarget* hostTarget,
-	UINT               resourceId,
+	std::string_view   xml,
 	float              widthDip,
-	float              heightDip)
+	float              heightDip,
+	bool               containMode,
+	bool               opaqueBackdrop,
+	float*             outVbW,
+	float*             outVbH)
 {
 	if (!factory || !hostTarget || widthDip <= 0.f || heightDip <= 0.f)
 		return nullptr;
-
-	HMODULE hMod  = GetModuleHandleW(nullptr);
-	HRSRC   hRes  = FindResourceW(hMod, MAKEINTRESOURCEW(resourceId), RT_RCDATA);
-	HGLOBAL hData = hRes ? LoadResource(hMod, hRes) : nullptr;
-	DWORD   size  = hRes ? SizeofResource(hMod, hRes) : 0;
-	void*   bytes = hData ? LockResource(hData) : nullptr;
-	if (!bytes || size == 0)
-		return nullptr;
-
-	std::string_view xml(static_cast<const char*>(bytes), size);
 
 	Microsoft::WRL::ComPtr<ID2D1BitmapRenderTarget> compatTarget;
 	if (FAILED(hostTarget->CreateCompatibleRenderTarget(D2D1::SizeF(widthDip, heightDip), &compatTarget)))
@@ -448,12 +483,14 @@ Microsoft::WRL::ComPtr<ID2D1Bitmap> RasterizeEmbeddedSvg(
 	std::vector<GroupState> groupStack;
 
 	compatTarget->BeginDraw();
-	compatTarget->Clear(D2D1::ColorF(0x12141D, 1.f));
+	compatTarget->Clear(opaqueBackdrop ? D2D1::ColorF(0x12141D, 1.f) : D2D1::ColorF(0x000000, 0.f));
 	compatTarget->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
 	auto initGroupStack = [&]() {
 		if (!groupStack.empty()) return;
-		float scale = (std::max)(widthDip / vbW, heightDip / vbH);
+		float scale = containMode
+			? (std::min)(widthDip / vbW, heightDip / vbH)
+			: (std::max)(widthDip / vbW, heightDip / vbH);
 		float tx    = (widthDip - vbW * scale) * 0.5f - vbX * scale;
 		float ty    = (heightDip - vbH * scale) * 0.5f - vbY * scale;
 		D2D1_MATRIX_3X2_F root =
@@ -605,6 +642,87 @@ Microsoft::WRL::ComPtr<ID2D1Bitmap> RasterizeEmbeddedSvg(
 			continue;
 		}
 
+		if (name == "circle")
+		{
+			float cx = ParseFloat(GetAttr(tag, "cx"), 0.f);
+			float cy = ParseFloat(GetAttr(tag, "cy"), 0.f);
+			float cr = ParseFloat(GetAttr(tag, "r"), 0.f);
+			if (cr > 0.f)
+			{
+				D2D1_ELLIPSE ellipse = D2D1::Ellipse(D2D1::Point2F(cx, cy), cr, cr);
+				D2D1_RECT_F  bounds{cx - cr, cy - cr, cx + cr, cy + cr};
+				float baseOp = curState.opacity * ParseFloat(GetAttr(tag, "opacity"), 1.f);
+				float fillOp = ParseFloat(GetAttr(tag, "fill-opacity"), 1.f) * baseOp;
+				if (auto brush = ctx.CreatePaintBrush(resolveFill(GetAttr(tag, "fill")), fillOp, bounds))
+					compatTarget->FillEllipse(ellipse, brush.Get());
+
+				auto strokeSpec = GetAttr(tag, "stroke");
+				if (!strokeSpec.empty() && strokeSpec != "none")
+				{
+					float strokeOp    = ParseFloat(GetAttr(tag, "stroke-opacity"), 1.f) * baseOp;
+					float strokeWidth = ParseFloat(GetAttr(tag, "stroke-width"), 1.f);
+					if (auto strokeBrush = ctx.CreatePaintBrush(strokeSpec, strokeOp, bounds))
+						compatTarget->DrawEllipse(ellipse, strokeBrush.Get(), strokeWidth);
+				}
+			}
+			continue;
+		}
+
+		if (name == "line")
+		{
+			float x1 = ParseFloat(GetAttr(tag, "x1"), 0.f);
+			float y1 = ParseFloat(GetAttr(tag, "y1"), 0.f);
+			float x2 = ParseFloat(GetAttr(tag, "x2"), 0.f);
+			float y2 = ParseFloat(GetAttr(tag, "y2"), 0.f);
+			auto strokeSpec = GetAttr(tag, "stroke");
+			if (!strokeSpec.empty() && strokeSpec != "none")
+			{
+				D2D1_RECT_F bounds{
+					(std::min)(x1, x2), (std::min)(y1, y2),
+					(std::max)(x1, x2), (std::max)(y1, y2)};
+				float strokeOp    = curState.opacity * ParseFloat(GetAttr(tag, "opacity"), 1.f)
+					* ParseFloat(GetAttr(tag, "stroke-opacity"), 1.f);
+				float strokeWidth = ParseFloat(GetAttr(tag, "stroke-width"), 1.f);
+				if (auto strokeBrush = ctx.CreatePaintBrush(strokeSpec, strokeOp, bounds))
+				{
+					bool roundCap = GetAttr(tag, "stroke-linecap") == "round";
+					compatTarget->DrawLine(D2D1::Point2F(x1, y1), D2D1::Point2F(x2, y2),
+						strokeBrush.Get(), strokeWidth, roundCap ? ctx.roundStroke.Get() : nullptr);
+				}
+			}
+			continue;
+		}
+
+		if (name == "polyline")
+		{
+			Microsoft::WRL::ComPtr<ID2D1PathGeometry> geom;
+			D2D1_RECT_F bounds{};
+			if (!BuildPolylineGeometry(factory, ParsePointList(GetAttr(tag, "points")), geom, bounds) || !geom)
+				continue;
+
+			float baseOp = curState.opacity * ParseFloat(GetAttr(tag, "opacity"), 1.f);
+			float fillOp = ParseFloat(GetAttr(tag, "fill-opacity"), 1.f) * baseOp;
+			if (auto fillBrush = ctx.CreatePaintBrush(resolveFill(GetAttr(tag, "fill")), fillOp, bounds))
+				compatTarget->FillGeometry(geom.Get(), fillBrush.Get());
+
+			auto strokeSpec = GetAttr(tag, "stroke");
+			if (!strokeSpec.empty() && strokeSpec != "none")
+			{
+				float strokeOp    = ParseFloat(GetAttr(tag, "stroke-opacity"), 1.f) * baseOp;
+				float strokeWidth = ParseFloat(GetAttr(tag, "stroke-width"), 1.f);
+				if (auto strokeBrush = ctx.CreatePaintBrush(strokeSpec, strokeOp, bounds))
+				{
+					bool roundJoin = GetAttr(tag, "stroke-linejoin") == "round";
+					compatTarget->DrawGeometry(
+						geom.Get(),
+						strokeBrush.Get(),
+						strokeWidth,
+						roundJoin ? ctx.roundStroke.Get() : nullptr);
+				}
+			}
+			continue;
+		}
+
 		if (name == "polygon" || name == "path")
 		{
 			Microsoft::WRL::ComPtr<ID2D1PathGeometry> geom;
@@ -647,8 +765,52 @@ Microsoft::WRL::ComPtr<ID2D1Bitmap> RasterizeEmbeddedSvg(
 	if (FAILED(compatTarget->EndDraw()))
 		return nullptr;
 
+	if (outVbW) *outVbW = vbW;
+	if (outVbH) *outVbH = vbH;
+
 	Microsoft::WRL::ComPtr<ID2D1Bitmap> result;
 	if (FAILED(compatTarget->GetBitmap(&result)))
 		return nullptr;
 	return result;
+}
+} // namespace
+
+Microsoft::WRL::ComPtr<ID2D1Bitmap> RasterizeEmbeddedSvg(
+	ID2D1Factory*      factory,
+	ID2D1RenderTarget* hostTarget,
+	UINT               resourceId,
+	float              widthDip,
+	float              heightDip)
+{
+	if (!factory || !hostTarget || widthDip <= 0.f || heightDip <= 0.f)
+		return nullptr;
+
+	HMODULE hMod  = GetModuleHandleW(nullptr);
+	HRSRC   hRes  = FindResourceW(hMod, MAKEINTRESOURCEW(resourceId), RT_RCDATA);
+	HGLOBAL hData = hRes ? LoadResource(hMod, hRes) : nullptr;
+	DWORD   size  = hRes ? SizeofResource(hMod, hRes) : 0;
+	void*   bytes = hData ? LockResource(hData) : nullptr;
+	if (!bytes || size == 0)
+		return nullptr;
+
+	return RasterizeSvgXmlCore(factory, hostTarget,
+		std::string_view(static_cast<const char*>(bytes), size),
+		widthDip, heightDip, false, true, nullptr, nullptr);
+}
+
+Microsoft::WRL::ComPtr<ID2D1Bitmap> RasterizeSvgMemory(
+	ID2D1Factory*      factory,
+	ID2D1RenderTarget* hostTarget,
+	std::string_view   xml,
+	float              maxW,
+	float              maxH,
+	float&             outVbW,
+	float&             outVbH)
+{
+	outVbW = 0.f;
+	outVbH = 0.f;
+	if (!factory || !hostTarget || xml.empty() || maxW <= 0.f || maxH <= 0.f)
+		return nullptr;
+	return RasterizeSvgXmlCore(factory, hostTarget, xml, maxW, maxH,
+		true, false, &outVbW, &outVbH);
 }
