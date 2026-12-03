@@ -29,7 +29,10 @@ import shell.sys_status;
 import shell.desktop;
 import shell.window_mgr;
 import shell.alt_tab;
+import shell.popup_menu;
 import files.layout;
+import files.model;
+import files.transfer_model;
 
 namespace
 {
@@ -1345,6 +1348,695 @@ void TestFilesLayoutAndCsdHitTest()
 	}
 }
 
+void TestFilesModelSortingAndFormat()
+{
+	// 1. Natural ordering: digit runs compare numerically.
+	CHECK(CompareNaturalCI(L"file2", L"file10") < 0);
+	CHECK(CompareNaturalCI(L"file10", L"file2") > 0);
+	CHECK(CompareNaturalCI(L"File2", L"file2") != 0);   // case tiebreak is deterministic, never equal-by-case
+	CHECK(CompareNaturalCI(L"abc", L"abd") < 0);
+	CHECK(CompareNaturalCI(L"abc", L"abc") == 0);
+	CHECK(CompareNaturalCI(L"x7y", L"x07y") < 0);       // fewer leading zeros first when numerically equal
+	CHECK(CompareNaturalCI(L"x07z", L"x7y") > 0);       // but the body letters still dominate the padding
+
+	// 2. Folders pin above files in BOTH directions; column direction applies
+	// inside each group only; the Name tiebreak never reverses.
+	auto entry = [](const wchar_t* name, uint64_t size, bool dir, uint64_t ticks = 0) {
+		FileEntry e{};
+		e.name = name;
+		e.size = size;
+		e.isDirectory = dir;
+		e.mtimeUtc.dwLowDateTime = static_cast<DWORD>(ticks & 0xffffffffu);
+		e.mtimeUtc.dwHighDateTime = static_cast<DWORD>(ticks >> 32);
+		return e;
+	};
+	{
+		std::vector<FileEntry> v{
+			entry(L"zeta.txt", 10, false),
+			entry(L"beta", 0, true),
+			entry(L"alpha.txt", 30, false),
+			entry(L"alpha", 0, true),
+		};
+		SortFileEntries(v, {SortColumn::Name, true});
+		CHECK(v[0].name == L"alpha");
+		CHECK(v[1].name == L"beta");
+		CHECK(v[2].name == L"alpha.txt");
+		CHECK(v[3].name == L"zeta.txt");
+
+		SortFileEntries(v, {SortColumn::Name, false});
+		CHECK(v[0].name == L"beta");     // folders still first, descending inside
+		CHECK(v[1].name == L"alpha");
+		CHECK(v[2].name == L"zeta.txt");
+		CHECK(v[3].name == L"alpha.txt");
+	}
+	{
+		std::vector<FileEntry> v{
+			entry(L"big.txt", 300, false),
+			entry(L"small.txt", 1, false),
+			entry(L"mid.txt", 20, false),
+			entry(L"tie_b.txt", 20, false),
+			entry(L"tie_a.txt", 20, false),
+		};
+		SortFileEntries(v, {SortColumn::Size, false});
+		CHECK(v[0].name == L"big.txt");
+		// Equal sizes: ascending Name tiebreak even in descending mode —
+		// mid/tie_a/tie_b all carry 20 bytes and order alphabetically.
+		CHECK(v[1].name == L"mid.txt");
+		CHECK(v[2].name == L"tie_a.txt");
+		CHECK(v[3].name == L"tie_b.txt");
+		CHECK(v[4].name == L"small.txt");
+	}
+	{
+		std::vector<FileEntry> v{
+			entry(L"old.txt", 0, false, 100),
+			entry(L"new.txt", 0, false, 900),
+			entry(L"mid.txt", 0, false, 500),
+		};
+		SortFileEntries(v, {SortColumn::Modified, true});
+		CHECK(v[0].name == L"old.txt");
+		CHECK(v[2].name == L"new.txt");
+	}
+
+	// 3. Size formatting boundary pins (the rules are locked in the comment).
+	CHECK(FormatFileSize(0) == L"0 B");
+	CHECK(FormatFileSize(1023) == L"1023 B");
+	CHECK(FormatFileSize(1024) == L"1.0 KB");
+	CHECK(FormatFileSize(4301) == L"4.2 KB");
+	CHECK(FormatFileSize(18841) == L"18.4 KB");
+	CHECK(FormatFileSize(1024 * 1024) == L"1.0 MB");
+	CHECK(FormatFileSize(642ull * 1024 * 1024) == L"642 MB");
+	CHECK(FormatFileSize(1342177280ull) == L"1.25 GB");  // 1.25 GB exactly
+
+	// 4. Modified-time four-state rendering with fixed local clock fixtures.
+	SYSTEMTIME now{};
+	now.wYear = 2025; now.wMonth = 11; now.wDay = 28; now.wHour = 20; now.wMinute = 0;
+	auto stamp = [&](int y, int m, int d, int h, int min) {
+		SYSTEMTIME st{};
+		st.wYear = static_cast<WORD>(y); st.wMonth = static_cast<WORD>(m);
+		st.wDay = static_cast<WORD>(d); st.wHour = static_cast<WORD>(h);
+		st.wMinute = static_cast<WORD>(min);
+		return st;
+	};
+	CHECK(FormatModifiedTime(stamp(2025, 11, 28, 14, 20), now) == L"Today 14:20");
+	CHECK(FormatModifiedTime(stamp(2025, 11, 27, 18, 12), now) == L"Yesterday 18:12");
+	CHECK(FormatModifiedTime(stamp(2025, 11, 20, 9, 5), now) == L"Nov 20 09:05");
+	CHECK(FormatModifiedTime(stamp(2024, 3, 5, 9, 5), now) == L"2024-03-05");
+	// Year boundary: Dec 31 vs Jan 1 must read as yesterday, not random.
+	SYSTEMTIME newYear{};
+	newYear.wYear = 2026; newYear.wMonth = 1; newYear.wDay = 1; newYear.wHour = 9;
+	CHECK(FormatModifiedTime(stamp(2025, 12, 31, 23, 59), newYear) == L"Yesterday 23:59");
+}
+
+void TestFilesBreadcrumbsAndTabs()
+{
+	// 1. Drive path splitting with cumulative targets.
+	{
+		const auto segs = SplitPathBreadcrumbs(L"D:\\sectl\\GoingThrough\\src");
+		CHECK(segs.size() == 4);
+		CHECK(segs[0].label == L"D:");
+		CHECK(segs[0].fullPath == L"D:\\");
+		CHECK(segs[0].isRoot);
+		CHECK(segs[1].label == L"sectl");
+		CHECK(segs[1].fullPath == L"D:\\sectl");
+		CHECK(segs[3].label == L"src");
+		CHECK(segs[3].fullPath == L"D:\\sectl\\GoingThrough\\src");
+	}
+	// Trailing separators and forward slashes normalize away.
+	{
+		const auto segs = SplitPathBreadcrumbs(L"D:/a/b/");
+		CHECK(segs.size() == 3);
+		CHECK(segs.back().fullPath == L"D:\\a\\b");
+	}
+	// Bare drive root: one segment.
+	{
+		const auto segs = SplitPathBreadcrumbs(L"D:\\");
+		CHECK(segs.size() == 1);
+		CHECK(segs[0].label == L"D:");
+		CHECK(segs[0].fullPath == L"D:\\");
+	}
+	// UNC: \\server\share is ONE root segment; deeper parts split normally.
+	{
+		const auto segs = SplitPathBreadcrumbs(L"\\\\nas\\media\\movies\\x");
+		CHECK(segs.size() == 3);
+		CHECK(segs[0].isRoot);
+		CHECK(segs[0].label == L"media");
+		CHECK(segs[0].fullPath == L"\\\\nas\\media");
+		CHECK(segs[1].label == L"movies");
+		CHECK(segs[1].fullPath == L"\\\\nas\\media\\movies");
+	}
+
+	// 2. Parents.
+	CHECK(ParentDirectoryPath(L"D:\\a\\b") == L"D:\\a");
+	CHECK(ParentDirectoryPath(L"D:\\a") == L"D:\\");
+	CHECK(ParentDirectoryPath(L"D:\\").empty());
+	CHECK(ParentDirectoryPath(L"D:").empty());
+	CHECK(ParentDirectoryPath(L"\\\\nas\\media").empty());
+	CHECK(ParentDirectoryPath(L"\\\\nas\\media\\x") == L"\\\\nas\\media");
+
+	// 3. Tab titles: leaf only, never the parent chain.
+	CHECK(TabTitleForPath(L"D:\\sectl\\GoingThrough\\src") == L"src");
+	CHECK(TabTitleForPath(L"D:\\") == L"D:");
+	CHECK(TabTitleForPath(L"\\\\nas\\media") == L"media");
+
+	// 4. Breadcrumb overflow: the leaf never folds; ancestors collapse left.
+	{
+		const std::vector<float> widths{30.f, 80.f, 120.f, 40.f};
+		auto clip = ComputeBreadcrumbClips(400.f, widths, 14.f, 22.f);
+		CHECK(!clip.leadingEllipsis);
+		CHECK(clip.firstVisible == 0);
+		clip = ComputeBreadcrumbClips(150.f, widths, 14.f, 22.f);
+		CHECK(clip.leadingEllipsis);
+		CHECK(clip.firstVisible == 3);   // only the leaf fits with the ellipsis
+		CHECK(ComputeBreadcrumbClips(150.f, widths, 14.f, 22.f).firstVisible == 3);
+	}
+
+	// 5. Tab lifecycle and history discipline.
+	TabManager tm{};
+	tm.NewTab(L"D:\\a");
+	tm.Navigate(L"D:\\a\\b");
+	tm.Navigate(L"D:\\a\\b\\c");
+	CHECK(tm.CanGoBack());
+	CHECK(!tm.CanGoForward());
+	CHECK(tm.GoBack());
+	CHECK(tm.Active()->currentPath == L"D:\\a\\b");
+	CHECK(tm.CanGoForward());
+	// Navigating elsewhere truncates the forward branch.
+	tm.Navigate(L"D:\\x");
+	CHECK(!tm.CanGoForward());
+	CHECK(tm.Active()->currentPath == L"D:\\x");
+	// Navigating to the CURRENT path refreshes in place instead of duplicating.
+	const size_t depth = tm.Active()->history.size();
+	tm.Navigate(L"D:\\x");
+	CHECK(tm.Active()->history.size() == depth);
+
+	// 6. Tab bar visibility: exactly the 2+ rule.
+	TabManager tm2{};
+	tm2.NewTab(L"D:\\a");
+	CHECK(!tm2.ShouldShowTabBar());
+	tm2.NewTab(L"D:\\b");
+	CHECK(tm2.ShouldShowTabBar());
+	CHECK(tm2.activeIndex == 1);
+	tm2.SwitchTo(0);
+	CHECK(tm2.activeIndex == 0);
+	tm2.CycleTab(1);
+	CHECK(tm2.activeIndex == 1);
+	tm2.CycleTab(1);
+	CHECK(tm2.activeIndex == 0);   // wraps around
+	// Closing the active tab activates the sliding neighbour.
+	tm2.SwitchTo(0);
+	CHECK(!tm2.CloseTab(0));
+	CHECK(tm2.activeIndex == 0);
+	CHECK(tm2.tabs.size() == 1);
+	// Closing the last tab reports the window must close.
+	CHECK(tm2.CloseTab(0));
+	CHECK(tm2.tabs.empty());
+}
+
+void TestFilesBookmarksAndVirtualScroll()
+{
+	// 1. Round-trip with comment/blank passthrough and case-insensitive dedupe.
+	auto lines = ParseBookmarksConfig(
+		L"# my bookmarks\n"
+		L"\n"
+		L"GoingThrough|D:\\sectl\\GoingThrough\n"
+		L"projects|D:\\projects\n");
+	CHECK(lines.size() == 4);
+	CHECK(!lines[0].isBookmark);
+	CHECK(lines[0].raw == L"# my bookmarks");
+	CHECK(lines[2].isBookmark);
+	CHECK(lines[2].record.label == L"GoingThrough");
+	CHECK(lines[2].record.path == L"D:\\sectl\\GoingThrough");
+
+	CHECK(BookmarkContains(lines, L"d:\\SECTL\\goingthrough"));  // case-insensitive
+	CHECK(!BookmarkAdd(lines, L"GoingThrough", L"D:\\sectl\\GoingThrough"));  // exact dup: no change
+	CHECK(lines.size() == 4);
+	CHECK(BookmarkAdd(lines, L"Renamed", L"D:\\SECTL\\GoingThrough"));        // path dup: label refresh
+	CHECK(lines.size() == 4);
+	CHECK(lines[2].record.label == L"Renamed");
+	CHECK(BookmarkRemove(lines, L"d:\\projects"));
+	CHECK(!BookmarkContains(lines, L"D:\\projects"));
+
+	const std::wstring saved = SerializeBookmarksConfig(lines);
+	CHECK(saved.find(L"# my bookmarks") != std::wstring::npos);
+	CHECK(saved.find(L"Renamed|D:\\sectl\\GoingThrough") != std::wstring::npos);
+	// Parse → serialize → parse is a fixpoint.
+	const auto again = ParseBookmarksConfig(saved);
+	CHECK(SerializeBookmarksConfig(again) == saved);
+
+	// 2. Drive usage math.
+	DriveInfo drive{};
+	CHECK(DriveUsageRatio(drive) == 0.f);          // total=0: no bar, no division by zero
+	drive.totalBytes = 1000;
+	drive.freeBytes  = 200;
+	CHECK_NEAR(DriveUsageRatio(drive), 0.8f, 1e-4f);
+	CHECK(!IsDriveNearFull(0.84f));
+	CHECK(IsDriveNearFull(0.85f));
+	CHECK(IsDriveNearFull(0.999f));
+
+	// 3. Virtual scroll band: one row of buffer on each side, clamped to ends.
+	{
+		const auto r = ComputeVisibleRowRange(0.f, 200.f, 38.f, 100);
+		CHECK(r.begin == 0);
+		CHECK(r.end == 7);        // floor(200/38)=5 rows visible + 1 buffer below
+		const auto mid = ComputeVisibleRowRange(380.f, 200.f, 38.f, 100);
+		CHECK(mid.begin == 9);    // floor(380/38)=10 − 1 buffer above
+		CHECK(mid.end == 17);
+		const auto tail = ComputeVisibleRowRange(3800.f, 200.f, 38.f, 100);
+		CHECK(tail.end == 100);   // clamped at the end
+		CHECK(ComputeVisibleRowRange(0.f, 200.f, 38.f, 0).end == 0);
+	}
+
+	// 4. Scroll clamping and row visibility.
+	CHECK_NEAR(ClampScrollOffset(-50.f, 200.f, 38.f, 100), 0.f, 1e-4f);
+	CHECK_NEAR(ClampScrollOffset(99999.f, 200.f, 38.f, 100), 3600.f, 1e-4f);
+	CHECK_NEAR(ClampScrollOffset(100.f, 200.f, 38.f, 3), 0.f, 1e-4f);  // content shorter than viewport
+	CHECK_NEAR(EnsureRowVisibleScroll(0.f, 20, 200.f, 38.f), 20 * 38.f + 38.f - 200.f, 1e-2f);
+	CHECK_NEAR(EnsureRowVisibleScroll(500.f, 0, 200.f, 38.f), 0.f, 1e-4f);
+	CHECK_NEAR(EnsureRowVisibleScroll(100.f, 4, 200.f, 38.f), 100.f, 1e-4f);  // already visible: unchanged
+}
+
+void TestFilesContextMenuAndPopupRect()
+{
+	// 1. The M2 menu contract: zero disabled placeholders — a verb either
+	// exists in the menu or does not appear at all. Non-separator items in
+	// order form the exact shape.
+	auto idsOf = [](const std::vector<FilesMenuItem>& items) {
+		std::vector<int> ids;
+		for (const auto& item : items)
+			if (!item.separator) ids.push_back(item.id);
+		return ids;
+	};
+	auto idsEqual = [](const std::vector<int>& actual, std::initializer_list<int> expected) {
+		if (actual.size() != expected.size()) return false;
+		size_t i = 0;
+		for (const int id : expected)
+			if (actual[i++] != id) return false;
+		return true;
+	};
+
+	// 2. Target-specific shapes (no clipboard files, single selection).
+	{
+		const auto folder = BuildFilesContextMenuItems(FilesMenuTarget::FolderRow, false, false);
+		CHECK(idsEqual(idsOf(folder), {kFilesOpen, kFilesOpenNewTab, kFilesOpenTerminal,
+			kFilesCut, kFilesCopy, kFilesCopyPath, kFilesRename, kFilesPinSidebar, kFilesMoveTrash}));
+
+		const auto pinned = BuildFilesContextMenuItems(FilesMenuTarget::FolderRow, true, false);
+		bool hasUnpin = false, hasPin = false;
+		for (const auto& item : pinned)
+		{
+			if (item.id == kFilesUnpinSidebar) hasUnpin = true;
+			if (item.id == kFilesPinSidebar)   hasPin = true;
+		}
+		CHECK(hasUnpin && !hasPin);   // exactly one of the pair, never both
+
+		const auto file = BuildFilesContextMenuItems(FilesMenuTarget::FileRow, false, false);
+		CHECK(idsEqual(idsOf(file), {kFilesOpen, kFilesOpenTerminal,
+			kFilesCut, kFilesCopy, kFilesCopyPath, kFilesRename, kFilesMoveTrash}));
+		// Files never offer paste-into or the sidebar pin pair.
+		for (const auto& item : file)
+		{
+			CHECK(item.id != kFilesPaste);
+			CHECK(item.id != kFilesPinSidebar && item.id != kFilesUnpinSidebar);
+		}
+
+		const auto empty = BuildFilesContextMenuItems(FilesMenuTarget::EmptyArea, false, true);
+		bool foundToggle = false;
+		for (const auto& item : empty)
+			if (item.id == kFilesToggleHidden)
+			{
+				foundToggle = true;
+				CHECK(item.checked);      // showHidden=true mirrors the checkmark
+				CHECK(item.checkable);    // the gutter reservation rides on this
+			}
+		CHECK(foundToggle);
+
+		const auto bm = BuildFilesContextMenuItems(FilesMenuTarget::SidebarBookmark, true, false);
+		CHECK(idsEqual(idsOf(bm), {kFilesOpen, kFilesOpenNewTab, kFilesUnpinSidebar}));
+	}
+
+	// 3. Cursor-anchored placement: free space keeps the cursor corner;
+	// screen edges flip the menu left/up; the 8 DIP margin always holds.
+	{
+		const RECT free = ComputeContextMenuWindowRect(400.f, 300.f, 200, 150, 1920.f, 1080.f);
+		CHECK(free.left == 400);
+		CHECK(free.top == 300);
+		CHECK(free.right - free.left == 200);
+
+		const RECT rightEdge = ComputeContextMenuWindowRect(1900.f, 300.f, 200, 150, 1920.f, 1080.f);
+		CHECK(rightEdge.right <= 1920 - 8);
+		CHECK(rightEdge.left < 1900);   // flipped left of the cursor
+
+		const RECT bottomEdge = ComputeContextMenuWindowRect(400.f, 1070.f, 200, 150, 1920.f, 1080.f);
+		CHECK(bottomEdge.bottom <= 1080 - 8);
+		CHECK(bottomEdge.top < 1070);   // flipped up
+
+		const RECT corner = ComputeContextMenuWindowRect(1919.f, 1079.f, 280, 2000, 1920.f, 1080.f);
+		CHECK(corner.left >= 8);
+		CHECK(corner.top >= 8);
+		CHECK(corner.right <= 1920 - 8);
+		CHECK(corner.bottom <= 1080 - 8);
+	}
+
+	// 4. The dash-centred placement must stay bit-exact frozen.
+	{
+		const RECT dash = ComputePopupMenuWindowRect(960.f, 1060.f, 200, 150, 1920.f, 1080.f);
+		CHECK(dash.left == 960 - 100);
+		CHECK(dash.top == 1060 - 8 - 150);   // above the anchor with the 8 DIP gap
+	}
+}
+
+// --- M2: transfer model --------------------------------------------------------------
+
+void TestFilesTransferModel()
+{
+	// 1. Volume detection: same drive letter case-insensitively, UNC roots
+	// by share, mixed drive/UNC never the same volume.
+	CHECK(ArePathsLikelySameVolume(L"D:\\a", L"d:\\b\\c"));
+	CHECK(!ArePathsLikelySameVolume(L"D:\\a", L"C:\\a"));
+	CHECK(ArePathsLikelySameVolume(L"\\\\srv\\share\\a", L"\\\\SRV\\share\\b"));
+	CHECK(!ArePathsLikelySameVolume(L"\\\\srv\\share\\a", L"D:\\a"));
+	CHECK(!ArePathsLikelySameVolume(L"\\\\srv\\one\\a", L"\\\\srv\\two\\a"));
+
+	// 2. Descendant guard: exact boundary semantics — a sibling whose name
+	// merely shares a prefix must NOT count as a descendant.
+	CHECK(IsSameOrDescendantPath(L"D:\\a", L"D:\\a"));
+	CHECK(IsSameOrDescendantPath(L"D:\\a", L"D:\\a\\b"));
+	CHECK(!IsSameOrDescendantPath(L"D:\\a", L"D:\\ab"));
+	CHECK(!IsSameOrDescendantPath(L"D:\\a", L"D:\\"));
+	CHECK(IsSameOrDescendantPath(L"D:\\A", L"d:\\a\\b"));   // case-insensitive
+
+	// 3. Same-parent detection feeds the silent auto-rename path.
+	CHECK(IsSameParentDirectory(L"D:\\x\\f.txt", L"D:\\x"));
+	CHECK(IsSameParentDirectory(L"D:\\x\\f.txt", L"d:\\X"));
+	CHECK(!IsSameParentDirectory(L"D:\\x\\f.txt", L"D:\\x\\y"));
+	CHECK(!IsSameParentDirectory(L"D:\\f.txt", L"D:\\sub"));
+
+	// 4. Unique-name generation: files split at the LAST dot, directories
+	// append the counter directly, dotfiles keep their leading dot.
+	{
+		std::vector<std::wstring> taken{L"notes.txt", L"notes (1).txt"};
+		auto exists = [&](std::wstring_view candidate) {
+			for (const auto& t : taken) if (t == candidate) return true;
+			return false;
+		};
+		CHECK(GenerateUniqueName(L"notes.txt", false, exists) == L"notes (2).txt");
+		CHECK(GenerateUniqueName(L"fresh.txt", false, exists) == L"fresh.txt");
+
+		std::vector<std::wstring> dirs{L"Photos", L"Photos (1)"};
+		auto dirExists = [&](std::wstring_view candidate) {
+			for (const auto& t : dirs) if (t == candidate) return true;
+			return false;
+		};
+		CHECK(GenerateUniqueName(L"Photos", true, dirExists) == L"Photos (2)");
+
+		std::vector<std::wstring> multi{L"archive.tar.gz"};
+		auto oneExists = [&](std::wstring_view candidate) {
+			return candidate == L"archive.tar.gz";
+		};
+		CHECK(GenerateUniqueName(L"archive.tar.gz", false, oneExists) == L"archive.tar (1).gz");
+	}
+
+	// 5. Filename validation: every illegal class earns its exact caption.
+	{
+		std::wstring err;
+		CHECK(!ValidateWindowsFileName(L"", err) && err == L"Name cannot be empty");
+		CHECK(!ValidateWindowsFileName(L"   ", err) && err == L"Name cannot be empty");
+		CHECK(!ValidateWindowsFileName(L"a/b", err) && !err.empty());
+		CHECK(!ValidateWindowsFileName(L"name.", err) && err == L"Name cannot end with a dot or space");
+		CHECK(!ValidateWindowsFileName(L"CON", err) && err == L"That name is reserved by Windows");
+		CHECK(!ValidateWindowsFileName(L"con.txt", err) && err == L"That name is reserved by Windows");
+		CHECK(!ValidateWindowsFileName(L"lpt3", err) && err == L"That name is reserved by Windows");
+		CHECK(ValidateWindowsFileName(L"normal file.txt", err) && err.empty());
+		CHECK(ValidateWindowsFileName(L".gitignore", err));   // dotfiles are legal
+		CHECK(ValidateWindowsFileName(L"connections", err));  // prefix-only is fine
+	}
+
+	// 6. Rename pre-selection: stems only for extension files, everything
+	// for directories and dotfiles.
+	{
+		const auto [fileLo, fileLen] = InitialRenameSelectionRange(L"photo.jpg", false);
+		CHECK(fileLo == 0 && fileLen == 5);
+		const auto [dirLo, dirLen] = InitialRenameSelectionRange(L"folder", true);
+		CHECK(dirLo == 0 && dirLen == 6);
+		const auto [dotLo, dotLen] = InitialRenameSelectionRange(L".gitignore", false);
+		CHECK(dotLo == 0 && dotLen == 10);
+		const auto [tarLo, tarLen] = InitialRenameSelectionRange(L"archive.tar.gz", false);
+		CHECK(tarLen == 11);   // stem keeps inner dots
+	}
+
+	// 7. Headlines: singular names the item, plural counts with thousands
+	// separators — never a marketing word.
+	CHECK(FormatTransferHeadline(TransferKind::Copy, 1, L"report.pdf") == L"Copying report.pdf");
+	CHECK(FormatTransferHeadline(TransferKind::Move, 3, L"") == L"Moving 3 items");
+	CHECK(FormatTransferHeadline(TransferKind::Trash, 1234, L"") == L"Deleting 1,234 items");
+
+	// 8. Speed formatting across the magnitude ladder.
+	CHECK(FormatTransferSpeed(0.0) == L"0 B/s");
+	CHECK(FormatTransferSpeed(512.0) == L"512 B/s");
+	CHECK(FormatTransferSpeed(1536.0) == L"1.5 KB/s");
+	CHECK(FormatTransferSpeed(200.0 * 1024.0) == L"200 KB/s");
+	CHECK(FormatTransferSpeed(5.0 * 1024.0 * 1024.0) == L"5 MB/s");
+	CHECK(FormatTransferSpeed(2.5 * 1024.0 * 1024.0 * 1024.0) == L"2.5 GB/s");
+	CHECK(FormatTransferSpeed(2.0 * 1024.0 * 1024.0 * 1024.0) == L"2 GB/s");
+
+	// 9. Aggregate state: terminal rows drop out of the remaining bar,
+	// conflicts and activity light their flags.
+	{
+		std::vector<TransferTaskSnapshot> tasks;
+		CHECK(!ComputeAggregateTransfer(tasks).hasAny);
+
+		TransferTaskSnapshot running{};
+		running.status = TransferStatus::Running;
+		running.totalBytes = 1000;
+		running.doneBytes = 250;
+		TransferTaskSnapshot done{};
+		done.status = TransferStatus::Completed;
+		done.totalBytes = 1000;
+		done.doneBytes = 1000;
+		TransferTaskSnapshot failed{};
+		failed.status = TransferStatus::Failed;
+		failed.totalBytes = 8000;
+		failed.doneBytes = 100;
+
+		tasks = {running, done};
+		const auto agg = ComputeAggregateTransfer(tasks);
+		CHECK(agg.hasAny && agg.hasActive && !agg.hasConflict);
+		CHECK_NEAR(agg.overallProgress, 1250.f / 2000.f, 1e-4f);
+
+		// The failed task's bytes must NOT pollute the remaining bar.
+		tasks = {running, failed};
+		CHECK_NEAR(ComputeAggregateTransfer(tasks).overallProgress, 0.25f, 1e-4f);
+
+		TransferTaskSnapshot conflict{};
+		conflict.status = TransferStatus::WaitingConflict;
+		tasks = {conflict};
+		const auto withConflict = ComputeAggregateTransfer(tasks);
+		CHECK(withConflict.hasActive && withConflict.hasConflict);
+
+		TransferTaskSnapshot canceled{};
+		canceled.status = TransferStatus::Canceled;
+		canceled.totalBytes = 500;
+		tasks = {canceled};
+		CHECK(!ComputeAggregateTransfer(tasks).hasActive);
+	}
+
+	// 10. SpeedTracker: the first sample only primes, then the EMA blends.
+	{
+		SpeedTracker tracker;
+		CHECK(tracker.SmoothedBytesPerSec() == 0.0);
+		tracker.AddSample(0, 0.0);
+		CHECK(tracker.SmoothedBytesPerSec() == 0.0);   // still priming
+		tracker.AddSample(1000, 1.0);
+		CHECK_NEAR(tracker.SmoothedBytesPerSec(), 1000.0, 1e-6);   // first real rate
+		tracker.AddSample(1000, 2.0);   // no movement → instantaneous 0 blends in
+		CHECK(tracker.SmoothedBytesPerSec() < 1000.0 && tracker.SmoothedBytesPerSec() > 0.0);
+		tracker.Reset();
+		CHECK(tracker.SmoothedBytesPerSec() == 0.0);
+	}
+}
+
+// --- M2: multi-selection model -----------------------------------------------------------
+
+void TestFilesMultiSelection()
+{
+	auto entry = [](const wchar_t* name, uint64_t size, bool dir) {
+		FileEntry e{};
+		e.name = name;
+		e.fullPath = std::wstring(L"D:\\t\\") + name;
+		e.size = size;
+		e.isDirectory = dir;
+		return e;
+	};
+
+	TabState tab{};
+	tab.entries = { entry(L"a.txt", 10, false), entry(L"b.txt", 20, false),
+		entry(L"c", 0, true), entry(L"d.txt", 40, false) };
+	for (const auto& e : tab.entries) tab.view.push_back(e);
+
+	// 1. Legacy focus row implies a single selection without any mask.
+	tab.selectedIndex = 1;
+	CHECK(IsRowSelected(tab, 1));
+	CHECK(!IsRowSelected(tab, 0));
+	CHECK(SelectedRowCount(tab) == 1);
+	CHECK(SelectedTotalBytes(tab) == 20);
+
+	// 2. Plain click resets to exactly one row and reseats the anchor.
+	SelectSingleRow(tab, 0);
+	CHECK(SelectedRowCount(tab) == 1 && tab.selectedIndex == 0 && tab.selectionAnchor == 0);
+
+	// 3. Ctrl toggles accumulate; toggling the focus row off keeps others.
+	ToggleSelectRow(tab, 2);
+	ToggleSelectRow(tab, 3);
+	CHECK(SelectedRowCount(tab) == 3);
+	ToggleSelectRow(tab, 3);
+	CHECK(SelectedRowCount(tab) == 2);
+	CHECK(IsRowSelected(tab, 0) && IsRowSelected(tab, 2) && !IsRowSelected(tab, 3));
+
+	// 4. Shift extends from the FIXED anchor, focus moves, anchor never does.
+	SelectSingleRow(tab, 0);
+	SelectRangeTo(tab, 2);
+	CHECK(SelectedRowCount(tab) == 3);
+	CHECK(tab.selectedIndex == 2 && tab.selectionAnchor == 0);
+	SelectRangeTo(tab, 1);   // shrinking keeps the anchor at 0
+	CHECK(SelectedRowCount(tab) == 2);
+	CHECK(tab.selectionAnchor == 0 && !IsRowSelected(tab, 2));
+
+	// 5. Degenerate anchor falls back to single selection.
+	ClearRowSelection(tab);
+	CHECK(SelectedRowCount(tab) == 0 && tab.selectedIndex == -1);
+	SelectRangeTo(tab, 2);
+	CHECK(SelectedRowCount(tab) == 1 && IsRowSelected(tab, 2));
+
+	// 6. Select-all covers every row and keeps a valid focus.
+	SelectAllRows(tab);
+	CHECK(SelectedRowCount(tab) == 4);
+	CHECK(tab.selectedIndex >= 0);
+	// Directories contribute nothing to the byte total.
+	CHECK(SelectedTotalBytes(tab) == 70);
+
+	// 7. SelectedPaths enumerates in row order.
+	SelectSingleRow(tab, 3);
+	ToggleSelectRow(tab, 1);
+	{
+		const auto paths = SelectedPaths(tab);
+		CHECK(paths.size() == 2);
+		CHECK(paths[0] == L"D:\\t\\b.txt" && paths[1] == L"D:\\t\\d.txt");
+	}
+
+	// 8. Migration by path survives a re-sort permutation and drops vanished
+	// rows — the M2 rebuild contract.
+	{
+		std::vector<std::wstring> keep = SelectedPaths(tab);
+		// Reverse the view, drop b.txt.
+		tab.view = { tab.entries[3], tab.entries[2], tab.entries[0] };
+		MigrateSelectionByPaths(tab, keep);
+		CHECK(SelectedRowCount(tab) == 1);
+		CHECK(IsRowSelected(tab, 0));   // d.txt now sits at row 0
+		const auto after = SelectedPaths(tab);
+		CHECK(after.size() == 1 && after[0] == L"D:\\t\\d.txt");
+	}
+}
+
+// --- M2: menu gating + transfer-aware layout ------------------------------------------------
+
+void TestFilesMenuAndLayoutM2()
+{
+	auto hasId = [](const std::vector<FilesMenuItem>& items, int id) {
+		for (const auto& item : items)
+			if (!item.separator && item.id == id) return true;
+		return false;
+	};
+
+	// 1. Paste exists ONLY with files on the clipboard — the zero-disabled
+	// red line applies to rows and the empty area alike.
+	{
+		const auto noClip = BuildFilesContextMenuItems(FilesMenuTarget::FolderRow, false, false, false, 1);
+		CHECK(!hasId(noClip, kFilesPaste));
+		const auto withClip = BuildFilesContextMenuItems(FilesMenuTarget::FolderRow, false, false, true, 1);
+		CHECK(hasId(withClip, kFilesPaste));
+		const auto emptyClip = BuildFilesContextMenuItems(FilesMenuTarget::EmptyArea, false, false, true, 0);
+		CHECK(hasId(emptyClip, kFilesPaste));
+		const auto emptyNoClip = BuildFilesContextMenuItems(FilesMenuTarget::EmptyArea, false, false, false, 0);
+		CHECK(!hasId(emptyNoClip, kFilesPaste));
+	}
+
+	// 2. Multi-select rows collapse to the bulk menu: no Open, no Rename.
+	{
+		const auto bulk = BuildFilesContextMenuItems(FilesMenuTarget::FileRow, false, false, false, 3);
+		CHECK(hasId(bulk, kFilesCut) && hasId(bulk, kFilesCopy) && hasId(bulk, kFilesMoveTrash));
+		CHECK(!hasId(bulk, kFilesOpen) && !hasId(bulk, kFilesRename) && !hasId(bulk, kFilesPaste));
+		const auto single = BuildFilesContextMenuItems(FilesMenuTarget::FileRow, false, false, false, 1);
+		CHECK(hasId(single, kFilesOpen) && hasId(single, kFilesRename));
+	}
+
+	// 3. Destructive rows carry the danger flag; nothing else does.
+	{
+		const auto single = BuildFilesContextMenuItems(FilesMenuTarget::FileRow, false, false, false, 1);
+		for (const auto& item : single)
+		{
+			if (item.separator) continue;
+			const bool expectDanger = item.id == kFilesMoveTrash || item.id == kFilesDeletePermanent;
+			CHECK(item.danger == expectDanger);
+		}
+	}
+
+	// 4. Empty area gains New Folder; the sidebar bookmark menu stays lean.
+	{
+		const auto empty = BuildFilesContextMenuItems(FilesMenuTarget::EmptyArea, false, false, false, 0);
+		CHECK(hasId(empty, kFilesNewFolder) && hasId(empty, kFilesRefresh));
+		const auto bookmark = BuildFilesContextMenuItems(FilesMenuTarget::SidebarBookmark, true, false, true, 0);
+		CHECK(!hasId(bookmark, kFilesPaste) && !hasId(bookmark, kFilesCut));
+		CHECK(hasId(bookmark, kFilesUnpinSidebar));
+	}
+
+	// 5. Transfer-aware shell layout: the ring slot appears and the header
+	// controls shift exactly one slot left when transfers exist.
+	{
+		const auto without = ComputeFilesShellLayout(1080.f, 680.f, true, true, false);
+		const auto with    = ComputeFilesShellLayout(1080.f, 680.f, true, true, true);
+		CHECK(!without.showTransferBtn);
+		CHECK(with.showTransferBtn);
+		CHECK(with.transferBtn.w > 0.f);
+		CHECK_NEAR(without.transferBtn.w, 0.f, 1e-4f);
+		// The slot sits inside the header band.
+		CHECK(with.transferBtn.y >= 0.f && with.transferBtn.Bottom() <= kFilesHeaderH);
+		// Hit-testing honors the visibility flag.
+		CHECK(HitTestChromeButton(with, with.transferBtn.CenterX(), with.transferBtn.CenterY()) == FilesChromeButton::Transfer);
+		CHECK(HitTestChromeButton(without, with.transferBtn.CenterX(), with.transferBtn.CenterY()) != FilesChromeButton::Transfer);
+	}
+
+	// 6. Popover rect: right-aligned to the ring, clamped inside the window.
+	{
+		const Rect btn{700.f, 6.f, 36.f, 32.f};
+		const Rect pop = ComputeTransferPopoverRect(btn, 1080.f, 680.f, 200.f);
+		CHECK_NEAR(pop.Right(), btn.Right(), 1e-4f);
+		CHECK(pop.y >= kFilesHeaderH);
+		CHECK(pop.h == 200.f);
+		const Rect huge = ComputeTransferPopoverRect(btn, 1080.f, 680.f, 5000.f);
+		CHECK(huge.Bottom() <= 680.f - 8.f + 0.01f);   // clamped inside the margin
+		const Rect narrow = ComputeTransferPopoverRect(Rect{20.f, 6.f, 36.f, 32.f}, 400.f, 680.f, 200.f);
+		CHECK(narrow.x >= 8.f - 0.01f);
+		CHECK(narrow.Right() <= 400.f - 8.f + 0.01f);
+	}
+
+	// 7. Multi-select pill hugs the viewport's bottom-right with margins.
+	{
+		const Rect viewport{216.f, 100.f, 800.f, 500.f};
+		const Rect pill = ComputeMultiSelectPillRect(viewport, 120.f);
+		CHECK_NEAR(pill.Right(), viewport.Right() - 14.f, 1e-4f);
+		CHECK_NEAR(pill.Bottom(), viewport.Bottom() - 14.f, 1e-4f);
+		CHECK_NEAR(pill.w, 120.f + 24.f, 1e-4f);
+		CHECK_NEAR(pill.h, 28.f, 1e-4f);
+	}
+
+	// 8. Confirm card centers exactly.
+	{
+		const Rect card = ComputeConfirmCardRect(1080.f, 680.f);
+		CHECK_NEAR(card.x + card.w * 0.5f, 540.f, 1e-4f);
+		CHECK_NEAR(card.y + card.h * 0.5f, 340.f, 1e-4f);
+	}
+}
+
 int main()
 {
 	TestRect();
@@ -1365,6 +2057,13 @@ int main()
 	TestWindowMruTracker();
 	TestAltTabLayout();
 	TestFilesLayoutAndCsdHitTest();
+	TestFilesModelSortingAndFormat();
+	TestFilesBreadcrumbsAndTabs();
+	TestFilesBookmarksAndVirtualScroll();
+	TestFilesContextMenuAndPopupRect();
+	TestFilesTransferModel();
+	TestFilesMultiSelection();
+	TestFilesMenuAndLayoutM2();
 
 	std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
 	if (g_failures == 0)
