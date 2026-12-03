@@ -166,7 +166,9 @@ export struct D2DContext
 	bool DrawExeIcon(Rect rect, std::wstring_view exePath, float alpha = 1.f, int iconIndex = 0);
 	bool DrawFileIcon(Rect rect, std::wstring_view path, bool isDirectory, float alpha = 1.f);
 	bool DrawSvgWallpaperCover(Rect rect, UINT resourceId, float alpha = 1.f);
-	float MeasureTextWidth(std::wstring_view text, float fontSize, FontWeight weight = FontWeight::Regular);
+	// `monospace` switches to Cascadia Mono with a Consolas fallback (the
+	// files path-edit control); every other caller keeps the Segoe UI stack.
+	float MeasureTextWidth(std::wstring_view text, float fontSize, FontWeight weight = FontWeight::Regular, bool monospace = false);
 
 	// Tier 1 soft shadows (pure D2D 1.0 nine-slice). The mask bitmap carries
 	// only alpha, so shadow colour/opacity animation is a plain brush recolor.
@@ -193,6 +195,7 @@ private:
 		float                                     size;
 		FontWeight                                weight;
 		TextAlign                                 align;
+		bool                                      monospace{false};
 		Microsoft::WRL::ComPtr<IDWriteTextFormat> format;
 	};
 	struct IconEntry
@@ -261,6 +264,13 @@ private:
 	ID2D1Bitmap*          ShellFileIconBitmap(std::wstring_view path, bool isDirectory);
 	ID2D1Bitmap*          SvgWallpaperBitmap(UINT resourceId, float w, float h);
 	void                  DiscardTarget();
+public:
+	// Monospace text output (files path edit). Cascadia Mono with a Consolas
+	// fallback; legacy call sites keep the Segoe UI stack untouched.
+	void DrawLabelMono(Rect rect, std::wstring_view text, float fontSize, unsigned rgb,
+		float alpha = 1.f, TextAlign align = TextAlign::Left);
+private:
+	IDWriteTextFormat*    FormatMono(float size, TextAlign align);
 };
 
 // ---------------------------------------------------------------------------
@@ -1302,14 +1312,46 @@ IDWriteTextFormat* D2DContext::Format(float size, FontWeight weight, TextAlign a
 		                             DWRITE_TEXT_ALIGNMENT_LEADING);
 	format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 	format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-	formats.push_back({size, weight, align, format});
+	formats.push_back({size, weight, align, false, format});
 	return format.Get();
 }
 
-float D2DContext::MeasureTextWidth(std::wstring_view text, float fontSize, FontWeight weight)
+// Monospace format cache: Cascadia Mono first, Consolas when the Cascadia
+// family is absent (DirectWrite falls back per-glyph, so a single create
+// with the preferred family is enough — missing families fall through the
+// system fallback chain automatically).
+IDWriteTextFormat* D2DContext::FormatMono(float size, TextAlign align)
+{
+	if (!dwFactory) return nullptr;
+	for (auto& entry : formats)
+		if (entry.monospace && entry.size == size && entry.align == align) return entry.format.Get();
+
+	Microsoft::WRL::ComPtr<IDWriteTextFormat> format;
+	if (FAILED(dwFactory->CreateTextFormat(
+		L"Cascadia Mono",
+		nullptr,
+		DWRITE_FONT_WEIGHT_NORMAL,
+		DWRITE_FONT_STYLE_NORMAL,
+		DWRITE_FONT_STRETCH_NORMAL,
+		size,
+		L"",
+		&format)))
+		return nullptr;
+
+	format->SetTextAlignment(
+		align == TextAlign::Center ? DWRITE_TEXT_ALIGNMENT_CENTER :
+		align == TextAlign::Right  ? DWRITE_TEXT_ALIGNMENT_TRAILING :
+		                             DWRITE_TEXT_ALIGNMENT_LEADING);
+	format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+	format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+	formats.push_back({size, FontWeight::Regular, align, true, format});
+	return format.Get();
+}
+
+float D2DContext::MeasureTextWidth(std::wstring_view text, float fontSize, FontWeight weight, bool monospace)
 {
 	if (text.empty() || !dwFactory) return 0.f;
-	auto* format = Format(fontSize, weight, TextAlign::Left);
+	auto* format = monospace ? FormatMono(fontSize, TextAlign::Left) : Format(fontSize, weight, TextAlign::Left);
 	if (!format) return 0.f;
 	Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
 	if (FAILED(dwFactory->CreateTextLayout(text.data(), static_cast<UINT32>(text.size()), format, 100000.f, 1000.f, &layout))) return 0.f;
@@ -1818,6 +1860,22 @@ void D2DContext::DrawLabel(Rect rect, std::wstring_view text, float fontSize, co
 	if (!renderTarget) return;
 	auto* brush  = ResolveBrush(paint, rect);
 	auto* format = Format(fontSize, weight, align);
+	if (brush && format)
+		renderTarget->DrawTextW(
+			text.data(),
+			static_cast<UINT32>(text.size()),
+			format,
+			rect,
+			brush,
+			D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+
+void D2DContext::DrawLabelMono(Rect rect, std::wstring_view text, float fontSize, unsigned rgb,
+	float alpha, TextAlign align)
+{
+	if (!renderTarget) return;
+	auto* brush  = ResolveBrush(Paint{Color::FromHex(rgb, alpha)}, rect);
+	auto* format = FormatMono(fontSize, align);
 	if (brush && format)
 		renderTarget->DrawTextW(
 			text.data(),
