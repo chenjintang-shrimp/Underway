@@ -64,7 +64,11 @@ export struct UiContext
 };
 
 // GNOME hover/press emphasis curve — quick fade, never bouncy for opacity.
+// Hover-in is asymmetric: the highlight must read as instant feedback under
+// the cursor (slow-in reads as lag), while the fade-out may trail longer.
 export constexpr float kHoverFadeSeconds  = 0.13f;
+export constexpr float kHoverFadeInSeconds  = 0.065f;
+export constexpr float kHoverFadeOutSeconds = 0.14f;
 export constexpr float kFocusFadeSeconds  = 0.16f;
 export constexpr float kPillFadeSeconds   = 0.12f;
 
@@ -80,8 +84,14 @@ export void DrawSymbolicSearch(D2DContext& d2d, float cx, float cy, float size, 
 
 // Shared hover/press white-overlay alpha driven by the animation registry:
 // pressed overrides hovered, everything else tweens smoothly in and out.
+// The fade-in is shorter than the fade-out — a highlight that lags the
+// cursor reads as broken even at 130ms, a trailing fade-out reads as polish.
 export inline float OverlayAlpha(UiContext& ui, AnimId id, bool hovered, bool pressed, float hoverAlpha, float pressAlpha)
 {
 	float target = pressed ? pressAlpha : hovered ? hoverAlpha : 0.f;
-	return ui.anim.TweenFloat(id, target, kHoverFadeSeconds, ease::OutCubic);
+	// Direction-aware duration: rising (feedback appearing) is fast,
+	// falling (feedback trailing off) keeps the classic GNOME tail.
+	const float current = ui.anim.TweenFloat(id, target,
+		target > 0.f ? kHoverFadeInSeconds : kHoverFadeOutSeconds, ease::OutCubic);
+	return current;
 }
