@@ -560,6 +560,28 @@ void PinnedDefaultsSource::Collect(std::vector<AppItem>& out)
 		{L"Task Manager", L"taskmgr.exe",                              L"任务管理器 taskmgr",       false, false},
 	}};
 
+	// Files leads the pinned strip: the dash-slot attribution matches running
+	// UnderwayFiles.exe windows by exact path, so the running indicator lands
+	// on this slot with zero dash_model involvement. Without a co-deployed
+	// binary the entry points at explorer.exe so the slot still opens folders.
+	{
+		AppItem files{};
+		files.title        = L"Files";
+		files.keywords     = L"文件 文件管理器 explorer nautilus underway files";
+		files.exePath      = ResolveUnderwayFiles();
+		if (files.exePath.empty())
+		{
+			// explorer.exe lives in the Windows root, never System32.
+			wchar_t winDir[MAX_PATH]{};
+			if (UINT n = GetWindowsDirectoryW(winDir, MAX_PATH); n && n < MAX_PATH)
+				files.exePath = std::wstring(winDir) + L"\\explorer.exe";
+		}
+		files.pinnedToDash = true;
+		files.kind         = AppSourceKind::PinnedDefault;
+		files.id           = L"pinned:Files";
+		out.push_back(std::move(files));
+	}
+
 	for (const auto& entry : kCore)
 	{
 		AppItem item{};

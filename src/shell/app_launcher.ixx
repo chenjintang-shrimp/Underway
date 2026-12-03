@@ -23,6 +23,10 @@ export struct LaunchResult
 };
 
 export std::wstring ResolveSystemBinary(std::wstring_view name);
+// UnderwayFiles.exe next to the running shell binary, or "" when absent —
+// the directory-opening pipeline falls back to explorer.exe in that case
+// (shell and files can be deployed separately, never a hard dependency).
+export std::wstring ResolveUnderwayFiles();
 export std::wstring ResolveBestTerminal();
 export LaunchResult LaunchAppWithDiagnostics(const std::wstring& exe, std::wstring_view args = {}, DWORD probeMs = 0, const std::wstring& workingDir = {});
 export LaunchResult LaunchConhostApp(const std::wstring& consoleExe, const std::wstring& workingDir = {});
@@ -43,6 +47,13 @@ static std::filesystem::path ExecutableDirectory()
 	wchar_t path[32768]{};
 	DWORD n = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
 	return n && n < std::size(path) ? std::filesystem::path(path).parent_path() : std::filesystem::path();
+}
+
+std::wstring ResolveUnderwayFiles()
+{
+	const auto candidate = ExecutableDirectory() / L"UnderwayFiles.exe";
+	std::error_code ec;
+	return std::filesystem::is_regular_file(candidate, ec) ? candidate.wstring() : std::wstring();
 }
 
 static void Log(const LaunchResult& result)
@@ -308,11 +319,18 @@ LaunchResult LaunchFileOrFolderOnDesktop(const std::wstring& path, bool openInTe
 	std::wstring lowerExt = fsPath.extension().wstring();
 	for (auto& ch : lowerExt) ch = static_cast<wchar_t>(towlower(ch));
 
-	// 1. Directories: a path argument forces explorer.exe to open a LOCAL
-	//    folder window on the creating thread's desktop instead of forwarding
-	//    to the default-desktop shell singleton.
+	// 1. Directories: prefer the co-deployed UnderwayFiles (CreateProcess
+	//    inherits this thread's desktop, so the window stays local). The
+	//    explorer.exe fallback MUST stay — shell and files can be deployed
+	//    separately, and a path argument forces explorer to open a LOCAL
+	//    folder window instead of forwarding to the default-desktop singleton.
 	if (isDir)
+	{
+		const std::wstring files = ResolveUnderwayFiles();
+		if (!files.empty())
+			return LaunchAppWithDiagnostics(files, L"\"" + path + L"\"");
 		return LaunchAppWithDiagnostics(ResolveWindowsBinary(L"explorer.exe"), L"\"" + path + L"\"");
+	}
 
 	// 2. Shortcuts: resolve through IShellLinkW so the REAL target goes
 	//    through the CreateProcess path with desktop inheritance.
