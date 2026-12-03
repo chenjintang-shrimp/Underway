@@ -30,6 +30,10 @@ export struct PopupMenuItem
 	bool enabled{true};
 	bool checked{false};
 	bool danger{false};
+	// True for items that CAN carry the selection dot (e.g. toggleable
+	// options) even when currently unchecked. Any checkable item in a menu
+	// indents every label to keep the left edge aligned (GNOME menu rule).
+	bool checkable{false};
 };
 
 export enum DashMenuId : int
@@ -92,6 +96,27 @@ export inline int PopupMenuHeightDip(const std::vector<PopupMenuItem>& items)
 	return height;
 }
 
+// Cursor-anchored context-menu placement (files list right-click): the menu
+// opens with its top-left at the cursor, flipping left/up when the screen
+// edge would clip it and clamping to an 8 DIP safe margin on every side.
+// ComputePopupMenuWindowRect above stays bit-exact — dash anchoring is frozen.
+export inline RECT ComputeContextMenuWindowRect(float cursorX, float cursorY,
+	int widthDip, int heightDip, float screenW, float screenH)
+{
+	constexpr float gap = 8.f;
+	const int width = (std::clamp)(widthDip, 0, (std::max)(0, static_cast<int>(screenW - 2.f * gap)));
+	const int height = (std::clamp)(heightDip, 0, (std::max)(0, static_cast<int>(screenH - 2.f * gap)));
+	float x = cursorX;
+	if (x + width > screenW - gap) x = cursorX - static_cast<float>(width);
+	float y = cursorY;
+	if (y + height > screenH - gap) y = cursorY - static_cast<float>(height);
+	x = (std::clamp)(x, gap, (std::max)(gap, screenW - gap - width));
+	y = (std::clamp)(y, gap, (std::max)(gap, screenH - gap - height));
+	const LONG left = static_cast<LONG>(x);
+	const LONG top = static_cast<LONG>(y);
+	return RECT{left, top, left + width, top + height};
+}
+
 // Integral DIP bounds; the window converts them to physical pixels at its DPI.
 export inline RECT ComputePopupMenuWindowRect(float anchorCenterX, float anchorBottomYInScreen,
 	int widthDip, int heightDip, float screenW, float screenH)
@@ -106,6 +131,23 @@ export inline RECT ComputePopupMenuWindowRect(float anchorCenterX, float anchorB
 	const LONG left = static_cast<LONG>(x);
 	const LONG top = static_cast<LONG>(y);
 	return RECT{left, top, left + width, top + height};
+}
+
+// Menus containing ANY checkable item reserve the selection-dot gutter for
+// every row; plain action menus pull their labels tight to the left edge
+// (design doc §2.6 — no icon raggedness, uniform alignment per menu).
+export inline bool PopupMenuHasCheckable(const std::vector<PopupMenuItem>& items)
+{
+	// Currently-checked rows count too: a menu already displaying selection
+	// dots must keep the gutter for every row regardless of future toggles.
+	for (const auto& item : items)
+		if (item.checkable || item.checked) return true;
+	return false;
+}
+
+export inline float PopupMenuLabelInsetDip(bool hasCheckable)
+{
+	return hasCheckable ? 36.f : 16.f;
 }
 
 static void FitPopupText(D2DContext& d2d, std::wstring& text, float maxWidth, FontWeight weight)
@@ -131,9 +173,15 @@ export inline void RenderPopupContents(UiContext& ui, float widthDip,
 	auto& d2d = ui.d2d;
 	const Rect card = Rect::FromSize(widthDip,
 		viewportHeightDip > 0.f ? viewportHeightDip : static_cast<float>(PopupMenuHeightDip(items)));
-	d2d.FillRoundRect(card, 14.f, Gnome::kOverviewBg, 1.f);
+	d2d.FillRoundRect(card, 14.f, Gnome::kSurfaceCardBg, 1.f);
 	d2d.DrawRoundRect(card.Inset(0.5f), 13.5f, 0xFFFFFF, 0.10f, 1.f);
+	// Rounded clip first: rows and separators can never poke through the
+	// card's corner arc no matter how the geometry lines up. The inner
+	// axis-aligned clip keeps the cheap rectangular text scissor.
+	auto shape = d2d.PushRoundedClip(card, 14.f);
 	auto clip = d2d.PushClip(card.Inset(4.f, static_cast<float>(kPopupPaddingDip)));
+	const bool hasCheckable = PopupMenuHasCheckable(items);
+	const float labelX = PopupMenuLabelInsetDip(hasCheckable);
 	float y = kPopupPaddingDip - scrollDip;
 	for (size_t i = 0; i < items.size(); ++i)
 	{
@@ -149,7 +197,7 @@ export inline void RenderPopupContents(UiContext& ui, float widthDip,
 		if (item.enabled && (ui.input.IsHovered(row) || static_cast<int>(i) == keyboardIndex))
 			d2d.FillRoundRect(row, 9.f, 0xFFFFFF, ui.input.IsPressed(row) ? 0.14f : 0.08f);
 		if (item.checked) d2d.FillCircle(17.f, row.CenterY(), 3.f, Gnome::kFg, 0.95f);
-		d2d.DrawLabel({36.f, row.y, widthDip - 48.f, row.h}, item.label, 12.5f,
+		d2d.DrawLabel({labelX, row.y, widthDip - labelX - 12.f, row.h}, item.label, 12.5f,
 			item.danger ? 0xFF938B : Gnome::kFg, item.enabled ? 1.f : 0.36f, TextAlign::Left, FontWeight::Regular);
 	}
 }
@@ -165,6 +213,8 @@ public:
 
 	// Opens above the icon in screen pixels, flipping/clamping if necessary.
 	void Show(std::vector<PopupMenuItem> items, int anchorXpx, int anchorYpx);
+	// Opens at the cursor in screen pixels (context-menu semantics).
+	void ShowAtCursor(std::vector<PopupMenuItem> items, int cursorXpx, int cursorYpx);
 	void Hide();
 
 	std::function<void(int)> onSelect;
@@ -175,6 +225,8 @@ private:
 	LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 	float DpiScale() const;
+	int   MeasureWidthDip();
+	void  Present(RECT bounds);
 	void UpdateMouseInput(LPARAM lParam);
 	void  RenderFrame();
 	int ItemAt(float x, float y) const;
@@ -305,7 +357,12 @@ bool PopupMenuWindow::Create(HINSTANCE hInstance, bool forceD2D10)
 	wc.lpszClassName = L"UnderwayPopupMenuWnd";
 	RegisterClassExW(&wc);
 
-	const DWORD exStyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+	// Transparent-surface recipe mirrored from the tooltip: the dcomp visual
+	// (or the layered fallback under forceD2D10) composites per-pixel alpha,
+	// so the self-drawn 14 DIP card radius IS the corner shape — no DWM
+	// system rounding nested over it.
+	DWORD exStyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+	exStyle |= forceD2D10 ? WS_EX_LAYERED : WS_EX_NOREDIRECTIONBITMAP;
 
 	hwnd_ = CreateWindowExW(
 		exStyle,
@@ -327,6 +384,37 @@ void PopupMenuWindow::Destroy()
 	}
 }
 
+// Shared measure/fit/present pipeline for both anchor modes; `computeBounds`
+// picks the dash-centred or cursor-anchored placement function.
+void PopupMenuWindow::Present(RECT bounds)
+{
+	widthDip_ = static_cast<float>(bounds.right - bounds.left);
+	heightDip_ = static_cast<float>(bounds.bottom - bounds.top);
+	if (widthDip_ <= 48.f || heightDip_ < 2 * kPopupPaddingDip + kPopupItemHeightDip) return;
+	const float labelX = PopupMenuLabelInsetDip(PopupMenuHasCheckable(items_));
+	for (auto& item : items_)
+		FitPopupText(d2d_, item.label, widthDip_ - labelX - 12.f, FontWeight::Regular);
+
+	const float scale = DpiScale();
+	SetWindowPos(hwnd_, HWND_TOPMOST, static_cast<int>(bounds.left * scale + 0.5f),
+		static_cast<int>(bounds.top * scale + 0.5f), static_cast<int>(widthDip_ * scale + 0.5f),
+		static_cast<int>(heightDip_ * scale + 0.5f), SWP_NOACTIVATE);
+	visible_ = true;
+	ShowWindow(hwnd_, SW_SHOW);
+	ForceForegroundPopup(hwnd_);
+	if (GetForegroundWindow() == hwnd_) SetFocus(hwnd_);
+	InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+int PopupMenuWindow::MeasureWidthDip()
+{
+	float maxText = 0.f;
+	for (const auto& item : items_)
+		maxText = (std::max)(maxText, d2d_.MeasureTextWidth(item.label, 12.5f));
+	const float gutter = PopupMenuLabelInsetDip(PopupMenuHasCheckable(items_)) + 12.f;
+	return (std::clamp)(static_cast<int>(maxText + gutter + 0.99f), kPopupMinWidthDip, kPopupMaxWidthDip);
+}
+
 void PopupMenuWindow::Show(std::vector<PopupMenuItem> items, int anchorXpx, int anchorYpx)
 {
 	if (!hwnd_ || items.empty()) return;
@@ -336,27 +424,27 @@ void PopupMenuWindow::Show(std::vector<PopupMenuItem> items, int anchorXpx, int 
 	keyboardIndex_ = -1;
 	scrollDip_ = 0.f;
 
-	float maxText = 0.f;
-	for (const auto& item : items_)
-		maxText = (std::max)(maxText, d2d_.MeasureTextWidth(item.label, 12.5f));
-	const int width = (std::clamp)(static_cast<int>(maxText + 48.99f), kPopupMinWidthDip, kPopupMaxWidthDip);
+	const int width = MeasureWidthDip();
 	const float scale = DpiScale();
 	const RECT bounds = ComputePopupMenuWindowRect(anchorXpx / scale, anchorYpx / scale, width,
 		PopupMenuHeightDip(items_), GetSystemMetrics(SM_CXSCREEN) / scale, GetSystemMetrics(SM_CYSCREEN) / scale);
-	widthDip_ = static_cast<float>(bounds.right - bounds.left);
-	heightDip_ = static_cast<float>(bounds.bottom - bounds.top);
-	if (widthDip_ <= 48.f || heightDip_ < 2 * kPopupPaddingDip + kPopupItemHeightDip) return;
-	for (auto& item : items_)
-		FitPopupText(d2d_, item.label, widthDip_ - 48.f, FontWeight::Regular);
+	Present(bounds);
+}
 
-	SetWindowPos(hwnd_, HWND_TOPMOST, static_cast<int>(bounds.left * scale + 0.5f),
-		static_cast<int>(bounds.top * scale + 0.5f), static_cast<int>(widthDip_ * scale + 0.5f),
-		static_cast<int>(heightDip_ * scale + 0.5f), SWP_NOACTIVATE);
-	visible_ = true;
-	ShowWindow(hwnd_, SW_SHOW);
-	ForceForegroundPopup(hwnd_);
-	if (GetForegroundWindow() == hwnd_) SetFocus(hwnd_);
-	InvalidateRect(hwnd_, nullptr, FALSE);
+void PopupMenuWindow::ShowAtCursor(std::vector<PopupMenuItem> items, int cursorXpx, int cursorYpx)
+{
+	if (!hwnd_ || items.empty()) return;
+	Hide();
+	items_ = std::move(items);
+	input_ = {};
+	keyboardIndex_ = -1;
+	scrollDip_ = 0.f;
+
+	const int width = MeasureWidthDip();
+	const float scale = DpiScale();
+	const RECT bounds = ComputeContextMenuWindowRect(cursorXpx / scale, cursorYpx / scale, width,
+		PopupMenuHeightDip(items_), GetSystemMetrics(SM_CXSCREEN) / scale, GetSystemMetrics(SM_CYSCREEN) / scale);
+	Present(bounds);
 }
 
 void PopupMenuWindow::Hide()
@@ -418,7 +506,7 @@ void PopupMenuWindow::MoveSelection(int direction)
 void PopupMenuWindow::RenderFrame()
 {
 	if (!visible_ || !d2d_.BeginFrame(hwnd_)) return;
-	d2d_.Clear(Gnome::kOverviewBg);
+	d2d_.Clear(0, 0.f);
 	UiContext ui{d2d_, anim_, input_};
 	RenderPopupContents(ui, widthDip_, items_, keyboardIndex_, scrollDip_, heightDip_);
 	const UINT64 epoch = d2d_.epoch;
@@ -451,13 +539,20 @@ LRESULT PopupMenuWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 {
 	switch (msg)
 	{
-		case WM_CREATE:
-		{
-			const DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_ROUND;
-			DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners));
-			if (FAILED(d2d_.InitIndependent(forceD2D10_))) return -1;
-		}
-			return 0;
+			case WM_CREATE:
+	{
+		// DONOTROUND: the surface is transparent and the card fill carries
+		// its own radius. DWM rounding would clip at the fixed system radius
+		// (~8px) and nest a second, mismatched corner curve over ours.
+		const DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_DONOTROUND;
+		DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners));
+		if (FAILED(d2d_.InitIndependent(forceD2D10_, true))) return -1;
+		// Adopt the real monitor DPI immediately: the device-independent
+		// factories default to 96 and the first frame otherwise measures
+		// text at the wrong scale (WM_DPICHANGED only fires on moves).
+		d2d_.SetDpi(static_cast<float>(GetDpiForWindow(hwnd)));
+	}
+		return 0;
 
 		case WM_ERASEBKGND:
 			return 1;
