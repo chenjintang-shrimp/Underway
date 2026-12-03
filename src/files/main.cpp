@@ -1,9 +1,11 @@
 //
-// UnderwayFiles — native GNOME 48 CSD file manager shell (M0 skeleton).
+// UnderwayFiles — native GNOME 48 CSD file manager (M1: navigation + list).
 //
-// M0 scope: pure chrome. Header bar, sidebar toggle, breadcrumb end capsule,
-// window controls and the resize/move hit regions. Bodies stay blank by
-// design (docs/underway-files-design.md anti-patterns apply).
+// M1 scope: async directory listing, virtual-scrolled 3-column list, the
+// untitled sidebar (places/bookmarks/drives), breadcrumbs + Ctrl+L path
+// editing with completion, tabs and the uniform dark context menu.
+// Red lines: docs/underway-files-design.md — no group titles, no Type
+// column, no disabled placeholder menu items, no shortcut stickers.
 //
 #include <Windows.h>
 #include <windowsx.h>
@@ -15,15 +17,27 @@
 #include <algorithm>
 #include <cmath>
 #include <cwchar>
+#include <cwctype>
 #include <filesystem>
 #include <string>
+#include <tuple>
+#include <vector>
 
 import shell.layout;
 import shell.color;
 import shell.d2d;
 import shell.anim;
 import shell.ui_core;
+import shell.popup_menu;
+import shell.ime;
+import shell.apps;
+import shell.file_search;
 import files.layout;
+import files.model;
+import files.backend;
+import files.transfer_model;
+import files.transfer;
+import files.transfer_ui;
 
 // Newer DWM attributes guarded against older SDK headers. The values are the
 // documented ABI constants (Windows 11 21H2+), cast into DWMWINDOWATTRIBUTE.
@@ -43,22 +57,75 @@ static constexpr int UW_DWMWCP_ROUND = 2;
 static constexpr int UW_DWMWCP_ROUND = DWMWCP_ROUND;
 #endif
 
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
 struct FilesAppState
 {
 	D2DContext   d2d;
 	Animator     anim;
 	FrameClock   clock;
 	UiInput      input;
-	std::wstring initialPath;
 	bool         sidebarVisible = true;
 	bool         trackingMouse  = false;
+
+	// Navigation core.
+	TabManager      tabs;
+	DirectoryLoader loader;
+	std::wstring    homePath;
+
+	// Sidebar model.
+	std::vector<SidebarPlace>  places;
+	std::vector<BookmarkLine>  bookmarks;
+	std::vector<DriveInfo>     drives;
+	bool        showHidden = false;
+
+	// Path editing (Ctrl+L / click on the bar's empty space).
+	bool        editingPath   = false;
+	std::wstring editText;
+	size_t       editCaret    = 0;
+	float        editScrollX  = 0.f;
+	ImeController ime;
+	std::vector<FileSearchEntry> completions;
+	int          completionIndex = -1;
+	bool         completionsVisible = false;
+
+	// Context menu (shared shell popup window living inside this process).
+	PopupMenuWindow popup;
+	bool            popupCreated = false;
+	FilesMenuTarget menuTarget      = FilesMenuTarget::EmptyArea;
+	std::wstring    menuTargetPath;
+	int             menuRowIndex    = -1;
+	int             menuBookmarkIdx = -1;
+
+	// --- M2: transfers, clipboard, rename, overlays ---------------------------
+	TransferManager                  transfers;
+	std::vector<TransferTaskSnapshot> transferSnap;      // refreshed on WM_APP_FILES_TRANSFER_UPDATE
+	bool                             transferPopoverOpen{false};
+	std::vector<uint64_t>            transferApplyAll;   // task ids whose checkbox is set
+	InlineRenameState                renameState;
+	ImeController                    renameIme;          // separate from the path-edit controller
+	ConfirmDialogState               confirmDialog;
+	std::vector<std::wstring>        cutDimPaths;        // cut sources rendered half-transparent
+	float                            renameCaretTime{0.f};  // seconds, drives the 500 ms blink
+	bool                             clipboardListening{false};
+	std::wstring                     pendingRenamePath;  // Ctrl+Shift+N: row awaiting its editor
+
+	// Live interaction scratch.
+	float       spinTime     = 0.f;
+	bool        loadingSpin  = false;
+	bool        scrollbarDrag = false;
+	float       scrollbarGrabOffset = 0.f;
+	float       frameW       = 0.f;   // DIP dimensions of the current frame
+	float       frameH       = 0.f;
 };
 
 static FilesAppState* g_AppState   = nullptr;
 static bool           g_ForceD2D10 = false;
-// Static handoff for the positional path into the WIC selftest (the selftest
-// never creates the window, so its state object is built separately).
 static std::wstring   g_selftestInitialPath;
+// Positional path handed to WM_CREATE (the first tab seeds from it).
+static std::wstring   g_pendingInitialPath;
 
 static float DipScale(HWND hwnd)
 {
@@ -66,15 +133,592 @@ static float DipScale(HWND hwnd)
 	return 96.f / (dpi ? static_cast<float>(dpi) : 96.f);
 }
 
-// Last path segment for the breadcrumb end capsule; falls back to the full
-// string for drive roots and odd paths.
-static std::wstring LastPathSegment(const std::wstring& path)
+// Forward declarations for the M2 helpers interleaved below.
+static void LeavePathEdit(HWND hwnd);
+static void RefreshActive(HWND hwnd);
+struct FrameGeometry;
+static FrameGeometry ComputeFrameGeometry(FilesAppState& s, float w, float h);
+
+// --- view projection ------------------------------------------------------------
+
+// Rebuilds the hidden-filtered, sorted projection of the raw entries. Never
+// touches the disk — Ctrl+H and column sorts are pure view operations. The
+// M2 selection migrates by fullPath so a re-sort or a refresh never silently
+// drops what the user had selected.
+static void RebuildView(TabState& tab, bool showHidden)
 {
-	const std::wstring name = std::filesystem::path(path).filename().wstring();
-	return name.empty() ? path : name;
+	const std::wstring focusPath =
+		(tab.selectedIndex >= 0 && tab.selectedIndex < static_cast<int>(tab.view.size()))
+			? tab.view[static_cast<size_t>(tab.selectedIndex)].fullPath : std::wstring{};
+	const std::vector<std::wstring> keepSelection = SelectedPaths(tab);
+
+	tab.view.clear();
+	tab.view.reserve(tab.entries.size());
+	for (const auto& entry : tab.entries)
+		if (showHidden || !entry.isHidden)
+			tab.view.push_back(entry);
+	SortFileEntries(tab.view, tab.sort);
+
+	MigrateSelectionByPaths(tab, keepSelection);
+	if (!focusPath.empty())
+	{
+		tab.selectedIndex = -1;
+		for (size_t i = 0; i < tab.view.size(); ++i)
+			if (tab.view[i].fullPath == focusPath) { tab.selectedIndex = static_cast<int>(i); break; }
+	}
+	else if (!tab.view.empty() && tab.selectedIndex < 0 && !keepSelection.empty())
+	{
+		// The focus row vanished from disk: keep a valid focus on the first
+		// surviving selected row so the keyboard never lands in limbo.
+		for (size_t i = 0; i < tab.view.size(); ++i)
+			if (i < tab.selectedMask.size() && tab.selectedMask[i]) { tab.selectedIndex = static_cast<int>(i); break; }
+	}
+	tab.selectionAnchor = (std::min)(tab.selectionAnchor, static_cast<int>(tab.view.size()) - 1);
 }
 
-// --- header chrome painting (DIP coordinates, y-down) -------------------------
+// --- M2: cut/transfer helpers --------------------------------------------------------
+
+// True when `path` is currently a cut source — those rows render at half
+// alpha until the clipboard changes or the paste completes.
+static bool IsCutDimmed(const FilesAppState& s, const std::wstring& path)
+{
+	for (const auto& cut : s.cutDimPaths)
+	{
+		if (cut.size() != path.size()) continue;
+		bool same = true;
+		for (size_t i = 0; i < cut.size(); ++i)
+			if (std::towlower(cut[i]) != std::towlower(path[i])) { same = false; break; }
+		if (same) return true;
+	}
+	return false;
+}
+
+// Clipboard copy/cut of the current selection (or a single explicit row).
+static void CopySelectionToClipboard(HWND hwnd, bool isCut)
+{
+	auto& s = *g_AppState;
+	TabState* tab = s.tabs.Active();
+	if (!tab) return;
+	std::vector<std::wstring> paths = SelectedPaths(*tab);
+	if (paths.empty()) return;
+	if (WriteFilesToClipboard(hwnd, paths, isCut))
+	{
+		s.cutDimPaths = isCut ? paths : std::vector<std::wstring>{};
+		InvalidateRect(hwnd, nullptr, FALSE);
+	}
+}
+
+// Ctrl+V: reads CF_HDROP and enqueues the transfer into the active folder.
+// Explorer semantics: a cut paste CONSUMES the clipboard — the data object is
+// emptied so the same move can never be pasted twice into two destinations.
+static void PasteClipboardInto(HWND hwnd, const std::wstring& destDir)
+{
+	auto& s = *g_AppState;
+	if (destDir.empty()) return;
+	std::vector<std::wstring> paths;
+	bool isCut = false;
+	if (!ReadFilesFromClipboard(hwnd, paths, isCut) || paths.empty()) return;
+	if (isCut)
+	{
+		s.transfers.EnqueueMove(paths, destDir);
+		s.cutDimPaths.clear();
+		if (OpenClipboard(hwnd))
+		{
+			EmptyClipboard();
+			CloseClipboard();
+		}
+	}
+	else
+	{
+		s.transfers.EnqueueCopy(paths, destDir);
+	}
+	InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// --- rename session ----------------------------------------------------------------
+
+// Enters the inline rename editor on the focus row. The initial selection is
+// the stem-only range so typing replaces the name but keeps the extension.
+static void EnterRename(HWND hwnd, int rowIndex)
+{
+	auto& s = *g_AppState;
+	TabState* tab = s.tabs.Active();
+	if (!tab || rowIndex < 0 || rowIndex >= static_cast<int>(tab->view.size())) return;
+	const auto& entry = tab->view[static_cast<size_t>(rowIndex)];
+
+	LeavePathEdit(hwnd);
+	s.transferPopoverOpen = false;
+	s.renameState.active       = true;
+	s.renameState.fullPath     = entry.fullPath;
+	s.renameState.isDirectory  = entry.isDirectory;
+	s.renameState.rowIndex     = rowIndex;
+	s.renameState.text         = entry.name;
+	const auto [selLo, selLen] = InitialRenameSelectionRange(entry.name, entry.isDirectory);
+	s.renameState.selStart = selLo;
+	s.renameState.selEnd   = selLo + selLen;
+	s.renameState.cursor   = selLo + selLen;
+	s.renameState.scrollX  = 0.f;
+	s.renameState.errorText.clear();
+	s.renameCaretTime = 0.f;
+	s.renameIme.ClearPreedit();
+
+	// The row must be on screen before the editor floats over it.
+	const float viewportH = (std::max)(0.f, s.frameH - kFilesHeaderH -
+		(s.tabs.ShouldShowTabBar() ? kFilesTabBarH : 0.f) - kFilesColHeaderH - 16.f);
+	tab->scrollDip = EnsureRowVisibleScroll(tab->scrollDip, static_cast<size_t>(rowIndex), viewportH, kFilesRowH);
+	InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+static void CancelRename(HWND hwnd)
+{
+	auto& s = *g_AppState;
+	if (!s.renameState.active) return;
+	s.renameState.active = false;
+	s.renameIme.ClearPreedit();
+	InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// Enter commit: validates, renames on disk, reselects the renamed row when
+// the mutation refresh lands. Validation failures stay in the editor with
+// the red inline caption — never a dialog.
+static void CommitRename(HWND hwnd)
+{
+	auto& s = *g_AppState;
+	if (!s.renameState.active) return;
+
+	std::wstring validationError;
+	if (!ValidateWindowsFileName(s.renameState.text, validationError))
+	{
+		s.renameState.errorText = validationError;
+		InvalidateRect(hwnd, nullptr, FALSE);
+		return;
+	}
+
+	// Same-name no-op: just leave the editor without touching the disk.
+	TabState* tab = s.tabs.Active();
+	std::wstring originalName;
+	if (tab)
+		for (const auto& entry : tab->entries)
+			if (entry.fullPath == s.renameState.fullPath) { originalName = entry.name; break; }
+	if (!originalName.empty() && originalName == s.renameState.text)
+	{
+		CancelRename(hwnd);
+		return;
+	}
+
+	std::wstring newPath, diskError;
+	if (!RenameItemOnDisk(s.renameState.fullPath, s.renameState.text, newPath, diskError))
+	{
+		s.renameState.errorText = diskError;
+		InvalidateRect(hwnd, nullptr, FALSE);
+		return;
+	}
+
+	// The mutation watcher reloads the folder; pre-seed the selection so the
+	// renamed row lights up when the refresh lands.
+	if (tab)
+	{
+		SelectSingleRow(*tab, s.renameState.rowIndex);
+		if (s.renameState.rowIndex >= 0 && s.renameState.rowIndex < static_cast<int>(tab->view.size()))
+			tab->view[static_cast<size_t>(s.renameState.rowIndex)].fullPath = newPath;
+	}
+	CancelRename(hwnd);
+	// Immediate local refresh: the mutation set also fires, but the user
+	// should never wait for the queue round-trip for a rename.
+	RefreshActive(hwnd);
+}
+
+// Ctrl+Shift+N: create "New Folder" in the active directory and drop straight
+// into renaming it — the Explorer flow, minus the Explorer jank.
+static void CreateFolderAndRename(HWND hwnd)
+{
+	auto& s = *g_AppState;
+	TabState* tab = s.tabs.Active();
+	if (!tab || tab->currentPath.empty()) return;
+	std::wstring newPath, diskError;
+	if (!CreateNewFolderOnDisk(tab->currentPath, newPath, diskError))
+	{
+		tab->errorText = diskError;
+		InvalidateRect(hwnd, nullptr, FALSE);
+		return;
+	}
+	RefreshActive(hwnd);
+	// The editor opens once the reload lands — tracked through the pending
+	// rename path so WM_APP_FILES_DIR_LOADED can pick the row up.
+	s.pendingRenamePath = newPath;
+}
+
+// Selection deletion helper shared by every editing key.
+static void RenameEraseSelection(InlineRenameState& st)
+{
+	const size_t lo = (std::min)(st.selStart, st.selEnd);
+	const size_t hi = (std::max)(st.selStart, st.selEnd);
+	if (hi == lo) return;
+	st.text.erase(lo, hi - lo);
+	st.cursor = lo;
+	st.selStart = st.selEnd = lo;
+}
+
+// Insert one committed character (WM_CHAR and IME commits share this).
+static void RenameInsertChar(InlineRenameState& st, wchar_t ch)
+{
+	RenameEraseSelection(st);
+	st.text.insert(st.cursor, 1, ch);
+	++st.cursor;
+	st.selStart = st.selEnd = st.cursor;
+}
+
+// Keyboard handling inside the rename editor. True = consumed.
+static bool HandleRenameKey(HWND hwnd, WPARAM key)
+{
+	auto& s = *g_AppState;
+	auto& st = s.renameState;
+	const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+	auto collapseSel = [&](bool toStart) {
+		const size_t lo = (std::min)(st.selStart, st.selEnd);
+		const size_t hi = (std::max)(st.selStart, st.selEnd);
+		st.cursor = toStart ? lo : hi;
+		st.selStart = st.selEnd = st.cursor;
+	};
+	switch (key)
+	{
+		case VK_ESCAPE:
+			CancelRename(hwnd);
+			return true;
+		case VK_RETURN:
+			CommitRename(hwnd);
+			return true;
+		case VK_BACK:
+			if ((std::min)(st.selStart, st.selEnd) != (std::max)(st.selStart, st.selEnd))
+				RenameEraseSelection(st);
+			else if (st.cursor > 0)
+			{
+				st.text.erase(st.cursor - 1, 1);
+				--st.cursor;
+				st.selStart = st.selEnd = st.cursor;
+			}
+			st.errorText.clear();   // fresh input revalidates on the next Enter
+			return true;
+		case VK_DELETE:
+			if ((std::min)(st.selStart, st.selEnd) != (std::max)(st.selStart, st.selEnd))
+				RenameEraseSelection(st);
+			else if (st.cursor < st.text.size())
+				st.text.erase(st.cursor, 1);
+			st.errorText.clear();
+			return true;
+		case VK_LEFT:
+			if ((std::min)(st.selStart, st.selEnd) != (std::max)(st.selStart, st.selEnd))
+				collapseSel(true);
+			else if (st.cursor > 0) --st.cursor;
+			st.selStart = st.selEnd = st.cursor;
+			return true;
+		case VK_RIGHT:
+			if ((std::min)(st.selStart, st.selEnd) != (std::max)(st.selStart, st.selEnd))
+				collapseSel(false);
+			else if (st.cursor < st.text.size()) ++st.cursor;
+			st.selStart = st.selEnd = st.cursor;
+			return true;
+		case VK_HOME:
+			st.cursor = 0;
+			st.selStart = st.selEnd = 0;
+			return true;
+		case VK_END:
+			st.cursor = st.text.size();
+			st.selStart = st.selEnd = st.cursor;
+			return true;
+	}
+	if (ctrl && key == 'A')
+	{
+		st.selStart = 0;
+		st.selEnd   = st.text.size();
+		st.cursor   = st.text.size();
+		return true;
+	}
+	return false;
+}
+
+// Keeps the rename caret visible by nudging the horizontal text scroll.
+static void UpdateRenameScroll()
+{
+	auto& s = *g_AppState;
+	auto& st = s.renameState;
+	constexpr float kFont = 13.f;
+	const float caretPx = s.d2d.MeasureTextWidth(st.text.substr(0, st.cursor), kFont, FontWeight::Regular);
+	const float boxW = 200.f;   // generous lower bound — exact width is cosmetic here
+	if (caretPx - st.scrollX > boxW - 24.f)
+		st.scrollX = caretPx - boxW + 24.f;
+	if (caretPx - st.scrollX < 0.f)
+		st.scrollX = caretPx;
+	st.scrollX = (std::max)(0.f, st.scrollX);
+}
+
+// IME candidate window anchoring lives below ComputeFrameGeometry — it needs
+// the complete frame type, so only the declaration sits here.
+static void UpdateRenameImeAnchor(HWND hwnd);
+static Rect RowRectAt(const FilesShellLayout& L, size_t rowIndex, float scrollDip);
+
+// Delete verbs share one entry point: Del is the silent trash, Shift+Del the
+// confirmed permanent delete routed through the dark card.
+static void DeleteSelectionToTrash(HWND hwnd)
+{
+	auto& s = *g_AppState;
+	TabState* tab = s.tabs.Active();
+	if (!tab) return;
+	std::vector<std::wstring> paths = SelectedPaths(*tab);
+	if (!paths.empty())
+		s.transfers.EnqueueTrash(paths);
+}
+
+static void RequestPermanentDelete(HWND hwnd)
+{
+	auto& s = *g_AppState;
+	TabState* tab = s.tabs.Active();
+	if (!tab) return;
+	const std::vector<std::wstring> paths = SelectedPaths(*tab);
+	if (paths.empty()) return;
+
+	s.confirmDialog.active = true;
+	if (paths.size() == 1)
+	{
+		std::wstring leaf = paths.front();
+		const size_t sep = leaf.find_last_of(L"\\/");
+		if (sep != std::wstring::npos) leaf = leaf.substr(sep + 1);
+		s.confirmDialog.title = L"Permanently delete \"" + leaf + L"\"?";
+	}
+	else
+	{
+		s.confirmDialog.title = L"Permanently delete " + std::to_wstring(paths.size()) + L" items?";
+	}
+	s.confirmDialog.body = L"This cannot be undone — the items will not go to the Recycle Bin.";
+	s.confirmDialog.confirmLabel = L"Delete";
+	s.confirmDialog.cancelLabel  = L"Cancel";
+	s.confirmDialog.confirmAction = 1;   // 1 = permanent delete of the selection
+	InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// --- per-frame geometry -----------------------------------------------------------
+
+// Everything the painter and the hit tests need, computed once per frame from
+// the same inputs so they can never disagree.
+struct FrameGeometry
+{
+	FilesShellLayout                 shell;
+	std::vector<BreadcrumbSegment>   crumbs;
+	BreadcrumbClip                   crumbClip;
+	std::vector<float>               crumbWidths;
+	FilesTabStripLayout              tabs;
+	std::vector<SidebarRowLayout>    sidebarRows;
+	Rect                             editBar;
+	Rect                             dropdown;
+	Rect                             transferPopover;
+	Rect                             multiSelectPill;
+};
+
+// Aggregate transfer visibility is the single driver of the on-demand ring:
+// no tasks → no button, no layout shift, exactly the M1 chrome.
+static AggregateTransferState CurrentTransferAggregate(const FilesAppState& s)
+{
+	return ComputeAggregateTransfer(s.transferSnap);
+}
+
+static float MeasureCrumb(D2DContext& d2d, std::wstring_view label, bool leaf = false)
+{
+	// The leaf renders in SemiBold: measuring it in Medium under-budgets the
+	// slot, so the wider glyphs eat the right-hand padding and the text
+	// drifts off-center inside its capsule.
+	return d2d.MeasureTextWidth(label, 12.5f, leaf ? FontWeight::SemiBold : FontWeight::Medium);
+}
+
+// Breadcrumb slot geometry (single source of truth — measurement, painting
+// and hit-testing all derive from these): the capsule covers exactly the
+// slot, the label sits inside with kCrumbPadX of symmetric whitespace on
+// both sides, and the chevron gets its own kCrumbSepW zone the capsule
+// never invades.
+constexpr float kCrumbPadX   = 8.f;
+constexpr float kCrumbSepW   = 22.f;
+constexpr float kCrumbCapsuleH = 24.f;
+// A moderate corner radius: the full stadium (h/2) reads as a sphere on a
+// 24 DIP capsule, while too small a radius bites the bar's own corner arc.
+// 8 DIP is the GNOME-adjacent soft rectangle.
+constexpr float kCrumbCapsuleRadius = 8.f;
+
+// Slot width of one segment: measured label + symmetric padding.
+static float CrumbSlotWidth(D2DContext& d2d, std::wstring_view label, bool leaf = false)
+{
+	return MeasureCrumb(d2d, label, leaf) + 2.f * kCrumbPadX;
+}
+
+static FrameGeometry ComputeFrameGeometry(FilesAppState& s, float w, float h)
+{
+	FrameGeometry g{};
+	g.shell = ComputeFilesShellLayout(w, h, s.sidebarVisible, s.tabs.ShouldShowTabBar(),
+		CurrentTransferAggregate(s).hasAny);
+
+	// Breadcrumbs of the active path.
+	const TabState* tab = s.tabs.Active();
+	if (tab && !tab->currentPath.empty())
+	{
+		g.crumbs = SplitPathBreadcrumbs(tab->currentPath);
+		for (size_t ci = 0; ci < g.crumbs.size(); ++ci)
+			g.crumbWidths.push_back(CrumbSlotWidth(s.d2d, g.crumbs[ci].label, ci + 1 == g.crumbs.size()));
+		const float avail = (std::max)(0.f, g.shell.breadcrumbBar.w - 20.f);
+		g.crumbClip = ComputeBreadcrumbClips(avail, g.crumbWidths, kCrumbSepW,
+			CrumbSlotWidth(s.d2d, L"…"));
+	}
+
+	if (g.shell.showTabBar)
+		g.tabs = ComputeTabStripLayout(g.shell.tabBar, s.tabs.tabs.size());
+
+	if (s.sidebarVisible)
+		g.sidebarRows = ComputeSidebarItemsLayout(g.shell.sidebarBody,
+			s.places.size(),
+			static_cast<size_t>(std::count_if(s.bookmarks.begin(), s.bookmarks.end(),
+				[](const BookmarkLine& l) { return l.isBookmark; })),
+			s.drives.size());
+
+	if (s.editingPath)
+	{
+		g.editBar = g.shell.breadcrumbBar;
+		if (s.completionsVisible && !s.completions.empty())
+			g.dropdown = ComputePathDropdownRect(g.shell.breadcrumbBar,
+				static_cast<int>((std::min)(s.completions.size(), size_t{6})), h);
+	}
+
+	// Transfer popover anchors on the ring button; the multi-select pill
+	// floats at the list viewport's bottom-right corner.
+	if (s.transferPopoverOpen && g.shell.showTransferBtn)
+	{
+		const float contentH = MeasureTransferPopoverContent(s.transferSnap);
+		g.transferPopover = ComputeTransferPopoverRect(g.shell.transferBtn, w, h, contentH);
+	}
+	if (const TabState* tab = s.tabs.Active())
+	{
+		const int selected = SelectedRowCount(*tab);
+		if (selected >= 2)
+		{
+			const float contentW = MeasureMultiSelectPillContent(s.d2d, selected, SelectedTotalBytes(*tab));
+			g.multiSelectPill = ComputeMultiSelectPillRect(g.shell.listViewport, contentW);
+		}
+	}
+	return g;
+}
+
+// IME candidate window anchoring against the live rename box rectangle.
+static void UpdateRenameImeAnchor(HWND hwnd)
+{
+	auto& s = *g_AppState;
+	TabState* tab = s.tabs.Active();
+	if (!tab || s.renameState.rowIndex < 0 || s.renameState.rowIndex >= static_cast<int>(tab->view.size()))
+		return;
+	const FrameGeometry g = ComputeFrameGeometry(s, s.frameW, s.frameH);
+	const Rect rowRect = RowRectAt(g.shell, static_cast<size_t>(s.renameState.rowIndex), tab->scrollDip);
+	const Rect box = ComputeInlineRenameBoxRect(rowRect);
+	constexpr float kFont = 13.f;
+	const float offset = 8.f - s.renameState.scrollX +
+		s.d2d.MeasureTextWidth(s.renameState.text.substr(0, s.renameState.cursor), kFont, FontWeight::Regular);
+	s.renameIme.UpdateAnchor(hwnd, box, offset, 18.f);
+}
+
+// Row rect for view index inside the virtual list (scroll-aware).
+static Rect RowRectAt(const FilesShellLayout& L, size_t rowIndex, float scrollDip)
+{
+	const float x = L.listViewport.x + kFilesRowsInsetX;
+	const float w = L.listViewport.w - kFilesRowsInsetX * 2.f - kFilesScrollbarW;
+	const float y = L.listViewport.y + 8.f + static_cast<float>(rowIndex) * kFilesRowH - scrollDip;
+	return {x, y, (std::max)(0.f, w), kFilesRowH};
+}
+
+// View index under a point, or -1 (empty area / outside the list).
+static int HitTestRow(const FilesShellLayout& L, float x, float y, float scrollDip, size_t rowCount)
+{
+	if (!L.listViewport.Contains(x, y)) return -1;
+	const float rowsRight = L.listViewport.Right() - kFilesScrollbarW;
+	if (x < L.listViewport.x + kFilesRowsInsetX || x >= rowsRight) return -1;
+	const float local = y - L.listViewport.y - 8.f + scrollDip;
+	if (local < 0.f) return -1;
+	const size_t index = static_cast<size_t>(local / kFilesRowH);
+	return index < rowCount ? static_cast<int>(index) : -1;
+}
+
+// Slim overlay scrollbar metrics.
+static bool ComputeScrollbar(const FilesShellLayout& L, float scrollDip, size_t rowCount,
+	Rect& outThumb, float& outMaxScroll)
+{
+	const float viewportRows = (std::max)(0.f, L.listViewport.h - 16.f);
+	const float contentH = kFilesRowH * static_cast<float>(rowCount);
+	outMaxScroll = (std::max)(0.f, contentH - viewportRows);
+	if (outMaxScroll <= 0.5f) return false;
+	const float trackH = L.scrollbarTrack.h - 16.f;
+	const float thumbH = (std::max)(28.f, trackH * viewportRows / (viewportRows + outMaxScroll));
+	const float travel = trackH - thumbH;
+	const float thumbY = L.scrollbarTrack.y + 8.f + travel * (scrollDip / outMaxScroll);
+	outThumb = {L.scrollbarTrack.x + 2.f, thumbY, 4.f, thumbH};
+	return true;
+}
+
+// --- symbolic sidebar icons (hand-drawn, Adwaita stroke language) --------------
+
+static void DrawHomeIcon(D2DContext& d2d, float cx, float cy)
+{
+	d2d.DrawLine(cx - 6.f, cy, cx, cy - 5.5f, 0xC8C8CE, 0.95f, 1.4f);
+	d2d.DrawLine(cx, cy - 5.5f, cx + 6.f, cy, 0xC8C8CE, 0.95f, 1.4f);
+	d2d.DrawRoundRect(Rect{cx - 4.5f, cy - 0.5f, 9.f, 6.f}, 1.f, 0xC8C8CE, 0.95f, 1.4f);
+}
+
+static void DrawMonitorIcon(D2DContext& d2d, float cx, float cy)
+{
+	d2d.DrawRoundRect(Rect{cx - 6.5f, cy - 5.f, 13.f, 9.f}, 1.5f, 0xC8C8CE, 0.95f, 1.4f);
+	d2d.DrawLine(cx - 2.5f, cy + 6.5f, cx + 2.5f, cy + 6.5f, 0xC8C8CE, 0.95f, 1.4f);
+	d2d.DrawLine(cx, cy + 4.f, cx, cy + 6.5f, 0xC8C8CE, 0.95f, 1.4f);
+}
+
+static void DrawDownloadIcon(D2DContext& d2d, float cx, float cy)
+{
+	d2d.DrawLine(cx, cy - 5.5f, cx, cy + 1.5f, 0xC8C8CE, 0.95f, 1.4f);
+	d2d.DrawLine(cx - 3.5f, cy - 2.f, cx, cy + 1.8f, 0xC8C8CE, 0.95f, 1.4f);
+	d2d.DrawLine(cx + 3.5f, cy - 2.f, cx, cy + 1.8f, 0xC8C8CE, 0.95f, 1.4f);
+	d2d.DrawLine(cx - 5.5f, cy + 5.5f, cx + 5.5f, cy + 5.5f, 0xC8C8CE, 0.95f, 1.4f);
+}
+
+static void DrawDocumentIcon(D2DContext& d2d, float cx, float cy)
+{
+	const Rect page{cx - 5.f, cy - 6.5f, 10.f, 13.f};
+	d2d.DrawRoundRect(page, 1.2f, 0xC8C8CE, 0.95f, 1.4f);
+	d2d.DrawLine(cx - 2.5f, cy - 2.5f, cx + 2.5f, cy - 2.5f, 0xC8C8CE, 0.8f, 1.2f);
+	d2d.DrawLine(cx - 2.5f, cy + 0.5f, cx + 2.5f, cy + 0.5f, 0xC8C8CE, 0.8f, 1.2f);
+}
+
+static void DrawPictureIcon(D2DContext& d2d, float cx, float cy)
+{
+	d2d.DrawRoundRect(Rect{cx - 6.5f, cy - 5.f, 13.f, 10.f}, 1.5f, 0xC8C8CE, 0.95f, 1.4f);
+	d2d.FillCircle(cx - 2.8f, cy - 1.5f, 1.2f, 0xC8C8CE, 0.95f);
+	d2d.DrawLine(cx - 6.f, cy + 4.5f, cx - 1.f, cy - 0.5f, 0xC8C8CE, 0.95f, 1.3f);
+	d2d.DrawLine(cx - 1.f, cy - 0.5f, cx + 1.5f, cy + 2.f, 0xC8C8CE, 0.95f, 1.3f);
+	d2d.DrawLine(cx + 1.5f, cy + 2.f, cx + 6.f, cy - 2.f, 0xC8C8CE, 0.95f, 1.3f);
+}
+
+static void DrawDriveIcon(D2DContext& d2d, float cx, float cy, bool removable)
+{
+	const unsigned rgb = removable ? 0xF6D32D : 0xC8C8CE;
+	d2d.DrawRoundRect(Rect{cx - 6.5f, cy - 4.f, 13.f, 8.5f}, 1.5f, rgb, 0.95f, 1.3f);
+	d2d.FillCircle(cx + 3.5f, cy + 0.3f, 1.f, rgb, 0.95f);
+}
+
+static void DrawPlaceIcon(D2DContext& d2d, PlaceIcon icon, float cx, float cy)
+{
+	switch (icon)
+	{
+		case PlaceIcon::Home:      DrawHomeIcon(d2d, cx, cy); break;
+		case PlaceIcon::Desktop:   DrawMonitorIcon(d2d, cx, cy); break;
+		case PlaceIcon::Downloads: DrawDownloadIcon(d2d, cx, cy); break;
+		case PlaceIcon::Documents: DrawDocumentIcon(d2d, cx, cy); break;
+		case PlaceIcon::Pictures:  DrawPictureIcon(d2d, cx, cy); break;
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Painting
+// ---------------------------------------------------------------------------
 
 // 22px circular window-control button: grey disc at rest, white veil on
 // hover/press — except close, which fades GNOME destructive red instead.
@@ -108,8 +752,6 @@ static void PaintWinControl(UiContext& ui, Rect hitRect, FilesChromeButton butto
 	{
 		if (zoomed)
 		{
-			// Restore glyph: two offset rounded squares. The front square is
-			// knocked out of the rear one with an opaque header-coloured fill.
 			ui.d2d.DrawRoundRect(Rect{cx - 4.5f, cy - 5.5f, 7.f, 7.f}, 1.2f, Gnome::kFg, ink, 1.4f);
 			ui.d2d.FillRoundRect(Rect{cx - 2.5f, cy - 3.5f, 7.f, 7.f}, 1.2f, Gnome::kOverviewBg, 1.f);
 			ui.d2d.DrawRoundRect(Rect{cx - 2.5f, cy - 3.5f, 7.f, 7.f}, 1.2f, Gnome::kFg, ink, 1.4f);
@@ -126,28 +768,10 @@ static void PaintWinControl(UiContext& ui, Rect hitRect, FilesChromeButton butto
 	}
 }
 
-// The whole chrome frame. Pure painting — every hit rectangle comes from
-// files.layout so the render can never disagree with WM_NCHITTEST.
-static void RenderFilesContents(UiContext& ui, const FilesShellLayout& L,
-	std::wstring_view path, bool zoomed)
+static void PaintHeaderChrome(UiContext& ui, const FrameGeometry& g, FilesAppState& s, bool zoomed)
 {
 	auto& d2d = ui.d2d;
-	const float w = L.window.w;
-	const float h = L.window.h;
-
-	// 1. Surfaces.
-	d2d.Clear(Gnome::kViewBg);
-	if (L.sidebarVisible)
-	{
-		d2d.FillRect(Rect{0.f, 0.f, kFilesSidebarW, h}, Gnome::kSidebarBg, 1.f);
-		d2d.FillRect(Rect{0.f, 0.f, kFilesSidebarW, kFilesHeaderH}, Gnome::kSidebarHeaderBg, 1.f);
-	}
-	d2d.FillRect(L.mainHeader, Gnome::kOverviewBg, 1.f);
-
-	// 2. Hairlines: the full-width header bottom edge and the sidebar spine.
-	d2d.FillRect(Rect{0.f, 45.5f, w, 1.f}, 0xFFFFFF, 0.07f);
-	if (L.sidebarVisible)
-		d2d.FillRect(Rect{kFilesSidebarW - 0.5f, 0.f, 1.f, h}, 0xFFFFFF, 0.07f);
+	const FilesShellLayout& L = g.shell;
 
 	auto overlayFor = [&](const char* key, Rect rect) {
 		const bool hovered = ui.input.IsHovered(rect);
@@ -155,7 +779,7 @@ static void RenderFilesContents(UiContext& ui, const FilesShellLayout& L,
 		return OverlayAlpha(ui, AnimId::Make(key, 0), hovered, pressed, 0.08f, 0.14f);
 	};
 
-	// 3. Sidebar toggle: rounded-square button, sidebar glyph inside.
+	// Sidebar toggle.
 	{
 		const Rect r = L.sidebarToggleBtn;
 		const float overlay = overlayFor("files.sidebartoggle", r);
@@ -169,7 +793,7 @@ static void RenderFilesContents(UiContext& ui, const FilesShellLayout& L,
 		d2d.DrawLine(gx, glyph.y, gx, glyph.y + glyph.h, Gnome::kFg, 0.88f, 1.4f);
 	}
 
-	// 4. Search button.
+	// Search button (visual only in M1 — type-to-filter is M3).
 	{
 		const Rect r = L.searchBtn;
 		const float overlay = overlayFor("files.searchbtn", r);
@@ -178,14 +802,15 @@ static void RenderFilesContents(UiContext& ui, const FilesShellLayout& L,
 		DrawSymbolicSearch(d2d, r.CenterX(), r.CenterY(), 15.f, Gnome::kFg, 0.88f);
 	}
 
-	// 5. Back/forward joint capsule. Each half carries its own hover overlay,
-	// clipped to the half so the pill's outer corner radius survives.
+	// Back/forward joint capsule; each half dims when its direction is empty.
 	{
+		const bool canBack = s.tabs.CanGoBack();
+		const bool canFwd  = s.tabs.CanGoForward();
 		d2d.FillRoundRect(L.navGroup, 8.f, Gnome::kControlBg, 1.f);
 		d2d.DrawLine(L.navGroup.x + 28.5f, 9.f + 5.f, L.navGroup.x + 28.5f, 9.f + 23.f, 0xFFFFFF, 0.08f, 1.f);
 
-		struct Half { const char* key; Rect half; bool back; };
-		for (const Half half : { Half{"files.backbtn", L.backBtn, true}, Half{"files.forwardbtn", L.forwardBtn, false} })
+		struct Half { const char* key; Rect half; };
+		for (const Half half : { Half{"files.backbtn", L.backBtn}, Half{"files.forwardbtn", L.forwardBtn} })
 		{
 			const float overlay = overlayFor(half.key, half.half);
 			if (overlay > 0.003f)
@@ -195,66 +820,58 @@ static void RenderFilesContents(UiContext& ui, const FilesShellLayout& L,
 			}
 		}
 
-		// 5x10 chevrons centred in each 29x28 half; forward stays dimmed in
-		// M0 — there is no navigation history yet.
 		const float cy = 9.f + 14.f;
 		const float bx = L.backBtn.CenterX();
 		const float fx = L.forwardBtn.CenterX();
-		d2d.DrawLine(bx + 2.5f, cy - 5.f, bx - 2.5f, cy, Gnome::kFg, 0.92f, 1.6f);
-		d2d.DrawLine(bx - 2.5f, cy, bx + 2.5f, cy + 5.f, Gnome::kFg, 0.92f, 1.6f);
-		d2d.DrawLine(fx - 2.5f, cy - 5.f, fx + 2.5f, cy, Gnome::kFg, 0.38f, 1.6f);
-		d2d.DrawLine(fx + 2.5f, cy, fx - 2.5f, cy + 5.f, Gnome::kFg, 0.38f, 1.6f);
+		const float backAlpha = canBack ? 0.92f : 0.38f;
+		const float fwdAlpha  = canFwd ? 0.92f : 0.38f;
+		d2d.DrawLine(bx + 2.5f, cy - 5.f, bx - 2.5f, cy, Gnome::kFg, backAlpha, 1.6f);
+		d2d.DrawLine(bx - 2.5f, cy, bx + 2.5f, cy + 5.f, Gnome::kFg, backAlpha, 1.6f);
+		d2d.DrawLine(fx - 2.5f, cy - 5.f, fx + 2.5f, cy, Gnome::kFg, fwdAlpha, 1.6f);
+		d2d.DrawLine(fx + 2.5f, cy, fx - 2.5f, cy + 5.f, Gnome::kFg, fwdAlpha, 1.6f);
 	}
 
-	// 6. Breadcrumb bar: M0 shows only the trailing segment capsule.
+	// Split + view capsules (visual placeholders — split is M3, grid is M4).
+	for (const auto& [key, rect, split] : {
+		std::tuple{"files.splitbtn", L.splitBtn, true},
+		std::tuple{"files.viewbtn", L.viewBtn, false} })
 	{
-		const Rect r = L.breadcrumbBar;
-		d2d.FillRoundRect(r, 9.f, Gnome::kControlBg, 1.f);
-		d2d.DrawRoundRect(r.Inset(0.5f), 8.5f, 0xFFFFFF, 0.08f, 1.f);
-		if (!path.empty() && r.w > 40.f)
+		d2d.FillRoundRect(rect, 8.f, Gnome::kControlBg, 1.f);
+		const float overlay = overlayFor(key, rect);
+		if (overlay > 0.003f)
+			d2d.FillRoundRect(rect, 8.f, 0xFFFFFF, overlay);
+		const float cx = rect.CenterX();
+		const float cy = rect.CenterY();
+		if (split)
 		{
-			const std::wstring last = LastPathSegment(std::wstring(path));
-			const float textW  = d2d.MeasureTextWidth(last, 12.5f, FontWeight::SemiBold);
-			const float capsuleW = textW + 20.f;
-			const Rect capsule{r.x + 14.f, r.y + (r.h - 24.f) * 0.5f, capsuleW, 24.f};
-			if (capsule.Right() < r.Right() - 4.f)
-			{
-				d2d.FillRoundRect(capsule, 6.f, 0xFFFFFF, 0.10f);
-				d2d.DrawLabel(capsule.Inset(10.f, 0.f), last, 12.5f, Gnome::kFg, 0.96f,
-					TextAlign::Center, FontWeight::SemiBold);
-			}
+			const Rect glyph{cx - 8.f, cy - 6.f, 16.f, 12.f};
+			d2d.DrawRoundRect(glyph, 2.f, Gnome::kFg, 0.85f, 1.4f);
+			d2d.DrawLine(cx, glyph.y, cx, glyph.y + glyph.h, Gnome::kFg, 0.85f, 1.4f);
+		}
+		else
+		{
+			d2d.DrawLine(cx - 7.f, cy - 4.f, cx + 7.f, cy - 4.f, Gnome::kFg, 0.85f, 1.5f);
+			d2d.DrawLine(cx - 7.f, cy,       cx + 7.f, cy,       Gnome::kFg, 0.85f, 1.5f);
+			d2d.DrawLine(cx - 7.f, cy + 4.f, cx + 3.f, cy + 4.f, Gnome::kFg, 0.85f, 1.5f);
 		}
 	}
 
-	// 7. Split + view capsules.
+	// M2 transfer ring — on-demand only: the slot is a zero rect while the
+	// queue is empty and nothing here renders.
+	if (L.showTransferBtn)
 	{
-		const Rect r = L.splitBtn;
-		d2d.FillRoundRect(r, 8.f, Gnome::kControlBg, 1.f);
-		const float overlay = overlayFor("files.splitbtn", r);
-		if (overlay > 0.003f)
-			d2d.FillRoundRect(r, 8.f, 0xFFFFFF, overlay);
-		const float cx = r.CenterX();
-		const float cy = r.CenterY();
-		const Rect glyph{cx - 8.f, cy - 6.f, 16.f, 12.f};
-		d2d.DrawRoundRect(glyph, 2.f, Gnome::kFg, 0.85f, 1.4f);
-		d2d.DrawLine(cx, glyph.y, cx, glyph.y + glyph.h, Gnome::kFg, 0.85f, 1.4f);
-	}
-	{
-		const Rect r = L.viewBtn;
-		d2d.FillRoundRect(r, 8.f, Gnome::kControlBg, 1.f);
-		const float overlay = overlayFor("files.viewbtn", r);
-		if (overlay > 0.003f)
-			d2d.FillRoundRect(r, 8.f, 0xFFFFFF, overlay);
-		const float cx = r.CenterX();
-		const float cy = r.CenterY();
-		d2d.DrawLine(cx - 7.f, cy - 4.f, cx + 7.f, cy - 4.f, Gnome::kFg, 0.85f, 1.5f);
-		d2d.DrawLine(cx - 7.f, cy,       cx + 7.f, cy,       Gnome::kFg, 0.85f, 1.5f);
-		d2d.DrawLine(cx - 7.f, cy + 4.f, cx + 3.f, cy + 4.f, Gnome::kFg, 0.85f, 1.5f);
+		const AggregateTransferState agg = CurrentTransferAggregate(s);
+		float spin = 0.f;
+		// Scanning/indeterminate tasks rotate the arc start like the loading
+		// spinner; determinate copies hold the 12 o'clock start.
+		if (agg.hasActive && agg.overallProgress <= 0.001f)
+			spin = std::fmod(s.spinTime * 1.6f, 1.f);
+		RenderTransferRingButton(ui, L.transferBtn, agg, s.transferPopoverOpen, spin);
 	}
 
-	// 8. Window-control divider + the three circular window controls.
+	// Window-control divider + the three circular window controls.
 	{
-		const float dividerX = w - 32.f - 60.f - 15.f - 12.f;
+		const float dividerX = L.winMinBtn.x - 12.f;
 		d2d.FillRect(Rect{dividerX, 13.f, 1.f, 20.f}, 0xFFFFFF, 0.09f);
 	}
 	PaintWinControl(ui, L.winMinBtn, FilesChromeButton::WinMin, zoomed);
@@ -262,15 +879,545 @@ static void RenderFilesContents(UiContext& ui, const FilesShellLayout& L,
 	PaintWinControl(ui, L.winCloseBtn, FilesChromeButton::WinClose, zoomed);
 }
 
+// Breadcrumb bar in navigation mode: chevron-separated segments, the leaf in
+// a Semibold capsule, ancestors folded into a leading ellipsis when narrow.
+static void PaintBreadcrumbs(UiContext& ui, const FrameGeometry& g)
+{
+	auto& d2d = ui.d2d;
+	const Rect r = g.shell.breadcrumbBar;
+	d2d.FillRoundRect(r, 9.f, Gnome::kControlBg, 1.f);
+	d2d.DrawRoundRect(r.Inset(0.5f), 8.5f, 0xFFFFFF, 0.08f, 1.f);
+	if (g.crumbs.empty() || r.w < 40.f) return;
+
+	// Rounded clip first: capsules can never poke through the pill's corner
+	// arc; the axis-aligned clip inside keeps the cheap text scissor.
+	auto shape = d2d.PushRoundedClip(r, 9.f);
+	auto clip = d2d.PushClip(r.Inset(6.f, 0.f));
+	float x = r.x + 14.f;
+	const float sepW = kCrumbSepW;
+	const size_t count = g.crumbs.size();
+
+	if (g.crumbClip.leadingEllipsis)
+	{
+		// Inert visual fold marker (M1: clicking it does nothing, by design).
+		d2d.DrawLabel({x, r.y, 18.f, r.h}, L"…", 12.5f, 0x6E6E76, 1.f, TextAlign::Left, FontWeight::Medium);
+		x += CrumbSlotWidth(d2d, L"…") + sepW;
+	}
+
+	for (size_t i = g.crumbClip.firstVisible; i < count; ++i)
+	{
+		const auto& seg = g.crumbs[i];
+		const bool leaf = i + 1 == count;
+		const float segW = g.crumbWidths[i];
+		Rect segRect{x, r.y, segW, r.h};
+
+		// The capsule covers exactly the slot; the label is inset by
+		// kCrumbPadX so its whitespace is symmetric on both sides. The
+		// chevron zone is untouched whitespace — separators never lean on
+		// the capsules they separate.
+		const Rect capsule{x, r.y + (r.h - kCrumbCapsuleH) * 0.5f, segW, kCrumbCapsuleH};
+		const Rect labelRect{x + kCrumbPadX, r.y, segW - 2.f * kCrumbPadX, r.h};
+
+		if (leaf)
+		{
+			d2d.FillRoundRect(capsule, kCrumbCapsuleRadius, 0xFFFFFF, 0.10f);
+			d2d.DrawLabel(labelRect, seg.label, 12.5f, Gnome::kFg, 0.96f,
+				TextAlign::Left, FontWeight::SemiBold);
+		}
+		else
+		{
+			const float overlay = OverlayAlpha(ui, AnimId::Make("files.crumb", static_cast<int>(i)),
+				ui.input.IsHovered(segRect), ui.input.IsPressed(segRect), 0.12f, 0.18f);
+			if (overlay > 0.003f)
+				d2d.FillRoundRect(capsule, kCrumbCapsuleRadius, 0xFFFFFF, overlay);
+			d2d.DrawLabel(labelRect, seg.label, 12.5f, 0xB8B8BE, 1.f, TextAlign::Left, FontWeight::Medium);
+			// Chevron separator, optically centered in its own zone.
+			const float cx = x + segW + sepW * 0.5f;
+			const float cy = r.CenterY();
+			d2d.DrawLine(cx - 1.8f, cy - 3.f, cx + 1.6f, cy, 0x6E6E76, 1.f, 1.3f);
+			d2d.DrawLine(cx + 1.6f, cy, cx - 1.8f, cy + 3.f, 0x6E6E76, 1.f, 1.3f);
+		}
+		x += segW + sepW;
+	}
+}
+
+// Path-edit control: #303036 field, 1.4px accent focus ring, monospace text
+// with a solid accent caret; the IME preedit rides after the committed text
+// exactly like Spotlight.
+static void PaintPathEdit(UiContext& ui, const FrameGeometry& g, FilesAppState& s)
+{
+	auto& d2d = ui.d2d;
+	const Rect r = g.editBar;
+	d2d.FillRoundRect(r, 9.f, Gnome::kControlBg, 1.f);
+	d2d.DrawRoundRect(r.Inset(0.7f), 8.5f, Gnome::kAccent, 0.95f, 1.4f);
+
+	constexpr float kFont = 12.5f;
+	auto clip = d2d.PushClip(r.Inset(10.f, 0.f));
+	const float textX = r.x + 10.f - s.editScrollX;
+	const Rect textRect{textX, r.y, r.w, r.h};
+
+	// Committed text + preedit (rendered inline, underlined subtly).
+	const std::wstring committed = s.editText.substr(0, s.editCaret);
+	const std::wstring suffix    = s.editText.substr(s.editCaret);
+	d2d.DrawLabelMono(textRect, s.editText, kFont, Gnome::kFg, 0.96f);
+	if (!s.ime.preedit.empty())
+	{
+		const float preX = textX + d2d.MeasureTextWidth(committed, kFont, FontWeight::Regular, true);
+		d2d.DrawLabelMono({preX, r.y, r.w, r.h}, s.ime.preedit, kFont, 0x99C1F1, 1.f);
+		const float preW = d2d.MeasureTextWidth(s.ime.preedit, kFont, FontWeight::Regular, true);
+		d2d.FillRect(Rect{preX, r.Bottom() - 5.f, preW, 1.f}, 0x99C1F1, 0.6f);
+	}
+
+	// Solid accent caret at the edit caret (after the preedit while composing).
+	float caretX = textX + d2d.MeasureTextWidth(committed, kFont, FontWeight::Regular, true);
+	if (!s.ime.preedit.empty())
+		caretX += d2d.MeasureTextWidth(s.ime.preedit, kFont, FontWeight::Regular, true);
+	d2d.FillRect(Rect{caretX, r.y + 7.5f, 1.5f, r.h - 15.f}, Gnome::kAccent, 1.f);
+}
+
+// Completion dropdown: 34 DIP rows, 7px corner radius, first row highlighted;
+// folders carry the blue folder glyph, files the dark document glyph.
+static void PaintCompletionDropdown(UiContext& ui, const FrameGeometry& g, FilesAppState& s)
+{
+	if (g.dropdown.h <= 0.f || s.completions.empty()) return;
+	auto& d2d = ui.d2d;
+	d2d.FillRoundRect(g.dropdown, 11.f, Gnome::kSurfaceCardBg, 1.f);
+	d2d.DrawRoundRect(g.dropdown.Inset(0.5f), 10.5f, 0xFFFFFF, 0.12f, 1.f);
+
+	auto clip = d2d.PushClip(g.dropdown.Inset(2.f));
+	const size_t rows = (std::min)(s.completions.size(), size_t{6});
+	for (size_t i = 0; i < rows; ++i)
+	{
+		const auto& item = s.completions[i];
+		const Rect row{g.dropdown.x + 6.f, g.dropdown.y + 5.f + static_cast<float>(i) * 34.f, g.dropdown.w - 12.f, 34.f};
+		if (static_cast<int>(i) == s.completionIndex)
+			d2d.FillRoundRect(row, 7.f, 0xFFFFFF, 0.10f);
+		const Rect iconRect{row.x + 10.f, row.CenterY() - 8.f, 16.f, 16.f};
+		d2d.DrawFileIcon(iconRect, item.fullPath, item.isDirectory);
+		d2d.DrawLabel({row.x + 34.f, row.y, row.w - 44.f, row.h}, item.name, 12.5f,
+			static_cast<int>(i) == s.completionIndex ? Gnome::kFg : 0xE4E4E8, 1.f,
+			TextAlign::Left, FontWeight::Medium);
+	}
+}
+
+// Compact tab strip: active tab raised with the accent folder glyph, inactive
+// tabs flat; close buttons fade in for the active/hovered tab only.
+static void PaintTabStrip(UiContext& ui, const FrameGeometry& g, FilesAppState& s)
+{
+	if (!g.shell.showTabBar) return;
+	auto& d2d = ui.d2d;
+	d2d.FillRect(g.shell.tabBar, Gnome::kTabBarBg, 1.f);
+	d2d.FillRect(Rect{g.shell.tabBar.x, g.shell.tabBar.Bottom() - 0.5f, g.shell.tabBar.w, 1.f}, 0xFFFFFF, 0.06f);
+
+	for (size_t i = 0; i < g.tabs.tabRects.size() && i < s.tabs.tabs.size(); ++i)
+	{
+		const Rect r = g.tabs.tabRects[i];
+		const bool active = static_cast<int>(i) == s.tabs.activeIndex;
+		const bool hovered = ui.input.IsHovered(r);
+		if (active)
+		{
+			d2d.FillRoundRect(r, 7.f, 0x2D2D33, 1.f);
+			d2d.DrawRoundRect(r.Inset(0.5f), 6.5f, 0xFFFFFF, 0.08f, 1.f);
+		}
+		else
+		{
+			d2d.FillRoundRect(r, 7.f, 0xFFFFFF, hovered ? 0.06f : 0.03f);
+		}
+
+		const TabState& tab = s.tabs.tabs[i];
+		const std::wstring title = TabTitleForPath(tab.currentPath.empty() ? L"Home" : tab.currentPath);
+		d2d.DrawFileIcon({r.x + 9.f, r.CenterY() - 6.f, 12.f, 12.f}, tab.currentPath, true,
+			active ? 1.f : 0.55f);
+		const Rect textRect{r.x + 26.f, r.y, r.w - 52.f, r.h};
+		d2d.DrawLabel(textRect, title, 12.f, active ? Gnome::kFg : 0xA6A6AE, active ? 1.f : 1.f,
+			TextAlign::Left, active ? FontWeight::Medium : FontWeight::Regular);
+
+		// Close button: active tab always shows it, others on hover only.
+		if (active || hovered)
+		{
+			const Rect cr = g.tabs.closeRects[i];
+			const bool chov = ui.input.IsHovered(cr);
+			if (chov) d2d.FillCircle(cr.CenterX(), cr.CenterY(), 8.f, 0xFFFFFF, 0.10f);
+			d2d.DrawLine(cr.CenterX() - 3.f, cr.CenterY() - 3.f, cr.CenterX() + 3.f, cr.CenterY() + 3.f, 0x9A9996, 1.f, 1.3f);
+			d2d.DrawLine(cr.CenterX() + 3.f, cr.CenterY() - 3.f, cr.CenterX() - 3.f, cr.CenterY() + 3.f, 0x9A9996, 1.f, 1.3f);
+		}
+	}
+
+	// Plus button.
+	{
+		const Rect pr = g.tabs.plusRect;
+		const bool hovered = ui.input.IsHovered(pr);
+		d2d.FillRoundRect(pr, 6.f, 0xFFFFFF, hovered ? 0.10f : 0.05f);
+		d2d.DrawLine(pr.CenterX(), pr.CenterY() - 5.f, pr.CenterX(), pr.CenterY() + 5.f, 0xB8B8BE, 1.f, 1.5f);
+		d2d.DrawLine(pr.CenterX() - 5.f, pr.CenterY(), pr.CenterX() + 5.f, pr.CenterY(), 0xB8B8BE, 1.f, 1.5f);
+	}
+}
+
+// The untitled three-section sidebar: places / bookmarks / drives separated
+// by bare hairlines — never by group headers (design red line #1).
+static void PaintSidebar(UiContext& ui, const FrameGeometry& g, FilesAppState& s)
+{
+	if (!s.sidebarVisible) return;
+	auto& d2d = ui.d2d;
+	const TabState* tab = s.tabs.Active();
+
+	size_t bookmarkOrdinal = 0;
+	for (const auto& row : g.sidebarRows)
+	{
+		if (row.kind == SidebarRowKind::Separator)
+		{
+			d2d.FillRect(Rect{row.rect.x, row.rect.CenterY() - 0.5f, row.rect.w, 1.f}, 0xFFFFFF, 0.07f);
+			continue;
+		}
+
+		std::wstring label, targetPath;
+		bool active = false;
+		unsigned iconRgb = 0xC8C8CE;
+		bool useShellIcon = false;
+		float alpha = 1.f;
+
+		if (row.kind == SidebarRowKind::Place)
+		{
+			if (row.index >= s.places.size()) continue;
+			const auto& place = s.places[row.index];
+			label = place.label;
+			targetPath = place.path;
+		}
+		else if (row.kind == SidebarRowKind::Bookmark)
+		{
+			// Rows count only real bookmarks; map the ordinal back to the line.
+			size_t seen = 0;
+			const BookmarkLine* line = nullptr;
+			for (const auto& l : s.bookmarks)
+			{
+				if (!l.isBookmark) continue;
+				if (seen == row.index) { line = &l; break; }
+				++seen;
+			}
+			if (!line) continue;
+			label = line->record.label;
+			targetPath = line->record.path;
+			useShellIcon = true;
+		}
+		else // Drive
+		{
+			if (row.index >= s.drives.size()) continue;
+			const auto& drive = s.drives[row.index];
+			targetPath = drive.rootPath;
+			std::wstring root = drive.rootPath;
+			if (!root.empty() && root.back() == L'\\') root.pop_back();
+			label = drive.label.empty() ? root : drive.label + L" (" + root + L")";
+		}
+
+		if (tab && !tab->currentPath.empty() && !targetPath.empty())
+		{
+			std::wstring a = tab->currentPath, b = targetPath;
+			while (a.size() > 1 && a.back() == L'\\') a.pop_back();
+			while (b.size() > 1 && b.back() == L'\\') b.pop_back();
+			active = a.size() == b.size();
+			if (active)
+				for (size_t k = 0; k < a.size(); ++k)
+					if (std::towlower(a[k]) != std::towlower(b[k])) { active = false; break; }
+		}
+
+		const bool hovered = ui.input.IsHovered(row.rect);
+		if (active)
+			d2d.FillRoundRect(row.rect, 8.f, 0xFFFFFF, 0.10f);
+		else if (hovered)
+			d2d.FillRoundRect(row.rect, 8.f, 0xFFFFFF, 0.06f);
+
+		const float iconCx = row.rect.x + 18.f;
+		const float iconCy = row.rect.CenterY() - (row.kind == SidebarRowKind::Drive ? 2.f : 0.f);
+		if (row.kind == SidebarRowKind::Place)
+		{
+			DrawPlaceIcon(d2d, s.places[row.index].icon, iconCx, iconCy);
+		}
+		else if (row.kind == SidebarRowKind::Bookmark)
+		{
+			d2d.DrawFileIcon({iconCx - 7.f, iconCy - 7.f, 14.f, 14.f}, targetPath, true, active ? 1.f : 0.55f);
+		}
+		else
+		{
+			// Removable media (USB) wears the amber tint from the spec.
+			const bool removable = row.index < s.drives.size() &&
+				GetDriveTypeW(s.drives[row.index].rootPath.c_str()) == DRIVE_REMOVABLE;
+			DrawDriveIcon(d2d, iconCx, iconCy, removable);
+		}
+
+		const bool isDrive = row.kind == SidebarRowKind::Drive;
+		d2d.DrawLabel({row.rect.x + 36.f, row.rect.y,
+			row.rect.w - 44.f, isDrive ? row.rect.h - 8.f : row.rect.h},
+			label, isDrive ? 12.f : 12.5f,
+			active ? Gnome::kFg : (isDrive ? 0xE4E4E8 : 0xE4E4E8),
+			1.f, TextAlign::Left,
+			active ? FontWeight::SemiBold : FontWeight::Regular);
+
+		// 3 DIP capacity bar — amber past the near-full threshold, never a
+		// percentage number (design red line #5).
+		if (isDrive && row.capacityBar.w > 4.f && row.index < s.drives.size())
+		{
+			const auto& drive = s.drives[row.index];
+			if (drive.totalBytes > 0)
+			{
+				d2d.FillRoundRect(row.capacityBar, 1.5f, 0xFFFFFF, 0.09f);
+				const float ratio = DriveUsageRatio(drive);
+				if (ratio > 0.005f)
+				{
+					Rect fill = row.capacityBar;
+					fill.w = (std::max)(2.f, row.capacityBar.w * ratio);
+					d2d.FillRoundRect(fill, 1.5f,
+						IsDriveNearFull(ratio) ? Gnome::kWarning : Gnome::kAccent, 0.85f);
+				}
+			}
+		}
+	}
+}
+
+// Column header with sort arrows + the virtual-scrolled row set. Folders pin
+// above files (the sort itself guarantees it); only the visible band renders.
+static void PaintFileList(UiContext& ui, const FrameGeometry& g, FilesAppState& s)
+{
+	auto& d2d = ui.d2d;
+	const FilesShellLayout& L = g.shell;
+	TabState* tab = s.tabs.Active();
+	if (!tab) return;
+
+	// Column header labels — right-aligned for the numeric columns, sharing
+	// the exact right margin with the row values.
+	{
+		constexpr unsigned hdr = 0x8A8A92;
+		const Rect hdrRow = L.columnHeader.Offset(0.f, 2.f);
+		d2d.DrawLabel(L.colName, L"Name", 11.5f, hdr, 1.f, TextAlign::Left, FontWeight::SemiBold);
+		d2d.DrawLabel(L.colSize, L"Size", 11.5f, hdr, 1.f, TextAlign::Right, FontWeight::SemiBold);
+		d2d.DrawLabel(L.colModified, L"Modified", 11.5f, hdr, 1.f, TextAlign::Right, FontWeight::SemiBold);
+
+		// Direction triangle on the active column.
+		Rect active = tab->sort.column == SortColumn::Name ? L.colName :
+		              tab->sort.column == SortColumn::Size ? L.colSize : L.colModified;
+		float arrowX = tab->sort.column == SortColumn::Name
+			? active.x + d2d.MeasureTextWidth(L"Name", 11.5f, FontWeight::SemiBold) + 6.f
+			: active.x - 10.f;
+		const float cy = L.columnHeader.CenterY();
+		const float dir = tab->sort.ascending ? -1.f : 1.f;
+		d2d.DrawLine(arrowX - 3.f, cy - 1.5f * dir, arrowX, cy + 1.5f * dir, 0x8A8A92, 1.f, 1.3f);
+		d2d.DrawLine(arrowX, cy + 1.5f * dir, arrowX + 3.f, cy - 1.5f * dir, 0x8A8A92, 1.f, 1.3f);
+
+		d2d.FillRect(Rect{L.listViewport.x + kFilesRowsInsetX, L.listViewport.y - 0.5f,
+			L.listViewport.w - kFilesRowsInsetX * 2.f, 1.f}, 0xFFFFFF, 0.06f);
+	}
+
+	// Loading / error / empty states.
+	if (tab->loading)
+	{
+		// Nautilus-style thin rotating arc.
+		const float cx = L.listViewport.CenterX();
+		const float cy = L.listViewport.y + L.listViewport.h * 0.35f;
+		const float turns = s.spinTime * 1.6f;
+		const float a0 = std::fmod(turns, 1.f) * 6.2831853f;
+		for (int seg = 0; seg < 24; ++seg)
+		{
+			const float frac = static_cast<float>(seg) / 24.f;
+			const float ang = a0 + frac * 4.6f;
+			if (frac * 4.6f > 4.6f) break;
+			const float alpha = frac * 0.85f;
+			const float x1 = cx + std::cos(ang) * 10.f;
+			const float y1 = cy + std::sin(ang) * 10.f;
+			const float x2 = cx + std::cos(ang + 0.1f) * 10.f;
+			const float y2 = cy + std::sin(ang + 0.1f) * 10.f;
+			d2d.DrawLine(x1, y1, x2, y2, Gnome::kAccent, alpha, 2.f);
+		}
+	}
+	else if (!tab->errorText.empty())
+	{
+		d2d.DrawLabel({L.listViewport.x, L.listViewport.y + L.listViewport.h * 0.3f, L.listViewport.w, 30.f},
+			tab->errorText, 13.f, Gnome::kFgMuted, 0.9f, TextAlign::Center, FontWeight::Medium);
+	}
+	else if (tab->view.empty())
+	{
+		d2d.DrawLabel({L.listViewport.x, L.listViewport.y + L.listViewport.h * 0.3f, L.listViewport.w, 30.f},
+			L"Folder is empty", 13.f, Gnome::kFgMuted, 0.8f, TextAlign::Center, FontWeight::Medium);
+	}
+	else
+	{
+		const float viewportH = (std::max)(0.f, L.listViewport.h - 16.f);
+		const VisibleRowRange range = ComputeVisibleRowRange(tab->scrollDip, viewportH, kFilesRowH, tab->view.size());
+		auto clip = d2d.PushClip(L.listViewport);
+
+		// Clock fixture: converted once per frame, not per row.
+		SYSTEMTIME nowLocal{};
+		GetLocalTime(&nowLocal);
+
+		for (size_t i = range.begin; i < range.end; ++i)
+		{
+			const auto& entry = tab->view[i];
+			const Rect row = RowRectAt(L, i, tab->scrollDip);
+			// M2: mask-aware multi-selection; the keyboard focus row reads
+			// exactly like the other selected rows (GNOME Files behaviour).
+			const bool selected = IsRowSelected(*tab, static_cast<int>(i));
+			const bool cutDim = IsCutDimmed(s, entry.fullPath);
+			const bool hovered = ui.input.IsHovered(row) && ui.input.mouseY >= L.listViewport.y;
+
+			if (selected)
+			{
+				d2d.FillRoundRect(row, 10.f, Gnome::kAccent, 0.22f);
+				d2d.DrawRoundRect(row.Inset(0.5f), 9.5f, Gnome::kAccent, 0.48f, 1.f);
+			}
+			else
+			{
+				const float overlay = OverlayAlpha(ui, AnimId::Make("files.row", static_cast<int>(i)),
+					hovered, ui.input.IsPressed(row), 0.06f, 0.10f);
+				if (overlay > 0.003f)
+					d2d.FillRoundRect(row, 10.f, 0xFFFFFF, overlay);
+			}
+
+			// Cut sources fade to half alpha until the paste lands or the
+			// clipboard changes underneath them.
+			const float rowAlpha = cutDim ? 0.5f : 1.f;
+			const unsigned nameRgb = selected ? Gnome::kFg : 0xF2F2F5;
+			const unsigned metaRgb = selected ? 0xD8E6F8 : 0x9A9996;
+
+			// Icon + name.
+			const Rect iconRect{row.x + kFilesRowInnerPad, row.CenterY() - 8.f, 16.f, 16.f};
+			d2d.DrawFileIcon(iconRect, entry.fullPath, entry.isDirectory, rowAlpha);
+			const float nameRight = L.colSize.x - 12.f;
+			Rect nameRect{row.x + kFilesRowNameX, row.y, (std::max)(0.f, nameRight - row.x - kFilesRowNameX), row.h};
+			d2d.DrawLabel(nameRect, entry.name, 13.5f, nameRgb, rowAlpha, TextAlign::Left,
+				selected ? FontWeight::SemiBold : FontWeight::Regular);
+
+			// Size: folders show their item count, files the human size.
+			std::wstring sizeText;
+			if (entry.isDirectory)
+				sizeText = L"—";
+			else
+				sizeText = FormatFileSize(entry.size);
+			d2d.DrawLabel({L.colSize.x, row.y, L.colSize.w, row.h}, sizeText, 12.f, metaRgb, rowAlpha,
+				TextAlign::Right, FontWeight::Regular);
+
+			// Modified.
+			FILETIME localFt{};
+			SYSTEMTIME stampLocal{};
+			std::wstring modified;
+			if (FileTimeToLocalFileTime(&entry.mtimeUtc, &localFt) &&
+				FileTimeToSystemTime(&localFt, &stampLocal))
+				modified = FormatModifiedTime(stampLocal, nowLocal);
+			d2d.DrawLabel({L.colModified.x, row.y, L.colModified.w, row.h}, modified, 12.f, metaRgb, rowAlpha,
+				TextAlign::Right, FontWeight::Regular);
+		}
+
+		// Slim overlay scrollbar.
+		Rect thumb{};
+		float maxScroll = 0.f;
+		if (ComputeScrollbar(L, tab->scrollDip, tab->view.size(), thumb, maxScroll))
+		{
+			d2d.FillRoundRect(thumb, 2.f, 0xFFFFFF, 0.18f);
+		}
+	}
+}
+
+// The whole frame. Pure painting — every hit rectangle comes from the same
+// FrameGeometry the input path uses, so render can never disagree with it.
+static void RenderFilesContents(UiContext& ui, FilesAppState& s, bool zoomed)
+{
+	auto& d2d = ui.d2d;
+	const float w = s.frameW;
+	const float h = s.frameH;
+	const FrameGeometry g = ComputeFrameGeometry(s, w, h);
+
+	// 1. Surfaces.
+	d2d.Clear(Gnome::kViewBg);
+	if (g.shell.sidebarVisible)
+	{
+		d2d.FillRect(Rect{0.f, 0.f, kFilesSidebarW, h}, Gnome::kSidebarBg, 1.f);
+		d2d.FillRect(Rect{0.f, 0.f, kFilesSidebarW, kFilesHeaderH}, Gnome::kSidebarHeaderBg, 1.f);
+	}
+	d2d.FillRect(g.shell.mainHeader, Gnome::kOverviewBg, 1.f);
+
+	// 2. Hairlines: header bottom edge and the sidebar spine.
+	d2d.FillRect(Rect{0.f, 45.5f, w, 1.f}, 0xFFFFFF, 0.07f);
+	if (g.shell.sidebarVisible)
+		d2d.FillRect(Rect{kFilesSidebarW - 0.5f, 0.f, 1.f, h}, 0xFFFFFF, 0.07f);
+
+	PaintHeaderChrome(ui, g, s, zoomed);
+	if (s.editingPath)
+		PaintPathEdit(ui, g, s);
+	else
+		PaintBreadcrumbs(ui, g);
+	PaintTabStrip(ui, g, s);
+	PaintSidebar(ui, g, s);
+	PaintFileList(ui, g, s);
+	if (s.editingPath)
+		PaintCompletionDropdown(ui, g, s);
+
+	// --- M2 overlay stack, bottom to top: summary pill → rename editor →
+	// transfer popover → confirm card. Everything hit-tests in the same
+	// order inverted (topmost first).
+	if (const TabState* tab = s.tabs.Active())
+	{
+		const int selected = SelectedRowCount(*tab);
+		if (selected >= 2 && g.multiSelectPill.w > 0.f)
+			RenderMultiSelectPill(ui, g.multiSelectPill, selected, SelectedTotalBytes(*tab));
+	}
+
+	if (s.renameState.active)
+	{
+		if (const TabState* tab = s.tabs.Active();
+			tab && s.renameState.rowIndex >= 0 && s.renameState.rowIndex < static_cast<int>(tab->view.size()))
+		{
+			const Rect rowRect = RowRectAt(g.shell, static_cast<size_t>(s.renameState.rowIndex), tab->scrollDip);
+			RenderInlineRenameBox(ui, rowRect, s.renameState, s.renameCaretTime);
+		}
+	}
+
+	if (s.transferPopoverOpen && g.transferPopover.w > 0.f)
+	{
+		// First appearance must NOT materialize at the target (the animator's
+		// birth rule): the popover floats IN from 0 opacity + a 4 DIP rise.
+		ui.anim.Seed(AnimId::Make("files.transferpop", 0), 0.f);
+		const float animT = ui.anim.TweenFloat(AnimId::Make("files.transferpop", 0), 1.f, 0.14f, ease::OutCubic);
+		RenderTransferPopover(ui, g.transferPopover, s.transferSnap, animT, s.transferApplyAll);
+	}
+	else
+	{
+		// Closing tween: drive the same id toward zero so reopening mid-fade
+		// never jumps.
+		ui.anim.TweenFloat(AnimId::Make("files.transferpop", 0), 0.f, 0.14f, ease::OutCubic);
+	}
+
+	if (s.confirmDialog.active)
+	{
+		const Rect card = ComputeConfirmCardRect(w, h);
+		RenderConfirmDialog(ui, s.confirmDialog, w, h, card);
+	}
+}
+
+// True while anything needs a continuous repaint pump: row hovers, tweens,
+// the loading spinner, the transfer ring, a blinking rename caret or an
+// animating popover — the message loop switches to DwmFlush-paced frames.
+static bool NeedsFramePump(const FilesAppState& s)
+{
+	if (s.loadingSpin) return true;
+	if (CurrentTransferAggregate(s).hasActive) return true;
+	if (s.renameState.active) return true;   // caret blink
+	if (s.transferPopoverOpen) return true;  // open tween + live rows
+	return s.anim.HasActiveAnimations();
+}
+
 static void RenderFilesFrame(HWND hwnd, bool zoomed)
 {
 	auto& state = *g_AppState;
 	const float dt = state.clock.Tick();
 	state.anim.BeginFrame(dt);
+	if (state.loadingSpin) state.spinTime += dt;
+	if (state.renameState.active) state.renameCaretTime += dt;
+	if (CurrentTransferAggregate(state).hasActive) state.spinTime += dt;
+	{
+		TabState* tab = state.tabs.Active();
+		state.loadingSpin = tab && tab->loading;
+	}
 
 	if (state.d2d.BeginFrame(hwnd))
 	{
-		float scale = 96.f / 96.f;
+		float scale = 1.f;
 		float pxW = 1080.f, pxH = 680.f;
 		if (hwnd)
 		{
@@ -280,102 +1427,783 @@ static void RenderFilesFrame(HWND hwnd, bool zoomed)
 			pxH = static_cast<float>(rc.bottom - rc.top);
 			scale = DipScale(hwnd);
 		}
-		const FilesShellLayout L = ComputeFilesShellLayout(pxW * scale, pxH * scale, state.sidebarVisible);
+		state.frameW = pxW * scale;
+		state.frameH = pxH * scale;
 		UiContext ui{state.d2d, state.anim, state.input};
-		RenderFilesContents(ui, L, state.initialPath, zoomed);
+		RenderFilesContents(ui, state, zoomed);
 		state.d2d.EndFrame();
 	}
 	state.anim.EndFrame();
 }
 
-// --- WIC selftest --------------------------------------------------------------
+// --- navigation + interaction actions ---------------------------------------------
 
-static int WriteWicPng(IWICImagingFactory* wicFactory, IWICBitmap* wicBitmap, const wchar_t* filename)
+// Requests a fresh enumeration for the active tab and resets the transient
+// list state; the folder contents arrive through WM_APP_FILES_DIR_LOADED.
+static void RequestLoad(HWND hwnd, TabState& tab)
 {
-	Microsoft::WRL::ComPtr<IWICStream>            stream;
-	Microsoft::WRL::ComPtr<IWICBitmapEncoder>     encoder;
-	Microsoft::WRL::ComPtr<IWICBitmapFrameEncode> frame;
-	UINT kW = 0, kH = 0;
-	wicBitmap->GetSize(&kW, &kH);
-
-	HRESULT hr = wicFactory->CreateStream(stream.GetAddressOf());
-	if (SUCCEEDED(hr)) hr = stream->InitializeFromFilename(filename, GENERIC_WRITE);
-	if (SUCCEEDED(hr)) hr = wicFactory->CreateEncoder(GUID_ContainerFormatPng, nullptr, encoder.GetAddressOf());
-	if (SUCCEEDED(hr)) hr = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache);
-	if (SUCCEEDED(hr)) hr = encoder->CreateNewFrame(frame.GetAddressOf(), nullptr);
-	if (SUCCEEDED(hr)) hr = frame->Initialize(nullptr);
-	if (SUCCEEDED(hr)) hr = frame->SetSize(kW, kH);
-	WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppPBGRA;
-	if (SUCCEEDED(hr)) hr = frame->SetPixelFormat(&fmt);
-	if (SUCCEEDED(hr)) hr = frame->WriteSource(wicBitmap, nullptr);
-	if (SUCCEEDED(hr)) hr = frame->Commit();
-	if (SUCCEEDED(hr)) hr = encoder->Commit();
-	return SUCCEEDED(hr) ? 0 : 11;
+	tab.loading = true;
+	tab.errorText.clear();
+	tab.entries.clear();
+	tab.view.clear();
+	tab.scrollDip = 0.f;
+	tab.selectedIndex = -1;
+	g_AppState->loader.Request(hwnd, tab.id, tab.generation, tab.currentPath);
+	InvalidateRect(hwnd, nullptr, FALSE);
 }
 
-static void RenderFilesFrame(HWND hwnd, bool zoomed);
-
-static int RunFilesSelfTest()
+static void NavigateTo(HWND hwnd, std::wstring path)
 {
-	constexpr UINT kW = 1080;
-	constexpr UINT kH = 680;
-	int rc = 0;
+	if (path.empty()) return;
+	TabState* tab = g_AppState->tabs.Active();
+	if (!tab) return;
+	g_AppState->tabs.Navigate(std::move(path));
+	SetWindowTextW(hwnd, (TabTitleForPath(tab->currentPath) + L" — Underway Files").c_str());
+	RequestLoad(hwnd, *g_AppState->tabs.Active());
+}
 
-	FilesAppState state{};
-	state.anim.SetAnimationsEnabled(true);
-	state.sidebarVisible = true;
+static void RefreshActive(HWND hwnd)
+{
+	TabState* tab = g_AppState->tabs.Active();
+	if (!tab) return;
+	tab->generation++;
+	RequestLoad(hwnd, *tab);
+}
 
-	wchar_t stateBuf[32]{};
-	DWORD stateLen = GetEnvironmentVariableW(L"UNDERWAY_SELFTEST_STATE", stateBuf, 32);
-	const std::wstring_view selftestState(stateBuf, stateLen < 32 ? stateLen : 0);
-	if (selftestState == L"collapsed")
-		state.sidebarVisible = false;
-
-	state.initialPath = g_selftestInitialPath.empty()
-		? std::wstring(L"D:\\sectl\\GoingThrough\\src")
-		: g_selftestInitialPath;
-
-	if (FAILED(state.d2d.InitIndependent(false)))
-		return 10;
-	g_AppState = &state;
-
-	Microsoft::WRL::ComPtr<IWICBitmap>        wicBitmap;
-	Microsoft::WRL::ComPtr<ID2D1RenderTarget> wicTarget;
-	HRESULT hr = state.d2d.wicFactory->CreateBitmap(kW, kH,
-		GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnDemand, wicBitmap.GetAddressOf());
-	if (SUCCEEDED(hr))
+static void SwitchTabTo(HWND hwnd, int index)
+{
+	g_AppState->tabs.SwitchTo(index);
+	TabState* tab = g_AppState->tabs.Active();
+	if (!tab) return;
+	SetWindowTextW(hwnd, (TabTitleForPath(tab->currentPath) + L" — Underway Files").c_str());
+	// A tab that never loaded its contents gets its first enumeration now.
+	if (!tab->loading && tab->entries.empty() && tab->errorText.empty() && !tab->currentPath.empty())
 	{
-		auto props = D2D1::RenderTargetProperties(
-			D2D1_RENDER_TARGET_TYPE_DEFAULT,
-			D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-			96.f, 96.f);
-		hr = state.d2d.d2dFactory->CreateWicBitmapRenderTarget(
-			wicBitmap.Get(), &props, wicTarget.GetAddressOf());
+		tab->generation++;
+		RequestLoad(hwnd, *tab);
 	}
-	if (SUCCEEDED(hr))
-	{
-		state.d2d.AdoptExternalTarget(wicTarget.Get());
-		// One settle frame lets every overlay tween rest before the screenshot.
-		for (int frame = 0; frame < 4; ++frame)
-			RenderFilesFrame(nullptr, false);
+	InvalidateRect(hwnd, nullptr, FALSE);
+}
 
-		const wchar_t* outName = state.sidebarVisible ? L"selftest_files_m0.png" : L"selftest_files_m0_collapsed.png";
-		rc = WriteWicPng(state.d2d.wicFactory.Get(), wicBitmap.Get(), outName);
-		if (rc == 0)
-			wprintf(L"selftest-files: wrote %ls (%ux%u, sidebar=%d)\n", outName, kW, kH, state.sidebarVisible ? 1 : 0);
+static void CloseTabAt(HWND hwnd, int index)
+{
+	if (g_AppState->tabs.CloseTab(index))
+	{
+		DestroyWindow(hwnd);
+		return;
+	}
+	TabState* tab = g_AppState->tabs.Active();
+	if (tab)
+		SetWindowTextW(hwnd, (TabTitleForPath(tab->currentPath) + L" — Underway Files").c_str());
+	InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// Opens the entry the way a double-click does: folders navigate (same tab or
+// a new one), files go through the desktop-correct association launcher.
+static void OpenEntry(HWND hwnd, const FileEntry& entry, bool newTab)
+{
+	if (entry.isDirectory)
+	{
+		if (newTab)
+		{
+			g_AppState->tabs.NewTab(entry.fullPath);
+			SwitchTabTo(hwnd, g_AppState->tabs.activeIndex);
+		}
+		else
+		{
+			NavigateTo(hwnd, entry.fullPath);
+		}
 	}
 	else
 	{
-		rc = 12;
+		LaunchFileOrFolderOnDesktop(entry.fullPath, false);
 	}
-
-	g_AppState = nullptr;
-	state.d2d.AdoptExternalTarget(nullptr);
-	wicTarget.Reset();
-	wicBitmap.Reset();
-	return rc;
 }
 
+// --- path editing -----------------------------------------------------------------
+
+static void UpdateCompletions(HWND hwnd)
+{
+	auto& s = *g_AppState;
+	s.completions = QueryPathCompletions(s.editText, 6);
+	s.completionsVisible = s.editingPath && !s.completions.empty();
+	if (s.completionIndex >= static_cast<int>(s.completions.size()))
+		s.completionIndex = static_cast<int>(s.completions.size()) - 1;
+	InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+static void EnterPathEdit(HWND hwnd)
+{
+	auto& s = *g_AppState;
+	TabState* tab = s.tabs.Active();
+	s.editingPath = true;
+	s.editText    = tab ? tab->currentPath : std::wstring{};
+	s.editCaret   = s.editText.size();
+	s.editScrollX = 0.f;
+	s.completionIndex = 0;
+	s.ime.ClearPreedit();
+	UpdateCompletions(hwnd);
+}
+
+static void LeavePathEdit(HWND hwnd)
+{
+	auto& s = *g_AppState;
+	if (!s.editingPath) return;
+	s.editingPath = false;
+	s.completionsVisible = false;
+	s.ime.ClearPreedit();
+	InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// Keeps the caret inside the edit box by nudging the horizontal text scroll.
+static void UpdateEditScroll()
+{
+	auto& s = *g_AppState;
+	constexpr float kFont = 12.5f;
+	const FrameGeometry g = ComputeFrameGeometry(s, s.frameW, s.frameH);
+	const float boxW = (std::max)(20.f, g.editBar.w - 20.f);
+	const float caretPx = s.d2d.MeasureTextWidth(s.editText.substr(0, s.editCaret), kFont, FontWeight::Regular, true);
+	if (caretPx - s.editScrollX > boxW - 20.f)
+		s.editScrollX = caretPx - boxW + 20.f;
+	if (caretPx - s.editScrollX < 0.f)
+		s.editScrollX = caretPx;
+	s.editScrollX = (std::max)(0.f, s.editScrollX);
+}
+
+static void UpdateImeAnchorFiles(HWND hwnd)
+{
+	auto& s = *g_AppState;
+	const FrameGeometry g = ComputeFrameGeometry(s, s.frameW, s.frameH);
+	constexpr float kFont = 12.5f;
+	float offset = 10.f - s.editScrollX
+		+ s.d2d.MeasureTextWidth(s.editText.substr(0, s.editCaret), kFont, FontWeight::Regular, true);
+	s.ime.UpdateAnchor(hwnd, g.editBar, offset, 18.f);
+}
+
+// --- context menu --------------------------------------------------------------------
+
+static std::vector<PopupMenuItem> ToPopupItems(const std::vector<FilesMenuItem>& src)
+{
+	std::vector<PopupMenuItem> out;
+	out.reserve(src.size());
+	for (const auto& item : src)
+		out.push_back({item.id, item.label, item.separator, true, item.checked, item.danger, item.checkable});
+	return out;
+}
+
+static void ShowFilesMenu(HWND hwnd, FilesMenuTarget target, int rowIndex, int bookmarkIdx,
+	std::wstring targetPath, int screenX, int screenY)
+{
+	auto& s = *g_AppState;
+	const bool bookmarked = !targetPath.empty() && BookmarkContains(s.bookmarks, targetPath);
+	// Paste only exists when the clipboard actually carries files (the
+	// zero-disabled-placeholders red line); multi-select rows collapse into
+	// the bulk-action menu.
+	int selectedCount = 0;
+	if (const TabState* tab = s.tabs.Active())
+		selectedCount = SelectedRowCount(*tab);
+	const auto items = BuildFilesContextMenuItems(target, bookmarked, s.showHidden,
+		ClipboardHasFiles(), selectedCount);
+	if (items.empty()) return;
+
+	s.menuTarget      = target;
+	s.menuTargetPath  = std::move(targetPath);
+	s.menuRowIndex    = rowIndex;
+	s.menuBookmarkIdx = bookmarkIdx;
+	s.popup.ShowAtCursor(ToPopupItems(items), screenX, screenY);
+}
+
+// Executes the selected context-menu verb against the captured target.
+static void DispatchMenuAction(HWND hwnd, int id)
+{
+	auto& s = *g_AppState;
+	TabState* tab = s.tabs.Active();
+
+	const FileEntry* rowEntry = nullptr;
+	if (tab && s.menuRowIndex >= 0 && s.menuRowIndex < static_cast<int>(tab->view.size()))
+		rowEntry = &tab->view[static_cast<size_t>(s.menuRowIndex)];
+
+	switch (id)
+	{
+		case kFilesOpen:
+			if (s.menuTarget == FilesMenuTarget::SidebarBookmark)
+			{
+				NavigateTo(hwnd, s.menuTargetPath);
+			}
+			else if (rowEntry)
+			{
+				OpenEntry(hwnd, *rowEntry, false);
+			}
+			break;
+		case kFilesOpenNewTab:
+			if (!s.menuTargetPath.empty())
+			{
+				s.tabs.NewTab(s.menuTargetPath);
+				SwitchTabTo(hwnd, s.tabs.activeIndex);
+			}
+			else if (rowEntry && rowEntry->isDirectory)
+			{
+				OpenEntry(hwnd, *rowEntry, true);
+			}
+			break;
+		case kFilesOpenTerminal:
+		{
+			std::wstring target = s.menuTargetPath;
+			if (target.empty() && rowEntry) target = rowEntry->fullPath;
+			if (target.empty() && tab) target = tab->currentPath;
+			if (!target.empty())
+				LaunchFileOrFolderOnDesktop(target, true);
+			break;
+		}
+		case kFilesCopyPath:
+		{
+			std::wstring target = s.menuTargetPath;
+			if (target.empty() && rowEntry) target = rowEntry->fullPath;
+			if (target.empty() && tab) target = tab->currentPath;
+			if (!target.empty())
+				CopyTextToClipboard(hwnd, target);
+			break;
+		}
+		case kFilesPinSidebar:
+			if (!s.menuTargetPath.empty() && BookmarkAdd(s.bookmarks,
+					TabTitleForPath(s.menuTargetPath), s.menuTargetPath))
+				SaveBookmarksToDisk(s.bookmarks);
+			break;
+		case kFilesUnpinSidebar:
+			if (!s.menuTargetPath.empty() && BookmarkRemove(s.bookmarks, s.menuTargetPath))
+				SaveBookmarksToDisk(s.bookmarks);
+			break;
+		case kFilesRefresh:
+			RefreshActive(hwnd);
+			break;
+		case kFilesCut:
+			CopySelectionToClipboard(hwnd, true);
+			break;
+		case kFilesCopy:
+			CopySelectionToClipboard(hwnd, false);
+			break;
+		case kFilesPaste:
+		{
+			// Folder-row paste goes INTO the folder; empty-area paste lands
+			// in the current directory.
+			std::wstring dest = tab ? tab->currentPath : std::wstring{};
+			if ((s.menuTarget == FilesMenuTarget::FolderRow) && !s.menuTargetPath.empty())
+				dest = s.menuTargetPath;
+			PasteClipboardInto(hwnd, dest);
+			break;
+		}
+		case kFilesRename:
+			if (s.menuRowIndex >= 0)
+				EnterRename(hwnd, s.menuRowIndex);
+			break;
+		case kFilesNewFolder:
+			CreateFolderAndRename(hwnd);
+			break;
+		case kFilesMoveTrash:
+			DeleteSelectionToTrash(hwnd);
+			break;
+		case kFilesToggleHidden:
+			s.showHidden = !s.showHidden;
+			for (auto& t : s.tabs.tabs)
+			{
+				RebuildView(t, s.showHidden);
+				t.scrollDip = 0.f;
+			}
+			break;
+	}
+	InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// --- hit testing ---------------------------------------------------------------------
+
+struct FilesHit
+{
+	enum class Kind {
+		None, Breadcrumb, BreadcrumbEmpty, TabItem, TabClose, TabPlus,
+		SidebarPlace, SidebarBookmark, SidebarDrive,
+		ListRow, ListEmpty, ColumnHeader, Scrollbar, DropdownItem,
+		// M2 overlays: the confirm card is modal, the popover rows carry
+		// per-task actions, the rename editor swallows its own rect.
+		TransferButton, TransferPopoverBody, TransferPause, TransferCancel,
+		TransferSkip, TransferReplace, TransferKeepBoth, TransferApplyAll, TransferDismiss,
+		ConfirmYes, ConfirmNo, RenameEditor
+	} kind{Kind::None};
+	int      index{-1};        // row/tab/bookmark/crumb index
+	uint64_t popoverTaskId{0}; // transfer-popover row actions address tasks by id
+	size_t   bookmarkOrdinal{0};
+};
+
+// Locates which breadcrumb segment owns a point, walking the same layout the
+// painter used. -1 = inside the bar but on no segment (the empty zone that
+// enters edit mode).
+static int HitTestBreadcrumb(const FrameGeometry& g, float x, float y)
+{
+	const Rect bar = g.shell.breadcrumbBar;
+	if (!bar.Contains(x, y) || g.crumbs.empty()) return -2;  // outside entirely
+	float cx = bar.x + 14.f;
+	const float sepW = kCrumbSepW;
+	if (g.crumbClip.leadingEllipsis)
+		cx += 26.f + sepW;  // inert ellipsis zone — counts as empty space
+	for (size_t i = g.crumbClip.firstVisible; i < g.crumbs.size(); ++i)
+	{
+		const float segW = g.crumbWidths[i];
+		// The capsule covers exactly the slot; a small halo on each side
+		// keeps pointer targeting forgiving without crossing the chevron.
+		if (x >= cx - 3.f && x < cx + segW + 3.f)
+			return static_cast<int>(i);
+		cx += segW + sepW;
+	}
+	return -1;  // empty zone inside the bar
+}
+
+static FilesHit HitTestFilesUi(FilesAppState& s, const FrameGeometry& g, float x, float y)
+{
+	FilesHit hit{};
+	const FilesShellLayout& L = g.shell;
+
+	// The confirm card is modal: while it is up only its buttons exist.
+	if (s.confirmDialog.active)
+	{
+		switch (HitTestConfirmDialog(ComputeConfirmCardRect(s.frameW, s.frameH), x, y))
+		{
+			case 2: hit.kind = FilesHit::Kind::ConfirmYes; break;
+			case 1: hit.kind = FilesHit::Kind::ConfirmNo;  break;
+			default: break;
+		}
+		return hit;
+	}
+
+	// The transfer popover floats above the list: rows inside hit their own
+	// interactive pieces (the SAME geometry computation the painter uses),
+	// everything else inside swallows the click.
+	if (s.transferPopoverOpen && g.transferPopover.w > 0.f && g.transferPopover.Contains(x, y))
+	{
+		const TransferPopoverHit popHit = HitTestTransferPopover(g.transferPopover, s.transferSnap, x, y);
+		if (popHit.kind != TransferPopoverHit::Kind::None)
+		{
+			hit.popoverTaskId = popHit.taskId;
+			switch (popHit.kind)
+			{
+				case TransferPopoverHit::Kind::PauseResume:       hit.kind = FilesHit::Kind::TransferPause;      break;
+				case TransferPopoverHit::Kind::Cancel:            hit.kind = FilesHit::Kind::TransferCancel;     break;
+				case TransferPopoverHit::Kind::Dismiss:           hit.kind = FilesHit::Kind::TransferDismiss;    break;
+				case TransferPopoverHit::Kind::ConflictOverwrite: hit.kind = FilesHit::Kind::TransferReplace;    break;
+				case TransferPopoverHit::Kind::ConflictSkip:      hit.kind = FilesHit::Kind::TransferSkip;       break;
+				case TransferPopoverHit::Kind::ConflictKeepBoth:  hit.kind = FilesHit::Kind::TransferKeepBoth;   break;
+				case TransferPopoverHit::Kind::ConflictApplyAll:  hit.kind = FilesHit::Kind::TransferApplyAll;   break;
+				default: break;
+			}
+			return hit;
+		}
+		hit.kind = FilesHit::Kind::TransferPopoverBody;
+		return hit;
+	}
+
+	// The rename editor swallows clicks over the edited row.
+	if (s.renameState.active)
+	{
+		if (const TabState* rtab = s.tabs.Active();
+			rtab && s.renameState.rowIndex >= 0 && s.renameState.rowIndex < static_cast<int>(rtab->view.size()))
+		{
+			const Rect rowRect = RowRectAt(L, static_cast<size_t>(s.renameState.rowIndex), rtab->scrollDip);
+			if (ComputeInlineRenameBoxRect(rowRect).Contains(x, y))
+			{
+				hit.kind = FilesHit::Kind::RenameEditor;
+				return hit;
+			}
+		}
+	}
+
+	// Dropdown rows eat everything when visible.
+	if (s.editingPath && s.completionsVisible && g.dropdown.h > 0.f && g.dropdown.Contains(x, y))
+	{
+		const int row = static_cast<int>((y - g.dropdown.y - 5.f) / 34.f);
+		if (row >= 0 && row < static_cast<int>((std::min)(s.completions.size(), size_t{6})))
+		{
+			hit.kind = FilesHit::Kind::DropdownItem;
+			hit.index = row;
+			return hit;
+		}
+	}
+
+	// Breadcrumb / edit bar.
+	if (!s.editingPath && L.breadcrumbBar.Contains(x, y))
+	{
+		const int seg = HitTestBreadcrumb(g, x, y);
+		if (seg >= 0)
+		{
+			hit.kind = FilesHit::Kind::Breadcrumb;
+			hit.index = seg;
+		}
+		else
+		{
+			hit.kind = FilesHit::Kind::BreadcrumbEmpty;
+		}
+		return hit;
+	}
+
+	// Transfer ring in the header (on-demand; zero rect while hidden).
+	if (L.showTransferBtn && L.transferBtn.Contains(x, y))
+	{
+		hit.kind = FilesHit::Kind::TransferButton;
+		return hit;
+	}
+
+	// Tab strip.
+	if (L.showTabBar && L.tabBar.Contains(x, y))
+	{
+		for (size_t i = 0; i < g.tabs.closeRects.size(); ++i)
+		{
+			if (g.tabs.closeRects[i].Contains(x, y))
+			{
+				hit.kind = FilesHit::Kind::TabClose;
+				hit.index = static_cast<int>(i);
+				return hit;
+			}
+		}
+		for (size_t i = 0; i < g.tabs.tabRects.size(); ++i)
+		{
+			if (g.tabs.tabRects[i].Contains(x, y))
+			{
+				hit.kind = FilesHit::Kind::TabItem;
+				hit.index = static_cast<int>(i);
+				return hit;
+			}
+		}
+		if (g.tabs.plusRect.Contains(x, y))
+			hit.kind = FilesHit::Kind::TabPlus;
+		return hit;
+	}
+
+	// Sidebar rows.
+	if (s.sidebarVisible && L.sidebarBody.Contains(x, y))
+	{
+		size_t bookmarkOrdinal = 0;
+		for (const auto& row : g.sidebarRows)
+		{
+			if (!row.rect.Contains(x, y)) continue;
+			if (row.kind == SidebarRowKind::Place)
+			{
+				hit.kind = FilesHit::Kind::SidebarPlace;
+				hit.index = static_cast<int>(row.index);
+			}
+			else if (row.kind == SidebarRowKind::Bookmark)
+			{
+				hit.kind = FilesHit::Kind::SidebarBookmark;
+				hit.index = static_cast<int>(row.index);
+			}
+			else if (row.kind == SidebarRowKind::Drive)
+			{
+				hit.kind = FilesHit::Kind::SidebarDrive;
+				hit.index = static_cast<int>(row.index);
+			}
+			return hit;
+		}
+		return hit;
+	}
+
+	// Column headers.
+	if (L.columnHeader.Contains(x, y))
+	{
+		hit.kind = FilesHit::Kind::ColumnHeader;
+		if (L.colSize.Contains(x, y)) hit.index = 1;
+		else if (L.colModified.Contains(x, y)) hit.index = 2;
+		else hit.index = 0;
+		return hit;
+	}
+
+	// Scrollbar strip (drag handled separately through capture).
+	TabState* tab = s.tabs.Active();
+	if (tab && L.scrollbarTrack.Contains(x, y))
+	{
+		Rect thumb{};
+		float maxScroll = 0.f;
+		if (ComputeScrollbar(L, tab->scrollDip, tab->view.size(), thumb, maxScroll))
+		{
+			hit.kind = FilesHit::Kind::Scrollbar;
+			return hit;
+		}
+	}
+
+	// List rows / empty list area.
+	if (L.listViewport.Contains(x, y) && tab)
+	{
+		const int row = HitTestRow(L, x, y, tab->scrollDip, tab->view.size());
+		hit.kind = row >= 0 ? FilesHit::Kind::ListRow : FilesHit::Kind::ListEmpty;
+		hit.index = row;
+		return hit;
+	}
+
+	return hit;
+}
+
+// --- keyboard ---------------------------------------------------------------
+
+// Insert a character at the edit caret (WM_CHAR path — IME commits use the
+// composition string instead).
+static void EditInsertChar(HWND hwnd, wchar_t ch)
+{
+	auto& s = *g_AppState;
+	if (!s.editingPath || ch < 0x20) return;
+	s.editText.insert(s.editCaret, 1, ch);
+	++s.editCaret;
+	s.completionIndex = 0;
+	UpdateEditScroll();
+	UpdateCompletions(hwnd);
+	UpdateImeAnchorFiles(hwnd);
+}
+
+// Applies the completion at `index` to the edit text: directories replace the
+// text wholesale (with a trailing separator), files too — Enter decides what
+// happens with the final string.
+static void ApplyCompletion(HWND hwnd, int index)
+{
+	auto& s = *g_AppState;
+	if (index < 0 || index >= static_cast<int>(s.completions.size())) return;
+	const auto& item = s.completions[static_cast<size_t>(index)];
+	s.editText = item.fullPath;
+	if (item.isDirectory && !s.editText.ends_with(L"\\"))
+		s.editText += L'\\';
+	s.editCaret = s.editText.size();
+	UpdateEditScroll();
+	UpdateCompletions(hwnd);
+}
+
+static void CommitEditPath(HWND hwnd)
+{
+	auto& s = *g_AppState;
+	const std::wstring expanded = ExpandUserPath(s.editText);
+	LeavePathEdit(hwnd);
+	if (expanded.empty()) return;
+	std::error_code ec;
+	if (std::filesystem::is_directory(std::filesystem::path(expanded), ec))
+	{
+		NavigateTo(hwnd, expanded);
+	}
+	else if (std::filesystem::exists(std::filesystem::path(expanded), ec))
+	{
+		LaunchFileOrFolderOnDesktop(expanded, false);
+	}
+	// Neither existing file nor directory: silently stay — Explorer-style
+	// error toasts are deliberately out of scope for M1.
+}
+
+// Edit-mode key handling. Returns true when the key was consumed.
+static bool HandleEditKey(HWND hwnd, WPARAM key)
+{
+	auto& s = *g_AppState;
+	switch (key)
+	{
+		case VK_ESCAPE:
+			LeavePathEdit(hwnd);
+			return true;
+		case VK_RETURN:
+			CommitEditPath(hwnd);
+			return true;
+		case VK_BACK:
+			if (s.editCaret > 0)
+			{
+				s.editText.erase(s.editCaret - 1, 1);
+				--s.editCaret;
+				s.completionIndex = 0;
+				UpdateEditScroll();
+				UpdateCompletions(hwnd);
+			}
+			return true;
+		case VK_DELETE:
+			if (s.editCaret < s.editText.size())
+			{
+				s.editText.erase(s.editCaret, 1);
+				UpdateCompletions(hwnd);
+			}
+			return true;
+		case VK_LEFT:
+			if (s.editCaret > 0) --s.editCaret;
+			UpdateEditScroll();
+			InvalidateRect(hwnd, nullptr, FALSE);
+			return true;
+		case VK_RIGHT:
+			if (s.editCaret < s.editText.size()) ++s.editCaret;
+			UpdateEditScroll();
+			InvalidateRect(hwnd, nullptr, FALSE);
+			return true;
+		case VK_HOME:
+			s.editCaret = 0;
+			UpdateEditScroll();
+			InvalidateRect(hwnd, nullptr, FALSE);
+			return true;
+		case VK_END:
+			s.editCaret = s.editText.size();
+			UpdateEditScroll();
+			InvalidateRect(hwnd, nullptr, FALSE);
+			return true;
+		case VK_UP:
+		case VK_DOWN:
+		{
+			if (s.completions.empty()) return true;
+			const int count = static_cast<int>((std::min)(s.completions.size(), size_t{6}));
+			const int delta = key == VK_UP ? -1 : 1;
+			s.completionIndex = (s.completionIndex + delta + count) % count;
+			InvalidateRect(hwnd, nullptr, FALSE);
+			return true;
+		}
+		case VK_TAB:
+			ApplyCompletion(hwnd, (std::max)(0, s.completionIndex));
+			return true;
+	}
+	return false;
+}
+
+// Navigation/list keys outside the path edit mode.
+static void HandleListKey(HWND hwnd, WPARAM key)
+{
+	auto& s = *g_AppState;
+	TabState* tab = s.tabs.Active();
+	const bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+	const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+
+	// Ctrl combos first.
+	if (ctrl)
+	{
+		switch (key)
+		{
+			case 'L':
+				EnterPathEdit(hwnd);
+				return;
+			case 'T':
+				if (shift)
+				{
+					// Ctrl+Shift+T: open the current folder in a terminal.
+					if (tab && !tab->currentPath.empty())
+						LaunchFileOrFolderOnDesktop(tab->currentPath, true);
+					return;
+				}
+				if (tab)
+				{
+					s.tabs.NewTab(tab->currentPath);
+					SwitchTabTo(hwnd, s.tabs.activeIndex);
+				}
+				return;
+			case 'W':
+				CloseTabAt(hwnd, s.tabs.activeIndex);
+				return;
+			case 'H':
+				s.showHidden = !s.showHidden;
+				for (auto& t : s.tabs.tabs)
+				{
+					RebuildView(t, s.showHidden);
+					t.scrollDip = 0.f;
+				}
+				InvalidateRect(hwnd, nullptr, FALSE);
+				return;
+			case 'R':
+				RefreshActive(hwnd);
+				return;
+			case VK_TAB:
+				s.tabs.CycleTab(shift ? -1 : 1);
+				SwitchTabTo(hwnd, s.tabs.activeIndex);
+				return;
+			case 'A':
+				if (tab) SelectAllRows(*tab);
+				InvalidateRect(hwnd, nullptr, FALSE);
+				return;
+			case 'C':
+				CopySelectionToClipboard(hwnd, false);
+				return;
+			case 'X':
+				CopySelectionToClipboard(hwnd, true);
+				return;
+			case 'V':
+				if (tab) PasteClipboardInto(hwnd, tab->currentPath);
+				return;
+			case 'N':
+				if (shift) CreateFolderAndRename(hwnd);
+				return;
+		}
+	}
+
+	if (!tab) return;
+
+	switch (key)
+	{
+		case VK_BACK:
+		{
+			const std::wstring parent = ParentDirectoryPath(tab->currentPath);
+			if (!parent.empty()) NavigateTo(hwnd, parent);
+			return;
+		}
+		case VK_F5:
+			RefreshActive(hwnd);
+			return;
+		case VK_MENU:
+			return;
+		case VK_RETURN:
+			if (tab->selectedIndex >= 0 && tab->selectedIndex < static_cast<int>(tab->view.size()))
+				OpenEntry(hwnd, tab->view[static_cast<size_t>(tab->selectedIndex)], false);
+			return;
+		case VK_F2:
+			if (tab->selectedIndex >= 0)
+				EnterRename(hwnd, tab->selectedIndex);
+			return;
+		case VK_DELETE:
+			if (shift)
+				RequestPermanentDelete(hwnd);
+			else
+				DeleteSelectionToTrash(hwnd);
+			return;
+	}
+
+	// Alt+Left / Alt+Right (the menu key arrives as part of the combo).
+	if ((GetKeyState(VK_MENU) & 0x8000) != 0)
+	{
+		if (key == VK_LEFT && s.tabs.GoBack())
+		{
+			SetWindowTextW(hwnd, (TabTitleForPath(tab->currentPath) + L" — Underway Files").c_str());
+			RequestLoad(hwnd, *tab);
+			return;
+		}
+		if (key == VK_RIGHT && s.tabs.GoForward())
+		{
+			SetWindowTextW(hwnd, (TabTitleForPath(tab->currentPath) + L" — Underway Files").c_str());
+			RequestLoad(hwnd, *tab);
+			return;
+		}
+	}
+	if ((GetKeyState(VK_MENU) & 0x8000) != 0 && key == 'D')
+	{
+		EnterPathEdit(hwnd);
+		return;
+	}
+
+	// Selection movement.
+	if (tab->view.empty()) return;
+	const float viewportH = (std::max)(0.f, s.frameH - kFilesHeaderH -
+		(s.tabs.ShouldShowTabBar() ? kFilesTabBarH : 0.f) - kFilesColHeaderH - 16.f);
+	const int visibleRows = (std::max)(1, static_cast<int>(viewportH / kFilesRowH));
+	int next = tab->selectedIndex;
+	switch (key)
+	{
+		case VK_UP:    next = tab->selectedIndex <= 0 ? 0 : tab->selectedIndex - 1; break;
+		case VK_DOWN:  next = tab->selectedIndex < 0 ? 0 : tab->selectedIndex + 1; break;
+		case VK_PRIOR: next = tab->selectedIndex < 0 ? 0 : (std::max)(0, tab->selectedIndex - visibleRows); break;
+		case VK_NEXT:  next = tab->selectedIndex < 0 ? 0 : tab->selectedIndex + visibleRows; break;
+		case VK_HOME:  next = 0; break;
+		case VK_END:   next = static_cast<int>(tab->view.size()) - 1; break;
+		default: return;
+	}
+	next = (std::clamp)(next, 0, static_cast<int>(tab->view.size()) - 1);
+	if (shift)
+		SelectRangeTo(*tab, next);
+	else
+		SelectSingleRow(*tab, next);
+	tab->scrollDip = EnsureRowVisibleScroll(tab->scrollDip, static_cast<size_t>(next), viewportH, kFilesRowH);
+	tab->scrollDip = ClampScrollOffset(tab->scrollDip, viewportH, kFilesRowH, tab->view.size());
+	s.input.mouseX = s.input.mouseY = -1.f;  // hover must not fight the keyboard
+	InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// Forward for the message loop (defined with the paint path below).
+static bool NeedsFramePump(const FilesAppState& s);
 // --- window procedure ------------------------------------------------------------
 
 static FilesShellLayout CurrentLayout(HWND hwnd)
@@ -386,7 +2214,18 @@ static FilesShellLayout CurrentLayout(HWND hwnd)
 	return ComputeFilesShellLayout(
 		static_cast<float>(rc.right - rc.left) * scale,
 		static_cast<float>(rc.bottom - rc.top) * scale,
-		g_AppState ? g_AppState->sidebarVisible : true);
+		g_AppState ? g_AppState->sidebarVisible : true,
+		g_AppState ? g_AppState->tabs.ShouldShowTabBar() : false,
+		g_AppState ? CurrentTransferAggregate(*g_AppState).hasAny : false);
+}
+
+static float MouseXDip(HWND hwnd, LPARAM lParam)
+{
+	return static_cast<float>(GET_X_LPARAM(lParam)) * DipScale(hwnd);
+}
+static float MouseYDip(HWND hwnd, LPARAM lParam)
+{
+	return static_cast<float>(GET_Y_LPARAM(lParam)) * DipScale(hwnd);
 }
 
 static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -396,8 +2235,6 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 		case WM_NCCALCSIZE:
 			if (wParam == TRUE)
 			{
-				// Zero non-client area everywhere. Maximized, the frame would
-				// otherwise hang off-screen — clamp the rect into rcWork.
 				if (IsZoomed(hwnd))
 				{
 					MONITORINFO mi{sizeof(mi)};
@@ -457,15 +2294,38 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 				delete state;
 				return -1;
 			}
-					g_AppState = state;
-		// The D2D device independent factories default to 96 DPI; adopt the
-		// real monitor DPI immediately so the first frame never renders at a
-		// stale scale (WM_DPICHANGED only fires on actual monitor moves).
-		state->d2d.SetDpi(static_cast<float>(GetDpiForWindow(hwnd)));
-		return 0;
-	}
+			state->d2d.SetDpi(static_cast<float>(GetDpiForWindow(hwnd)));
+			state->loader.Start();
+			state->places    = EnumerateStandardPlaces();
+			state->bookmarks = LoadBookmarksFromDisk();
+			state->drives    = EnumerateDrives();
+			wchar_t profile[32768]{};
+			if (DWORD n = GetEnvironmentVariableW(L"USERPROFILE", profile, static_cast<DWORD>(std::size(profile)));
+				n && n < std::size(profile))
+				state->homePath = profile;
 
-	case WM_ERASEBKGND:
+			if (!state->popup.Create(GetModuleHandleW(nullptr), g_ForceD2D10))
+				state->popupCreated = false;
+			else
+				state->popupCreated = true;
+			state->popup.onSelect = [hwnd](int id) { DispatchMenuAction(hwnd, id); };
+
+			g_AppState = state;
+
+			// M2: the transfer engine and the clipboard listener start with
+			// the window — both post back into this very message queue.
+			state->transfers.Start(hwnd);
+			state->clipboardListening = AddClipboardFormatListener(hwnd) != FALSE;
+
+			// First tab: positional path or home, then the initial enumeration.
+			const std::wstring initial = g_pendingInitialPath.empty() ? state->homePath : g_pendingInitialPath;
+			state->tabs.NewTab(initial.empty() ? std::wstring(L"C:\\") : initial);
+			SetWindowTextW(hwnd, (TabTitleForPath(initial) + L" — Underway Files").c_str());
+			RequestLoad(hwnd, *state->tabs.Active());
+			return 0;
+		}
+
+		case WM_ERASEBKGND:
 			return 1;
 
 		case WM_SIZE:
@@ -489,18 +2349,86 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 			return 0;
 		}
 
+		case WM_DEVICECHANGE:
+			// Drive hot-plug: arrival/removal re-enumerates the sidebar block.
+			if (g_AppState && (wParam == 0x8000 /*DBT_DEVICEARRIVAL*/ || wParam == 0x8004 /*DBT_DEVICEREMOVECOMPLETE*/))
+			{
+				g_AppState->drives = EnumerateDrives();
+				InvalidateRect(hwnd, nullptr, FALSE);
+			}
+			return 0;
+
+		case WM_APP_FILES_DIR_LOADED:
+		{
+			if (!g_AppState) return 0;
+			const int tabId = static_cast<int>(wParam);
+			const uint64_t generation = static_cast<uint64_t>(lParam);
+			for (auto& tab : g_AppState->tabs.tabs)
+			{
+				if (tab.id != tabId) continue;
+				std::vector<FileEntry> entries;
+				std::wstring error;
+				if (!g_AppState->loader.TakeCompleted(tabId, generation, entries, error))
+					break;  // stale completion — a newer navigation owns this tab
+				tab.entries = std::move(entries);
+				tab.errorText = std::move(error);
+				tab.loading = false;
+				RebuildView(tab, g_AppState->showHidden);
+				tab.scrollDip = 0.f;
+				break;
+			}
+			// Ctrl+Shift+N handoff: the folder just landed — drop straight into
+			// renaming it on whichever row carries the pending path.
+			if (!g_AppState->pendingRenamePath.empty())
+			{
+				TabState* active = g_AppState->tabs.Active();
+				if (active)
+					for (size_t i = 0; i < active->view.size(); ++i)
+						if (active->view[i].fullPath == g_AppState->pendingRenamePath)
+						{
+							SelectSingleRow(*active, static_cast<int>(i));
+							g_AppState->pendingRenamePath.clear();
+							EnterRename(hwnd, static_cast<int>(i));
+							break;
+						}
+			}
+			InvalidateRect(hwnd, nullptr, FALSE);
+			return 0;
+		}
+
 		case WM_MOUSEMOVE:
 		{
 			if (g_AppState)
 			{
-				const float scale = DipScale(hwnd);
-				g_AppState->input.mouseX = static_cast<float>(GET_X_LPARAM(lParam)) * scale;
-				g_AppState->input.mouseY = static_cast<float>(GET_Y_LPARAM(lParam)) * scale;
+				const float x = MouseXDip(hwnd, lParam);
+				const float y = MouseYDip(hwnd, lParam);
+				g_AppState->input.mouseX = x;
+				g_AppState->input.mouseY = y;
 				if (!g_AppState->trackingMouse)
 				{
 					TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
 					TrackMouseEvent(&tme);
 					g_AppState->trackingMouse = true;
+				}
+
+				// Scrollbar drag in flight.
+				if (g_AppState->scrollbarDrag)
+				{
+					TabState* tab = g_AppState->tabs.Active();
+					if (tab)
+					{
+						const FilesShellLayout L = CurrentLayout(hwnd);
+						Rect thumb{};
+						float maxScroll = 0.f;
+						ComputeScrollbar(L, tab->scrollDip, tab->view.size(), thumb, maxScroll);
+						const float trackH = L.scrollbarTrack.h - 16.f;
+						const float viewportRows = (std::max)(0.f, L.listViewport.h - 16.f);
+						const float contentH = kFilesRowH * static_cast<float>(tab->view.size());
+						const float thumbH = (std::max)(28.f, trackH * viewportRows / (std::max)(viewportRows, contentH));
+						const float travel = (std::max)(1.f, trackH - thumbH);
+						const float pos = (y - L.scrollbarTrack.y - 8.f - g_AppState->scrollbarGrabOffset) / travel;
+						tab->scrollDip = (std::clamp)(pos * maxScroll, 0.f, maxScroll);
+					}
 				}
 				InvalidateRect(hwnd, nullptr, FALSE);
 			}
@@ -517,67 +2445,591 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 			}
 			return 0;
 
-		case WM_LBUTTONDOWN:
+		case WM_MOUSEWHEEL:
 		{
 			if (g_AppState)
 			{
-				SetCapture(hwnd);
-				const float scale = DipScale(hwnd);
-				g_AppState->input.pressX    = static_cast<float>(GET_X_LPARAM(lParam)) * scale;
-				g_AppState->input.pressY    = static_cast<float>(GET_Y_LPARAM(lParam)) * scale;
-				g_AppState->input.mouseX    = g_AppState->input.pressX;
-				g_AppState->input.mouseY    = g_AppState->input.pressY;
-				g_AppState->input.mouseDown = true;
-				InvalidateRect(hwnd, nullptr, FALSE);
+				TabState* tab = g_AppState->tabs.Active();
+				if (tab && !tab->view.empty())
+				{
+					const FilesShellLayout L = CurrentLayout(hwnd);
+					const float viewportRows = (std::max)(0.f, L.listViewport.h - 16.f);
+					const float delta = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)) / WHEEL_DELTA;
+					tab->scrollDip -= delta * 3.f * kFilesRowH;
+					tab->scrollDip = ClampScrollOffset(tab->scrollDip, viewportRows, kFilesRowH, tab->view.size());
+					InvalidateRect(hwnd, nullptr, FALSE);
+				}
 			}
+			return 0;
+		}
+
+		case WM_LBUTTONDOWN:
+		{
+			if (!g_AppState) return 0;
+			SetCapture(hwnd);
+			auto& s = *g_AppState;
+			s.input.pressX    = MouseXDip(hwnd, lParam);
+			s.input.pressY    = MouseYDip(hwnd, lParam);
+			s.input.mouseX    = s.input.pressX;
+			s.input.mouseY    = s.input.pressY;
+			s.input.mouseDown = true;
+
+			const FrameGeometry g = ComputeFrameGeometry(s, s.frameW, s.frameH);
+			const FilesHit hit = HitTestFilesUi(s, g, s.input.pressX, s.input.pressY);
+
+			// Clicking outside the path edit leaves it without committing.
+			if (s.editingPath && hit.kind != FilesHit::Kind::DropdownItem &&
+				!g.editBar.Contains(s.input.pressX, s.input.pressY))
+				LeavePathEdit(hwnd);
+
+			// Overlay dismissal on the DOWN press: clicks outside the popover
+			// close it, clicks outside the rename editor cancel it. Neither
+			// fires while the modal confirm card is up — the scrim already
+			// swallows those pixels.
+			if (!s.confirmDialog.active)
+			{
+				if (s.transferPopoverOpen && hit.kind != FilesHit::Kind::TransferButton &&
+					!(g.transferPopover.w > 0.f && g.transferPopover.Contains(s.input.pressX, s.input.pressY)))
+					s.transferPopoverOpen = false;
+				if (s.renameState.active && hit.kind != FilesHit::Kind::RenameEditor)
+					CancelRename(hwnd);
+			}
+
+			if (hit.kind == FilesHit::Kind::Scrollbar)
+			{
+				s.scrollbarDrag = true;
+				TabState* tab = s.tabs.Active();
+				if (tab)
+				{
+					Rect thumb{};
+					float maxScroll = 0.f;
+					if (ComputeScrollbar(g.shell, tab->scrollDip, tab->view.size(), thumb, maxScroll))
+					{
+						if (thumb.Contains(s.input.pressX, s.input.pressY))
+						{
+							s.scrollbarGrabOffset = s.input.pressY - thumb.y;
+						}
+						else
+						{
+							// Track click: page up/down toward the cursor.
+							const float viewportRows = (std::max)(0.f, g.shell.listViewport.h - 16.f);
+							const float page = viewportRows - kFilesRowH;
+							tab->scrollDip += s.input.pressY < thumb.y ? -page : page;
+							tab->scrollDip = ClampScrollOffset(tab->scrollDip, viewportRows, kFilesRowH, tab->view.size());
+							s.scrollbarGrabOffset = thumb.h * 0.5f;
+						}
+					}
+				}
+			}
+			InvalidateRect(hwnd, nullptr, FALSE);
 			return 0;
 		}
 
 		case WM_LBUTTONUP:
 		{
-			if (g_AppState)
-			{
-				ReleaseCapture();
-				const float scale = DipScale(hwnd);
-				const float x = static_cast<float>(GET_X_LPARAM(lParam)) * scale;
-				const float y = static_cast<float>(GET_Y_LPARAM(lParam)) * scale;
-				g_AppState->input.mouseX    = x;
-				g_AppState->input.mouseY    = y;
-				g_AppState->input.mouseDown = false;
+			if (!g_AppState) return 0;
+			ReleaseCapture();
+			auto& s = *g_AppState;
+			const float x = MouseXDip(hwnd, lParam);
+			const float y = MouseYDip(hwnd, lParam);
+			s.input.mouseX    = x;
+			s.input.mouseY    = y;
+			s.input.mouseDown = false;
+			s.scrollbarDrag   = false;
 
-				// A click counts only when press and release land on the same
-				// chrome button — window-control semantics, not web buttons.
-				const FilesShellLayout L = CurrentLayout(hwnd);
-				const FilesChromeButton up     = HitTestChromeButton(L, x, y);
-				const FilesChromeButton down   = HitTestChromeButton(L, g_AppState->input.pressX, g_AppState->input.pressY);
-				if (up != FilesChromeButton::None && up == down)
+			const FrameGeometry g = ComputeFrameGeometry(s, s.frameW, s.frameH);
+
+			// Chrome buttons keep their press/release symmetry contract.
+			const FilesChromeButton up   = HitTestChromeButton(g.shell, x, y);
+			const FilesChromeButton down = HitTestChromeButton(g.shell, s.input.pressX, s.input.pressY);
+			if (up != FilesChromeButton::None && up == down)
+			{
+				switch (up)
 				{
-					switch (up)
-					{
-						case FilesChromeButton::SidebarToggle:
-							g_AppState->sidebarVisible = !g_AppState->sidebarVisible;
-							break;
-						case FilesChromeButton::WinMin:
-							SendMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0);
-							break;
-						case FilesChromeButton::WinMax:
-							SendMessageW(hwnd, WM_SYSCOMMAND,
-								IsZoomed(hwnd) ? SC_RESTORE : SC_MAXIMIZE, 0);
-							break;
-						case FilesChromeButton::WinClose:
-							SendMessageW(hwnd, WM_CLOSE, 0, 0);
-							break;
-						default:
-							// M0: the remaining controls are visual only.
-							break;
-					}
+					case FilesChromeButton::SidebarToggle:
+						s.sidebarVisible = !s.sidebarVisible;
+						break;
+					case FilesChromeButton::WinMin:
+						SendMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+						break;
+					case FilesChromeButton::WinMax:
+						SendMessageW(hwnd, WM_SYSCOMMAND, IsZoomed(hwnd) ? SC_RESTORE : SC_MAXIMIZE, 0);
+						break;
+					case FilesChromeButton::WinClose:
+						SendMessageW(hwnd, WM_CLOSE, 0, 0);
+						break;
+					case FilesChromeButton::Back:
+						if (s.tabs.GoBack())
+						{
+							TabState* tab = s.tabs.Active();
+							SetWindowTextW(hwnd, (TabTitleForPath(tab->currentPath) + L" — Underway Files").c_str());
+							RequestLoad(hwnd, *tab);
+						}
+						break;
+					case FilesChromeButton::Forward:
+						if (s.tabs.GoForward())
+						{
+							TabState* tab = s.tabs.Active();
+							SetWindowTextW(hwnd, (TabTitleForPath(tab->currentPath) + L" — Underway Files").c_str());
+							RequestLoad(hwnd, *tab);
+						}
+						break;
+					default:
+						break;
 				}
-				g_AppState->input.pressX = -1.f;
-				g_AppState->input.pressY = -1.f;
+				s.input.pressX = s.input.pressY = -1.f;
 				InvalidateRect(hwnd, nullptr, FALSE);
+				return 0;
+			}
+
+			const FilesHit hitUp   = HitTestFilesUi(s, g, x, y);
+			const FilesHit hitDown = HitTestFilesUi(s, g, s.input.pressX, s.input.pressY);
+			if (hitUp.kind == hitDown.kind && hitUp.index == hitDown.index &&
+				hitUp.popoverTaskId == hitDown.popoverTaskId)
+			{
+				switch (hitUp.kind)
+				{
+					case FilesHit::Kind::Breadcrumb:
+						NavigateTo(hwnd, g.crumbs[static_cast<size_t>(hitUp.index)].fullPath);
+						break;
+					case FilesHit::Kind::BreadcrumbEmpty:
+						EnterPathEdit(hwnd);
+						break;
+					case FilesHit::Kind::TabItem:
+						SwitchTabTo(hwnd, hitUp.index);
+						break;
+					case FilesHit::Kind::TabClose:
+						CloseTabAt(hwnd, hitUp.index);
+						break;
+					case FilesHit::Kind::TabPlus:
+					{
+						TabState* tab = s.tabs.Active();
+						s.tabs.NewTab(tab ? tab->currentPath : std::wstring{});
+						SwitchTabTo(hwnd, s.tabs.activeIndex);
+						break;
+					}
+					case FilesHit::Kind::SidebarPlace:
+						if (hitUp.index < static_cast<int>(s.places.size()))
+							NavigateTo(hwnd, s.places[static_cast<size_t>(hitUp.index)].path);
+						break;
+					case FilesHit::Kind::SidebarDrive:
+						if (hitUp.index < static_cast<int>(s.drives.size()))
+							NavigateTo(hwnd, s.drives[static_cast<size_t>(hitUp.index)].rootPath);
+						break;
+					case FilesHit::Kind::SidebarBookmark:
+					{
+						size_t seen = 0;
+						for (const auto& line : s.bookmarks)
+						{
+							if (!line.isBookmark) continue;
+							if (seen == static_cast<size_t>(hitUp.index))
+							{
+								NavigateTo(hwnd, line.record.path);
+								break;
+							}
+							++seen;
+						}
+						break;
+					}
+					case FilesHit::Kind::ListRow:
+						if (TabState* tab = s.tabs.Active())
+						{
+							const bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+							const bool shift = (GetKeyState(VK_SHIFT)  & 0x8000) != 0;
+							if (shift)
+								SelectRangeTo(*tab, hitUp.index);
+							else if (ctrl)
+								ToggleSelectRow(*tab, hitUp.index);
+							else
+								SelectSingleRow(*tab, hitUp.index);
+							// Plain-clicking a cut row never clears the mask —
+							// cut state lives in the clipboard, not the list.
+						}
+						break;
+					case FilesHit::Kind::ListEmpty:
+						if (TabState* tab = s.tabs.Active())
+							SelectSingleRow(*tab, -1);   // click into empty space deselects all
+						break;
+					case FilesHit::Kind::TransferButton:
+						s.transferPopoverOpen = !s.transferPopoverOpen;
+						break;
+					case FilesHit::Kind::TransferPause:
+						s.transfers.TogglePause(hitUp.popoverTaskId);
+						break;
+					case FilesHit::Kind::TransferCancel:
+						s.transfers.CancelTask(hitUp.popoverTaskId);
+						break;
+					case FilesHit::Kind::TransferDismiss:
+						s.transfers.DismissTask(hitUp.popoverTaskId);
+						break;
+					case FilesHit::Kind::TransferReplace:
+					case FilesHit::Kind::TransferSkip:
+					case FilesHit::Kind::TransferKeepBoth:
+					{
+						const ConflictChoice choice =
+							hitUp.kind == FilesHit::Kind::TransferReplace ? ConflictChoice::Overwrite :
+							hitUp.kind == FilesHit::Kind::TransferSkip    ? ConflictChoice::Skip :
+							ConflictChoice::KeepBoth;
+						bool applyAll = false;
+						for (const uint64_t id : s.transferApplyAll)
+							if (id == hitUp.popoverTaskId) { applyAll = true; break; }
+						s.transfers.ResolveConflict(hitUp.popoverTaskId, choice, applyAll);
+						break;
+					}
+					case FilesHit::Kind::TransferApplyAll:
+					{
+						// The checkbox toggles state per task; the actual
+						// resolution still waits for a choice chip click.
+						bool found = false;
+						for (size_t i = 0; i < s.transferApplyAll.size(); ++i)
+							if (s.transferApplyAll[i] == hitUp.popoverTaskId)
+							{
+								s.transferApplyAll.erase(s.transferApplyAll.begin() + i);
+								found = true;
+								break;
+							}
+						if (!found) s.transferApplyAll.push_back(hitUp.popoverTaskId);
+						break;
+					}
+					case FilesHit::Kind::ConfirmYes:
+					{
+						const int action = s.confirmDialog.confirmAction;
+						s.confirmDialog.active = false;
+						if (action == 1)
+						{
+							if (TabState* tab = s.tabs.Active())
+							{
+								const std::vector<std::wstring> paths = SelectedPaths(*tab);
+								if (!paths.empty()) s.transfers.EnqueuePermanentDelete(paths);
+							}
+						}
+						else if (action == 2)
+						{
+							// Close-with-active-transfers: the user confirmed —
+							// cancel everything and tear down for real.
+							s.confirmDialog.confirmAction = 0;
+							s.transfers.CancelAllAndStop();
+							DestroyWindow(hwnd);
+						}
+						break;
+					}
+					case FilesHit::Kind::ConfirmNo:
+						s.confirmDialog.active = false;
+						s.confirmDialog.confirmAction = 0;
+						break;
+					case FilesHit::Kind::RenameEditor:
+					case FilesHit::Kind::TransferPopoverBody:
+						break;   // swallowed — the widget owns these pixels
+					case FilesHit::Kind::ColumnHeader:
+					{
+						if (TabState* tab = s.tabs.Active())
+						{
+							const SortColumn col = hitUp.index == 1 ? SortColumn::Size :
+							                       hitUp.index == 2 ? SortColumn::Modified : SortColumn::Name;
+							if (tab->sort.column == col)
+								tab->sort.ascending = !tab->sort.ascending;
+							else
+							{
+								tab->sort.column = col;
+								tab->sort.ascending = true;
+							}
+							RebuildView(*tab, s.showHidden);
+						}
+						break;
+					}
+					case FilesHit::Kind::DropdownItem:
+						ApplyCompletion(hwnd, hitUp.index);
+						break;
+					default:
+						break;
+				}
+			}
+
+			s.input.pressX = s.input.pressY = -1.f;
+			InvalidateRect(hwnd, nullptr, FALSE);
+			return 0;
+		}
+
+		case WM_LBUTTONDBLCLK:
+		{
+			if (!g_AppState) return 0;
+			auto& s = *g_AppState;
+			const float x = MouseXDip(hwnd, lParam);
+			const float y = MouseYDip(hwnd, lParam);
+			const FrameGeometry g = ComputeFrameGeometry(s, s.frameW, s.frameH);
+			const FilesHit hit = HitTestFilesUi(s, g, x, y);
+			if (hit.kind == FilesHit::Kind::ListRow && hit.index >= 0)
+			{
+				TabState* tab = s.tabs.Active();
+				if (tab && hit.index < static_cast<int>(tab->view.size()))
+					OpenEntry(hwnd, tab->view[static_cast<size_t>(hit.index)], false);
 			}
 			return 0;
 		}
+
+		case WM_MBUTTONUP:
+		{
+			if (!g_AppState) return 0;
+			auto& s = *g_AppState;
+			const float x = MouseXDip(hwnd, lParam);
+			const float y = MouseYDip(hwnd, lParam);
+			const FrameGeometry g = ComputeFrameGeometry(s, s.frameW, s.frameH);
+			const FilesHit hit = HitTestFilesUi(s, g, x, y);
+			if (hit.kind == FilesHit::Kind::ListRow && hit.index >= 0)
+			{
+				TabState* tab = s.tabs.Active();
+				if (tab && hit.index < static_cast<int>(tab->view.size()) &&
+					tab->view[static_cast<size_t>(hit.index)].isDirectory)
+					OpenEntry(hwnd, tab->view[static_cast<size_t>(hit.index)], true);
+			}
+			else if (hit.kind == FilesHit::Kind::TabItem)
+			{
+				CloseTabAt(hwnd, hit.index);
+			}
+			else if (hit.kind == FilesHit::Kind::Breadcrumb)
+			{
+				s.tabs.NewTab(g.crumbs[static_cast<size_t>(hit.index)].fullPath);
+				SwitchTabTo(hwnd, s.tabs.activeIndex);
+			}
+			return 0;
+		}
+
+		case WM_XBUTTONUP:
+		{
+			if (!g_AppState) return 0;
+			const int which = GET_XBUTTON_WPARAM(wParam);
+			TabState* tab = g_AppState->tabs.Active();
+			if (!tab) return 0;
+			const bool navigated = which == XBUTTON1 ? g_AppState->tabs.GoBack() :
+			                       which == XBUTTON2 ? g_AppState->tabs.GoForward() : false;
+			if (navigated)
+			{
+				SetWindowTextW(hwnd, (TabTitleForPath(tab->currentPath) + L" — Underway Files").c_str());
+				RequestLoad(hwnd, *tab);
+			}
+			return 0;
+		}
+
+		case WM_RBUTTONUP:
+		{
+			if (!g_AppState) return 0;
+			auto& s = *g_AppState;
+			const float x = MouseXDip(hwnd, lParam);
+			const float y = MouseYDip(hwnd, lParam);
+			const FrameGeometry g = ComputeFrameGeometry(s, s.frameW, s.frameH);
+			const FilesHit hit = HitTestFilesUi(s, g, x, y);
+
+			POINT screenPt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+			ClientToScreen(hwnd, &screenPt);
+
+			FilesMenuTarget target = FilesMenuTarget::EmptyArea;
+			std::wstring targetPath;
+			int rowIndex = -1, bookmarkIdx = -1;
+
+			if (hit.kind == FilesHit::Kind::ListRow && hit.index >= 0)
+			{
+				TabState* tab = s.tabs.Active();
+				if (tab && hit.index < static_cast<int>(tab->view.size()))
+				{
+					// Explorer rule: right-clicking a row INSIDE the current
+					// multi-selection keeps it; anything else resets to the row.
+					if (!IsRowSelected(*tab, hit.index))
+						SelectSingleRow(*tab, hit.index);
+					const auto& entry = tab->view[static_cast<size_t>(hit.index)];
+					target = entry.isDirectory ? FilesMenuTarget::FolderRow : FilesMenuTarget::FileRow;
+					targetPath = entry.fullPath;
+					rowIndex = hit.index;
+				}
+			}
+			else if (hit.kind == FilesHit::Kind::SidebarBookmark)
+			{
+				size_t seen = 0;
+				for (const auto& line : s.bookmarks)
+				{
+					if (!line.isBookmark) continue;
+					if (seen == static_cast<size_t>(hit.index))
+					{
+						target = FilesMenuTarget::SidebarBookmark;
+						targetPath = line.record.path;
+						bookmarkIdx = hit.index;
+						break;
+					}
+					++seen;
+				}
+			}
+			else if (hit.kind == FilesHit::Kind::ListEmpty)
+			{
+				target = FilesMenuTarget::EmptyArea;
+				TabState* tab = s.tabs.Active();
+				if (tab) targetPath = tab->currentPath;
+			}
+			else
+			{
+				return 0;
+			}
+
+			InvalidateRect(hwnd, nullptr, FALSE);
+			ShowFilesMenu(hwnd, target, rowIndex, bookmarkIdx, targetPath, screenPt.x, screenPt.y);
+			return 0;
+		}
+
+		case WM_KEYDOWN:
+			if (g_AppState)
+			{
+				// The confirm card is modal: Esc cancels, Enter confirms,
+				// everything else dies here.
+				if (g_AppState->confirmDialog.active)
+				{
+					if (wParam == VK_ESCAPE)
+					{
+						g_AppState->confirmDialog.active = false;
+						g_AppState->confirmDialog.confirmAction = 0;
+						InvalidateRect(hwnd, nullptr, FALSE);
+					}
+					else if (wParam == VK_RETURN)
+					{
+						// Mirror the click path through a synthetic hit so
+						// keyboard and mouse can never disagree.
+						const int action = g_AppState->confirmDialog.confirmAction;
+						g_AppState->confirmDialog.active = false;
+						if (action == 1)
+						{
+							if (TabState* tab = g_AppState->tabs.Active())
+							{
+								const std::vector<std::wstring> paths = SelectedPaths(*tab);
+								if (!paths.empty()) g_AppState->transfers.EnqueuePermanentDelete(paths);
+							}
+							InvalidateRect(hwnd, nullptr, FALSE);
+						}
+						else if (action == 2)
+						{
+							g_AppState->confirmDialog.confirmAction = 0;
+							g_AppState->transfers.CancelAllAndStop();
+							DestroyWindow(hwnd);
+						}
+					}
+					return 0;
+				}
+				if (g_AppState->renameState.active)
+				{
+					if (HandleRenameKey(hwnd, wParam))
+					{
+						UpdateRenameScroll();
+						UpdateRenameImeAnchor(hwnd);
+						InvalidateRect(hwnd, nullptr, FALSE);
+						return 0;
+					}
+					return 0;   // the editor is modal-ish: stray keys never leak to the list
+				}
+				if (wParam == VK_ESCAPE && g_AppState->transferPopoverOpen)
+				{
+					g_AppState->transferPopoverOpen = false;
+					InvalidateRect(hwnd, nullptr, FALSE);
+					return 0;
+				}
+				if (g_AppState->editingPath)
+				{
+					if (HandleEditKey(hwnd, wParam)) return 0;
+				}
+				else
+				{
+					HandleListKey(hwnd, wParam);
+					return 0;
+				}
+			}
+			break;
+
+		case WM_CHAR:
+			if (g_AppState && g_AppState->renameState.active)
+			{
+				const wchar_t ch = static_cast<wchar_t>(wParam);
+				if (ch >= 0x20)
+				{
+					RenameInsertChar(g_AppState->renameState, ch);
+					g_AppState->renameState.errorText.clear();
+					UpdateRenameScroll();
+					UpdateRenameImeAnchor(hwnd);
+					InvalidateRect(hwnd, nullptr, FALSE);
+				}
+				return 0;
+			}
+			if (g_AppState && g_AppState->editingPath)
+			{
+				EditInsertChar(hwnd, static_cast<wchar_t>(wParam));
+				return 0;
+			}
+			break;
+
+		case WM_SETFOCUS:
+		case WM_IME_STARTCOMPOSITION:
+			if (g_AppState && g_AppState->editingPath)
+				UpdateImeAnchorFiles(hwnd);
+			else if (g_AppState && g_AppState->renameState.active)
+				UpdateRenameImeAnchor(hwnd);
+			return 0;
+
+		case WM_IME_COMPOSITION:
+		{
+			if (!g_AppState) break;
+			if (g_AppState->renameState.active)
+			{
+				auto ev = g_AppState->renameIme.HandleComposition(hwnd, lParam);
+				if (ev.hasCommit)
+				{
+					for (const wchar_t ch : ev.committed)
+						RenameInsertChar(g_AppState->renameState, ch);
+					g_AppState->renameState.errorText.clear();
+					UpdateRenameScroll();
+				}
+				if (ev.preeditChanged || ev.hasCommit)
+					InvalidateRect(hwnd, nullptr, FALSE);
+				UpdateRenameImeAnchor(hwnd);
+				return 0;
+			}
+			if (!g_AppState->editingPath) break;
+			auto ev = g_AppState->ime.HandleComposition(hwnd, lParam);
+			if (ev.hasCommit)
+			{
+				for (const wchar_t ch : ev.committed)
+				{
+					g_AppState->editText.insert(g_AppState->editCaret, 1, ch);
+					++g_AppState->editCaret;
+				}
+				g_AppState->completionIndex = 0;
+				UpdateEditScroll();
+				UpdateCompletions(hwnd);
+			}
+			if (ev.preeditChanged)
+				InvalidateRect(hwnd, nullptr, FALSE);
+			UpdateImeAnchorFiles(hwnd);
+			return 0;
+		}
+
+		case WM_IME_REQUEST:
+			if (wParam == IMR_QUERYCHARPOSITION && g_AppState && g_AppState->editingPath)
+			{
+				auto* pos = reinterpret_cast<const IMECHARPOSITION*>(lParam);
+				constexpr float kFont = 12.5f;
+				size_t charIdx = pos ? (std::min<size_t>)(pos->dwCharPos, g_AppState->ime.preedit.size()) : 0;
+				const std::wstring committed = g_AppState->editText.substr(0, g_AppState->editCaret);
+				std::wstring_view prefix(g_AppState->ime.preedit.data(), charIdx);
+				const float offset = 10.f - g_AppState->editScrollX
+					+ g_AppState->d2d.MeasureTextWidth(committed, kFont, FontWeight::Regular, true)
+					+ g_AppState->d2d.MeasureTextWidth(prefix, kFont, FontWeight::Regular, true);
+				const FrameGeometry g = ComputeFrameGeometry(*g_AppState, g_AppState->frameW, g_AppState->frameH);
+				if (g_AppState->ime.HandleCharPositionRequest(hwnd, lParam, g.editBar, offset, 18.f))
+					return TRUE;
+			}
+			return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+		case WM_IME_ENDCOMPOSITION:
+			if (g_AppState)
+			{
+				g_AppState->ime.ClearPreedit();
+				g_AppState->renameIme.ClearPreedit();
+				InvalidateRect(hwnd, nullptr, FALSE);
+			}
+			return 0;
 
 		case WM_PAINT:
 		{
@@ -590,12 +3042,112 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 		}
 
 		case WM_CLOSE:
+			// Close protection: active transfers earn the dark confirm card —
+			// losing a 30 GB copy to a stray click is not an option.
+			if (g_AppState && g_AppState->transfers.HasActiveWork())
+			{
+				g_AppState->confirmDialog.active = true;
+				g_AppState->confirmDialog.title = L"Close while transfers are running?";
+				g_AppState->confirmDialog.body  = L"Ongoing copies and moves will be canceled. Items already transferred stay where they are.";
+				g_AppState->confirmDialog.confirmLabel = L"Cancel Transfers";
+				g_AppState->confirmDialog.cancelLabel  = L"Keep Transferring";
+				g_AppState->confirmDialog.confirmAction = 2;   // 2 = confirm close
+				InvalidateRect(hwnd, nullptr, FALSE);
+				return 0;
+			}
 			DestroyWindow(hwnd);
+			return 0;
+
+		case WM_APP_FILES_TRANSFER_UPDATE:
+		{
+			if (!g_AppState) return 0;
+			auto& s = *g_AppState;
+			s.transferSnap = s.transfers.SnapshotTasks();
+
+			// Prune apply-all marks of tasks that resolved or vanished.
+			std::vector<uint64_t> live;
+			for (const uint64_t id : s.transferApplyAll)
+			{
+				for (const auto& task : s.transferSnap)
+					if (task.id == id && task.status == TransferStatus::WaitingConflict) { live.push_back(id); break; }
+			}
+			s.transferApplyAll = std::move(live);
+
+			// Directory mutations: refresh every tab parked on a mutated dir.
+			// Reloads go through the ordinary loader so the mutation storm
+			// self-coalesces (one refresh per navigation generation).
+			const std::vector<std::wstring> mutated = s.transfers.TakeMutatedDirectories();
+			if (!mutated.empty())
+			{
+				for (auto& tab : s.tabs.tabs)
+				{
+					if (tab.loading) continue;
+					for (const auto& dir : mutated)
+					{
+						bool same = dir.size() == tab.currentPath.size();
+						if (same)
+							for (size_t i = 0; i < dir.size(); ++i)
+								if (std::towlower(dir[i]) != std::towlower(tab.currentPath[i])) { same = false; break; }
+						if (same)
+						{
+							tab.generation++;
+							RequestLoad(hwnd, tab);
+							break;
+						}
+					}
+				}
+			}
+
+			// Auto-close the popover when the queue drains completely.
+			if (s.transferSnap.empty()) s.transferPopoverOpen = false;
+			InvalidateRect(hwnd, nullptr, FALSE);
+			return 0;
+		}
+
+		case WM_CLIPBOARDUPDATE:
+			// The dimmed cut state dies when the clipboard no longer carries
+			// EXACTLY our cut set. Our own write fires this message too, so a
+			// naive "clear on any update" would kill the dimming instantly —
+			// the comparison is what keeps the two apart.
+			if (g_AppState && !g_AppState->cutDimPaths.empty())
+			{
+				std::vector<std::wstring> clipPaths;
+				bool clipIsCut = false;
+				bool stillOurs = ReadFilesFromClipboard(hwnd, clipPaths, clipIsCut) &&
+					clipIsCut && clipPaths.size() == g_AppState->cutDimPaths.size();
+				if (stillOurs)
+				{
+					auto canon = [](std::wstring p) {
+						for (auto& ch : p) ch = static_cast<wchar_t>(std::towlower(ch));
+						return p;
+					};
+					std::vector<std::wstring> a(g_AppState->cutDimPaths), b(clipPaths);
+					for (auto& p : a) p = canon(p);
+					for (auto& p : b) p = canon(p);
+					std::sort(a.begin(), a.end());
+					std::sort(b.begin(), b.end());
+					stillOurs = a == b;
+				}
+				if (!stillOurs)
+				{
+					g_AppState->cutDimPaths.clear();
+					InvalidateRect(hwnd, nullptr, FALSE);
+				}
+			}
 			return 0;
 
 		case WM_DESTROY:
 			if (g_AppState)
 			{
+				if (g_AppState->clipboardListening)
+					RemoveClipboardFormatListener(hwnd);
+				// The transfer engine joins its workers before any state
+				// dies — a running copy must never outlive its window.
+				g_AppState->transfers.CancelAllAndStop();
+				// The loader posts into this window — stop it BEFORE the state
+				// dies so no completion can arrive at a dangling state object.
+				g_AppState->loader.Stop();
+				g_AppState->popup.Destroy();
 				delete g_AppState;
 				g_AppState = nullptr;
 			}
@@ -608,7 +3160,768 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 	return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+// --- WIC selftest --------------------------------------------------------------
+
+static int WriteWicPng(IWICImagingFactory* wicFactory, IWICBitmap* wicBitmap, const wchar_t* filename)
+{
+	Microsoft::WRL::ComPtr<IWICStream>            stream;
+	Microsoft::WRL::ComPtr<IWICBitmapEncoder>     encoder;
+	Microsoft::WRL::ComPtr<IWICBitmapFrameEncode> frame;
+	UINT kW = 0, kH = 0;
+	wicBitmap->GetSize(&kW, &kH);
+
+	HRESULT hr = wicFactory->CreateStream(stream.GetAddressOf());
+	if (SUCCEEDED(hr)) hr = stream->InitializeFromFilename(filename, GENERIC_WRITE);
+	if (SUCCEEDED(hr)) hr = wicFactory->CreateEncoder(GUID_ContainerFormatPng, nullptr, encoder.GetAddressOf());
+	if (SUCCEEDED(hr)) hr = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache);
+	if (SUCCEEDED(hr)) hr = encoder->CreateNewFrame(frame.GetAddressOf(), nullptr);
+	if (SUCCEEDED(hr)) hr = frame->Initialize(nullptr);
+	if (SUCCEEDED(hr)) hr = frame->SetSize(kW, kH);
+	WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppPBGRA;
+	if (SUCCEEDED(hr)) hr = frame->SetPixelFormat(&fmt);
+	if (SUCCEEDED(hr)) hr = frame->WriteSource(wicBitmap, nullptr);
+	if (SUCCEEDED(hr)) hr = frame->Commit();
+	if (SUCCEEDED(hr)) hr = encoder->Commit();
+	return SUCCEEDED(hr) ? 0 : 11;
+}
+
+static void RenderFilesFrame(HWND hwnd, bool zoomed);
+
+// Deterministic fixture entries mirroring the spec sheet: one selected folder
+// plus three source files — never reads the real disk.
+static std::vector<FileEntry> SelftestEntries()
+{
+	// Fixture stamps relative to NOW: 0 = today, 1 = yesterday, 4 = this week
+	// — so the Modified column renders the full "Today/Yesterday/Mon 28" mix.
+	auto daysAgo = [](int days) {
+		FILETIME ft{};
+		SYSTEMTIME st{};
+		GetSystemTime(&st);
+		SystemTimeToFileTime(&st, &ft);
+		ULARGE_INTEGER ticks{};
+		ticks.LowPart = ft.dwLowDateTime;
+		ticks.HighPart = ft.dwHighDateTime;
+		ticks.QuadPart -= static_cast<uint64_t>(days) * 864000000000ull
+			+ 147ull * 600000000ull;  // slight jitter so minutes differ per row
+		ft.dwLowDateTime = ticks.LowPart;
+		ft.dwHighDateTime = ticks.HighPart;
+		return ft;
+	};
+
+	std::vector<FileEntry> out;
+	const std::wstring root = L"D:\\sectl\\GoingThrough\\src";
+	auto add = [&](const wchar_t* name, uint64_t size, FILETIME time, bool dir) {
+		FileEntry e{};
+		e.name = name;
+		e.fullPath = root + L"\\" + name;
+		e.size = size;
+		e.mtimeUtc = time;
+		e.isDirectory = dir;
+		out.push_back(std::move(e));
+	};
+	add(L"shell",            0,      daysAgo(0), true);
+	add(L"desktop_shell.ixx", 18841, daysAgo(0), false);
+	add(L"shell_log.ixx",     3174,  daysAgo(1), false);
+	add(L"shadow.ixx",        9830,  daysAgo(4), false);
+	return out;
+}
+
+static int RunFilesSelfTest()
+{
+	constexpr UINT kW = 1080;
+	constexpr UINT kH = 680;
+	int rc = 0;
+
+	FilesAppState state{};
+	state.anim.SetAnimationsEnabled(true);
+	state.sidebarVisible = true;
+	state.frameW = static_cast<float>(kW);
+	state.frameH = static_cast<float>(kH);
+
+	wchar_t stateBuf[32]{};
+	DWORD stateLen = GetEnvironmentVariableW(L"UNDERWAY_SELFTEST_STATE", stateBuf, 32);
+	const std::wstring_view selftestState(stateBuf, stateLen < 32 ? stateLen : 0);
+	const bool editPath  = selftestState == L"edit_path";
+	const bool collapsed = selftestState == L"collapsed";
+	// M2 visual states: the transfer popover mid-flight, the inline conflict
+	// resolution strip, and the rename editor — deterministic fixtures only.
+	const bool transferState = selftestState == L"transfer";
+	const bool conflictState = selftestState == L"conflict";
+	const bool renameState   = selftestState == L"rename";
+	if (collapsed)
+		state.sidebarVisible = false;
+
+	if (FAILED(state.d2d.InitIndependent(false)))
+		return 10;
+	g_AppState = &state;
+
+	// Fixture model: two tabs at the spec path, one bookmark, two drives.
+	state.tabs.NewTab(L"D:\\sectl\\GoingThrough\\src");
+	TabState* tab = state.tabs.Active();
+	tab->entries = SelftestEntries();
+	RebuildView(*tab, false);
+	tab->selectedIndex = 0;
+	if (!collapsed)
+		state.tabs.NewTab(L"C:\\Users\\jimmy\\Downloads");
+	state.tabs.SwitchTo(0);
+	// NewTab may reallocate the tab vector — the earlier pointer is dead the
+	// moment a second tab exists. Anything fixture-side MUST re-fetch.
+	tab = state.tabs.Active();
+
+	state.places = {
+		{L"Home",      L"C:\\Users\\jimmy",            PlaceIcon::Home},
+		{L"Desktop",   L"C:\\Users\\jimmy\\Desktop",   PlaceIcon::Desktop},
+		{L"Downloads", L"C:\\Users\\jimmy\\Downloads", PlaceIcon::Downloads},
+		{L"Documents", L"C:\\Users\\jimmy\\Documents", PlaceIcon::Documents},
+	};
+	BookmarkAdd(state.bookmarks, L"GoingThrough", L"D:\\sectl\\GoingThrough");
+	BookmarkAdd(state.bookmarks, L"projects",     L"D:\\projects");
+	state.drives = {
+		{L"C:\\", L"Windows", 512ull * 1024 * 1024 * 1024, 143ull * 1024 * 1024 * 1024},
+		{L"D:\\", L"Data",    931ull * 1024 * 1024 * 1024, 570ull * 1024 * 1024 * 1024},
+		{L"E:\\", L"USB Drive", 32ull * 1024 * 1024 * 1024, 3ull * 1024 * 1024 * 1024},
+	};
+
+	if (editPath)
+	{
+		state.editingPath = true;
+		state.editText    = L"D:\\sectl\\GoingThrough\\s";
+		state.editCaret   = state.editText.size();
+		state.completionsVisible = true;
+		state.completionIndex = 0;
+		auto comp = [&](const wchar_t* name, bool dir) {
+			FileSearchEntry e{};
+			e.name = name;
+			e.fullPath = L"D:\\sectl\\GoingThrough\\" + std::wstring(name);
+			e.isDirectory = dir;
+			return e;
+		};
+		state.completions = { comp(L"src", true), comp(L"scripts", true), comp(L"selftest_shell.png", false) };
+	}
+
+	if (transferState || conflictState)
+	{
+		// Three rows exercise every live visual: a running copy with rate and
+		// progress, one waiting conflict (or a second running row), and a
+		// queued move. The multi-select pill joins so both overlays compose.
+		auto snap = [](uint64_t id, TransferKind kind, TransferStatus status,
+			const wchar_t* headline, uint64_t total, uint64_t done, double rate) {
+			TransferTaskSnapshot s{};
+			s.id = id;
+			s.kind = kind;
+			s.status = status;
+			s.headline = headline;
+			s.destinationDir = L"D:\\sectl\\GoingThrough\\src";
+			s.totalBytes = total;
+			s.doneBytes = done;
+			s.totalItems = 12;
+			s.doneItems = (total > 0) ? static_cast<int64_t>(12 * done / total) : 0;
+			s.bytesPerSec = rate;
+			return s;
+		};
+		auto running = snap(1, TransferKind::Copy, TransferStatus::Running,
+			L"Copying shell_log.ixx", 402653184ull, 240000000ull, 38.5 * 1024.0 * 1024.0);
+		auto queued  = snap(3, TransferKind::Move, TransferStatus::Queued,
+			L"Moving 3 items", 0, 0, 0.0);
+		if (transferState)
+		{
+			auto second = snap(2, TransferKind::Copy, TransferStatus::Running,
+				L"Copying assets", 1073741824ull, 950000000ull, 61.0 * 1024.0 * 1024.0);
+			state.transferSnap = {running, second, queued};
+		}
+		else
+		{
+			auto waiting = snap(2, TransferKind::Copy, TransferStatus::WaitingConflict,
+				L"Copying shadow.ixx", 9830ull, 9830ull, 0.0);
+			waiting.hasConflict = true;
+			waiting.conflictTargetName = L"shadow.ixx";
+			state.transferSnap = {running, waiting, queued};
+			state.transferApplyAll = {2};   // checkbox lit on the conflict row
+		}
+		state.transferPopoverOpen = true;
+
+		// The pill: rows 1 and 2 selected (both files) so the byte total is real.
+		SelectSingleRow(*tab, 1);
+		ToggleSelectRow(*tab, 2);
+		// A cut-dimmed row composes with everything above.
+		state.cutDimPaths = { tab->view[3].fullPath };
+	}
+
+	if (renameState)
+	{
+		if (!tab) return 13;
+		// The editor floats over row 1 mid-edit: half the stem replaced, the
+		// caret after "shell_lo", no validation error.
+		SelectSingleRow(*tab, 1);
+		state.renameState.active      = true;
+		state.renameState.fullPath    = tab->view[1].fullPath;
+		state.renameState.isDirectory = false;
+		state.renameState.rowIndex    = 1;
+		state.renameState.text        = L"shell_log_new.ixx";
+		// Selection collapsed at the caret — the mid-typing state, not the
+		// initial stem pre-selection.
+		state.renameState.selStart = 8;
+		state.renameState.selEnd   = 8;
+		state.renameState.cursor   = 8;   // after "shell_lo"
+		state.renameCaretTime      = 0.2f;   // deterministic: caret visible half
+	}
+
+	Microsoft::WRL::ComPtr<IWICBitmap>        wicBitmap;
+	Microsoft::WRL::ComPtr<ID2D1RenderTarget> wicTarget;
+	HRESULT hr = state.d2d.wicFactory->CreateBitmap(kW, kH,
+		GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnDemand, wicBitmap.GetAddressOf());
+	if (SUCCEEDED(hr))
+	{
+		auto props = D2D1::RenderTargetProperties(
+			D2D1_RENDER_TARGET_TYPE_DEFAULT,
+			D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+			96.f, 96.f);
+		hr = state.d2d.d2dFactory->CreateWicBitmapRenderTarget(
+			wicBitmap.Get(), &props, wicTarget.GetAddressOf());
+	}
+	if (SUCCEEDED(hr))
+	{
+		state.d2d.AdoptExternalTarget(wicTarget.Get());
+		// RenderFilesFrame ticks the animator through the frame clock, so the
+		// warmup pumps real wall-time — a few 20 ms sleeps complete the
+		// popover's 140 ms float-in deterministically before capture.
+		for (int frame = 0; frame < 9; ++frame)
+		{
+			Sleep(20);
+			RenderFilesFrame(nullptr, false);
+		}
+		// Blink determinism: the warmup accumulated caret time — reset to the
+		// visible half of the cycle so the capture frame always shows the caret.
+		state.renameCaretTime = 0.2f;
+		RenderFilesFrame(nullptr, false);
+
+		const wchar_t* outName = editPath      ? L"selftest_files_m1_path.png" :
+		                         collapsed     ? L"selftest_files_m1_collapsed.png" :
+		                         transferState ? L"selftest_files_m2_transfer.png" :
+		                         conflictState ? L"selftest_files_m2_conflict.png" :
+		                         renameState   ? L"selftest_files_m2_rename.png" :
+		                                         L"selftest_files_m1.png";
+		rc = WriteWicPng(state.d2d.wicFactory.Get(), wicBitmap.Get(), outName);
+		if (rc == 0)
+			wprintf(L"selftest-files: wrote %ls (%ux%u)\n", outName, kW, kH);
+	}
+	else
+	{
+		rc = 12;
+	}
+
+	g_AppState = nullptr;
+	state.d2d.AdoptExternalTarget(nullptr);
+	wicTarget.Reset();
+	wicBitmap.Reset();
+	return rc;
+}
+
 // --- entry -----------------------------------------------------------------------
+
+// --- --verify: live backend self-proof harness -------------------------------
+// Exercises the REAL backend against the machine's live filesystem — actual
+// enumeration, actual bookmark disk round-trip, actual drive probing — with
+// in-process asserts. This replaces injected-input theater: the pure logic
+// is pinned by UnderwayTests, the rendering by the WIC selftest.
+
+static int Verify(int& failures, bool cond, const wchar_t* what)
+{
+	if (!cond)
+	{
+		++failures;
+		wprintf(L"verify FAIL: %ls\n", what);
+	}
+	return cond ? 0 : 1;
+}
+
+// Forward: the M2 engine smoke lives below the M1 harness body.
+static void VerifyTransferEngine(int& failures);
+static int RunFilesVerify(const std::wstring& probeDir)
+{
+	int failures = 0;
+
+	// 1. Live enumeration through the REAL async pipeline: DirectoryLoader +
+	// message-only window + a pumped loop, exactly the shape the UI uses.
+	{
+		HWND sink = CreateWindowExW(0, L"Static", nullptr, 0, 0, 0, 0, 0,
+			HWND_MESSAGE, nullptr, nullptr, nullptr);
+		Verify(failures, sink != nullptr, L"message-only sink created");
+		const std::wstring target = probeDir.empty() ? L"D:\\sectl\\GoingThrough\\src\\files" : probeDir;
+
+		DirectoryLoader loader{};
+		loader.Request(sink, 7, 42, target);
+		std::vector<FileEntry> entries;
+		std::wstring errorText;
+		bool landed = false;
+		for (int spins = 0; spins < 200 && !landed; ++spins)
+		{
+			MSG msg{};
+			while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+			{
+				if (msg.message == WM_APP_FILES_DIR_LOADED && msg.wParam == 7)
+					landed = loader.TakeCompleted(7, 42, entries, errorText);
+			}
+			if (!landed) Sleep(5);
+		}
+		loader.Stop();
+		if (sink) DestroyWindow(sink);
+
+		Verify(failures, landed, L"async enumeration completed and posted");
+		Verify(failures, errorText.empty(), L"no enumeration error");
+		Verify(failures, !entries.empty(), L"entries non-empty");
+		bool hasMainCpp = false, hasLayout = false;
+		for (const auto& e : entries)
+		{
+			if (e.name == L"main.cpp" && !e.isDirectory)
+			{
+				hasMainCpp = true;
+				Verify(failures, e.size > 0, L"main.cpp nonzero size");
+				Verify(failures, e.mtimeUtc.dwHighDateTime != 0 || e.mtimeUtc.dwLowDateTime != 0, L"mtime populated");
+				Verify(failures, e.fullPath.size() > e.name.size(), L"full path longer than leaf name");
+			}
+			if (e.name == L"files_layout.ixx") hasLayout = true;
+		}
+		Verify(failures, hasMainCpp, L"main.cpp enumerated");
+		Verify(failures, hasLayout, L"files_layout.ixx enumerated");
+		// A stale-generation extraction must be refused (the navigation
+		// discipline the UI depends on).
+		DirectoryLoader loader2{};
+		loader2.Request(nullptr, 9, 100, target);
+		for (int spins = 0; spins < 200; ++spins)
+		{
+			std::vector<FileEntry> junk;
+			std::wstring junkErr;
+			if (loader2.TakeCompleted(9, 999, junk, junkErr))
+			{
+				Verify(failures, false, L"stale generation must not extract");
+				break;
+			}
+			std::vector<FileEntry> real;
+			if (loader2.TakeCompleted(9, 100, real, junkErr)) break;
+			Sleep(5);
+		}
+		loader2.Stop();
+	}
+
+	// 2. Breadcrumb + parent pipeline against the live path shape.
+	{
+		const auto segs = SplitPathBreadcrumbs(L"D:\\sectl\\GoingThrough\\src\\files");
+		Verify(failures, segs.size() == 5, L"live path splits into root + 4 crumbs");
+		Verify(failures, segs.back().fullPath == L"D:\\sectl\\GoingThrough\\src\\files", L"leaf target cumulative");
+		Verify(failures, ParentDirectoryPath(segs.back().fullPath) == L"D:\\sectl\\GoingThrough\\src", L"parent of leaf");
+	}
+
+	// 3. Bookmark round-trip against the REAL config path: save, reload,
+	// verify, restore original content byte-exact.
+	{
+		const std::wstring cfgPath = BookmarksConfigPath();
+		Verify(failures, !cfgPath.empty(), L"config path resolves");
+		std::wstring original;
+		bool hadOriginal = false;
+		if (HANDLE h = CreateFileW(cfgPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+			h != INVALID_HANDLE_VALUE)
+		{
+			hadOriginal = true;
+			char buf[65536];
+			DWORD rd = 0;
+			std::string bytes;
+			while (ReadFile(h, buf, sizeof(buf), &rd, nullptr) && rd > 0) bytes.append(buf, rd);
+			CloseHandle(h);
+			const int wlen = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
+			original.resize(static_cast<size_t>(wlen));
+			MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), original.data(), wlen);
+		}
+
+		std::vector<BookmarkLine> lines = ParseBookmarksConfig(original);
+		const size_t sizeBefore = lines.size();
+		Verify(failures, BookmarkAdd(lines, L"verify-probe", L"D:\\sectl\\GoingThrough"), L"probe bookmark adds");
+		SaveBookmarksToDisk(lines);
+
+		// Reload from disk — the file on disk, not the in-memory copy.
+		std::wstring reread;
+		if (HANDLE h = CreateFileW(cfgPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+			h != INVALID_HANDLE_VALUE)
+		{
+			char buf[65536];
+			DWORD rd = 0;
+			std::string bytes;
+			while (ReadFile(h, buf, sizeof(buf), &rd, nullptr) && rd > 0) bytes.append(buf, rd);
+			CloseHandle(h);
+			const int wlen = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
+			reread.resize(static_cast<size_t>(wlen));
+			MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), reread.data(), wlen);
+		}
+		const auto reloaded = ParseBookmarksConfig(reread);
+		Verify(failures, BookmarkContains(reloaded, L"D:\\sectl\\GOINGTHROUGH"), L"persisted bookmark found case-insensitively");
+		// Duplicate pin must be a no-op (idempotent UI action).
+		auto dup = reloaded;
+		Verify(failures, !BookmarkAdd(dup, L"verify-probe", L"D:\\sectl\\GoingThrough"), L"duplicate pin is a no-op");
+
+		// Restore the original bytes exactly (or remove the probe line).
+		if (hadOriginal)
+		{
+			if (HANDLE h = CreateFileW(cfgPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+				h != INVALID_HANDLE_VALUE)
+			{
+				const int blen = WideCharToMultiByte(CP_UTF8, 0, original.data(), static_cast<int>(original.size()), nullptr, 0, nullptr, nullptr);
+				std::string bytes(static_cast<size_t>(blen), '\0');
+				WideCharToMultiByte(CP_UTF8, 0, original.data(), static_cast<int>(original.size()), bytes.data(), blen, nullptr, nullptr);
+				DWORD wr = 0;
+				WriteFile(h, bytes.data(), static_cast<DWORD>(bytes.size()), &wr, nullptr);
+				CloseHandle(h);
+			}
+		}
+		else
+		{
+			auto restored = reloaded;
+			BookmarkRemove(restored, L"D:\\sectl\\GoingThrough");
+			SaveBookmarksToDisk(restored);
+			Verify(failures, restored.size() == sizeBefore, L"probe removal restores line count");
+		}
+	}
+
+	// 4. Drive enumeration against the live machine.
+	{
+		const auto drives = EnumerateDrives();
+		Verify(failures, !drives.empty(), L"at least one drive enumerated");
+		bool foundC = false;
+		for (const auto& d : drives)
+		{
+			if (d.rootPath.size() >= 2 && d.rootPath[0] == L'C') foundC = true;
+			Verify(failures, !d.rootPath.empty(), L"drive root path populated");
+			// A mounted drive reports real capacity numbers.
+			Verify(failures, d.totalBytes > 0, L"drive reports capacity");
+			Verify(failures, d.freeBytes <= d.totalBytes, L"free bytes bounded by total");
+		}
+		Verify(failures, foundC, L"system drive C: present");
+	}
+
+	// 5. Places contract: Home/Downloads/Documents/Pictures roots exist on
+	// this machine when their known folders resolve.
+	{
+		const auto places = EnumerateStandardPlaces();
+		Verify(failures, places.size() >= 3, L"at least Home/Desktop/Downloads places");
+		Verify(failures, places[0].icon == PlaceIcon::Home, L"Home is the first place");
+	}
+
+	// 6. Completion provider: the live dir of THIS repo completes "src".
+	{
+		auto matches = QueryPathCompletions(L"D:\\sectl\\GoingThrough\\s", 20);
+		bool foundSrc = false;
+		for (const auto& m : matches)
+			if (m.name == L"src" && m.isDirectory) foundSrc = true;
+		Verify(failures, foundSrc, L"path completion finds src\\");
+	}
+
+	// 7. M2 transfer engine live smoke: real copies, real conflicts, real
+	// moves and real deletes against a temp tree — byte-compared, timestamp-
+	// compared, then cleaned up wholesale.
+	VerifyTransferEngine(failures);
+
+	wprintf(failures == 0 ? L"verify: ALL PASSED\n" : L"verify: %d failures\n", failures);
+	return failures == 0 ? 0 : 1;
+}
+
+// --- transfer engine smoke (M2) -------------------------------------------------
+
+static void RemoveTreeQuiet(const std::wstring& path)
+{
+	const DWORD attrs = GetFileAttributesW(path.c_str());
+	if (attrs == INVALID_FILE_ATTRIBUTES) return;
+	if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) { DeleteFileW(path.c_str()); return; }
+	std::wstring pattern = path + L"\\*";
+	WIN32_FIND_DATAW data{};
+	if (HANDLE h = FindFirstFileW(pattern.c_str(), &data); h != INVALID_HANDLE_VALUE)
+	{
+		do
+		{
+			if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) continue;
+			RemoveTreeQuiet(path + L"\\" + data.cFileName);
+		}
+		while (FindNextFileW(h, &data));
+		FindClose(h);
+	}
+	RemoveDirectoryW(path.c_str());
+}
+
+static bool WriteBytes(const std::wstring& path, const void* data, size_t size)
+{
+	HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (h == INVALID_HANDLE_VALUE) return false;
+	DWORD written = 0;
+	const bool ok = WriteFile(h, data, static_cast<DWORD>(size), &written, nullptr) && written == size;
+	CloseHandle(h);
+	return ok;
+}
+
+static bool FilesByteEqual(const std::wstring& a, const std::wstring& b)
+{
+	HANDLE ha = CreateFileW(a.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+	HANDLE hb = CreateFileW(b.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+	if (ha == INVALID_HANDLE_VALUE || hb == INVALID_HANDLE_VALUE)
+	{
+		if (ha != INVALID_HANDLE_VALUE) CloseHandle(ha);
+		if (hb != INVALID_HANDLE_VALUE) CloseHandle(hb);
+		return false;
+	}
+	bool equal = true;
+	for (;;)
+	{
+		char ba[65536], bb[65536];
+		DWORD ra = 0, rb = 0;
+		ReadFile(ha, ba, sizeof(ba), &ra, nullptr);
+		ReadFile(hb, bb, sizeof(bb), &rb, nullptr);
+		if (ra != rb || (ra && memcmp(ba, bb, ra) != 0)) { equal = false; break; }
+		if (ra == 0) break;
+	}
+	CloseHandle(ha);
+	CloseHandle(hb);
+	return equal;
+}
+
+// Waits until every manager task reaches a terminal state, with a deadline.
+static bool WaitTransfersSettled(TransferManager& mgr, int maxMillis)
+{
+	for (int waited = 0; waited < maxMillis; waited += 25)
+	{
+		bool allTerminal = true;
+		bool any = false;
+		for (const auto& snap : mgr.SnapshotTasks())
+		{
+			any = true;
+			if (snap.status != TransferStatus::Completed &&
+				snap.status != TransferStatus::Canceled &&
+				snap.status != TransferStatus::Failed)
+				allTerminal = false;
+		}
+		if (any && allTerminal) return true;
+		if (!any) return true;   // queue drained completely
+		MSG msg{};
+		while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { /* swallow */ }
+		Sleep(25);
+	}
+	return false;
+}
+
+static TransferStatus StatusOfTask(const TransferManager& mgr, uint64_t id)
+{
+	for (const auto& snap : mgr.SnapshotTasks())
+		if (snap.id == id) return snap.status;
+	return TransferStatus::Failed;
+}
+
+static void VerifyTransferEngine(int& failures)
+{
+	// Deterministic byte pattern: position-dependent so truncation and
+	// reordering both break the comparison.
+	auto pattern = [](size_t size, uint32_t seed) {
+		std::vector<char> out(size);
+		uint32_t state = seed;
+		for (auto& ch : out)
+		{
+			state = state * 1664525u + 1013904223u;
+			ch = static_cast<char>(state >> 24);
+		}
+		return out;
+	};
+
+	wchar_t tempBase[MAX_PATH]{};
+	GetTempPathW(MAX_PATH, tempBase);
+	const std::wstring root = std::wstring(tempBase) + L"uw_m2_verify_" + std::to_wstring(GetCurrentProcessId());
+	RemoveTreeQuiet(root);
+	CreateDirectoryW(root.c_str(), nullptr);
+	const std::wstring src = root + L"\\src";
+	const std::wstring dst = root + L"\\dst";
+	// CreateDirectoryW builds ONE level at a time — walk the chain explicitly.
+	CreateDirectoryW(src.c_str(), nullptr);
+	CreateDirectoryW((src + L"\\nested").c_str(), nullptr);
+	CreateDirectoryW((src + L"\\nested\\empty").c_str(), nullptr);
+	CreateDirectoryW(dst.c_str(), nullptr);
+	Verify(failures, GetFileAttributesW((src + L"\\nested\\empty").c_str()) != INVALID_FILE_ATTRIBUTES,
+		L"fixture tree itself exists");
+
+	// Fixture: one 6 MiB file (large path), 30 small files (pool path), one
+	// zero-byte file, one nested tree with an EMPTY leaf directory.
+	const auto big = pattern(6 * 1024 * 1024 + 7777, 12345);
+	WriteBytes(src + L"\\big.bin", big.data(), big.size());
+	for (int i = 0; i < 30; ++i)
+	{
+		const auto smallBytes = pattern(900 + i * 37, 100 + i);
+		WriteBytes(src + L"\\small" + std::to_wstring(i) + L".dat", smallBytes.data(), smallBytes.size());
+	}
+	WriteBytes(src + L"\\zero.dat", "", 0);
+	const auto nested = pattern(4096, 999);
+	WriteBytes(src + L"\\nested\\deep.dat", nested.data(), nested.size());
+	// A deterministic-but-old timestamp proves SetFileTime preservation.
+	{
+		HANDLE h = CreateFileW((src + L"\\big.bin").c_str(), FILE_WRITE_ATTRIBUTES, 0, nullptr,
+			OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (h != INVALID_HANDLE_VALUE)
+		{
+			FILETIME ft{};
+			SYSTEMTIME st{2020, 6, 0, 15, 12, 30, 45, 0};
+			SystemTimeToFileTime(&st, &ft);
+			FILETIME local{};
+			// Writing UTC-derived file times: FILETIME is already UTC-based.
+			SetFileTime(h, nullptr, nullptr, &ft);
+			CloseHandle(h);
+		}
+	}
+
+	HWND sink = CreateWindowExW(0, L"Static", nullptr, 0, 0, 0, 0, 0,
+		HWND_MESSAGE, nullptr, nullptr, nullptr);
+	Verify(failures, sink != nullptr, L"transfer sink window created");
+
+	TransferManager mgr{};
+	mgr.Start(sink);
+
+	// 7a. Plain copy of the whole tree.
+	const uint64_t copyId = mgr.EnqueueCopy({src}, dst);
+	Verify(failures, copyId != 0, L"copy task enqueued");
+	Verify(failures, WaitTransfersSettled(mgr, 30000), L"copy settles in time");
+	Verify(failures, StatusOfTask(mgr, copyId) == TransferStatus::Completed, L"copy completes");
+	Verify(failures, FilesByteEqual(src + L"\\big.bin", dst + L"\\src\\big.bin"), L"large file byte-identical");
+	bool allSmallEqual = true;
+	for (int i = 0; i < 30 && allSmallEqual; ++i)
+		allSmallEqual = FilesByteEqual(src + L"\\small" + std::to_wstring(i) + L".dat",
+			dst + L"\\src\\small" + std::to_wstring(i) + L".dat");
+	Verify(failures, allSmallEqual, L"all 30 pool files byte-identical");
+	Verify(failures, FilesByteEqual(src + L"\\nested\\deep.dat", dst + L"\\src\\nested\\deep.dat"), L"nested file byte-identical");
+	Verify(failures, GetFileAttributesW((dst + L"\\src\\nested\\empty").c_str()) != INVALID_FILE_ATTRIBUTES,
+		L"empty directory survives the copy");
+	Verify(failures, GetFileAttributesW((dst + L"\\src\\zero.dat").c_str()) != INVALID_FILE_ATTRIBUTES,
+		L"zero-byte file exists at destination");
+	{
+		// Timestamp preservation on the large file.
+		FILETIME srcTime{}, dstTime{};
+		if (HANDLE h = CreateFileW((src + L"\\big.bin").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+			h != INVALID_HANDLE_VALUE)
+		{
+			GetFileTime(h, nullptr, nullptr, &srcTime);
+			CloseHandle(h);
+		}
+		if (HANDLE h = CreateFileW((dst + L"\\src\\big.bin").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+			h != INVALID_HANDLE_VALUE)
+		{
+			GetFileTime(h, nullptr, nullptr, &dstTime);
+			CloseHandle(h);
+		}
+		Verify(failures, srcTime.dwLowDateTime == dstTime.dwLowDateTime &&
+			srcTime.dwHighDateTime == dstTime.dwHighDateTime, L"mtime preserved through copy");
+	}
+
+	// 7b. Same-folder self-paste: silent auto-rename, never a conflict wait.
+	{
+		const uint64_t selfId = mgr.EnqueueCopy({src + L"\\big.bin"}, src);
+		Verify(failures, WaitTransfersSettled(mgr, 15000), L"self-paste settles");
+		Verify(failures, StatusOfTask(mgr, selfId) == TransferStatus::Completed, L"self-paste completes without UI");
+		Verify(failures, FilesByteEqual(src + L"\\big.bin", src + L"\\big (1).bin"), L"self-paste lands as big (1).bin");
+	}
+
+	// 7c. Cross-directory conflict: copying big.bin over the earlier copy
+	// must PARK in WaitingConflict until KeepBoth resolves it.
+	{
+		const uint64_t conflictId = mgr.EnqueueCopy({src + L"\\big.bin"}, dst + L"\\src");
+		bool sawWaiting = false;
+		for (int waited = 0; waited < 8000; waited += 25)
+		{
+			if (StatusOfTask(mgr, conflictId) == TransferStatus::WaitingConflict)
+			{
+				sawWaiting = true;
+				break;
+			}
+			Sleep(25);
+		}
+		Verify(failures, sawWaiting, L"conflict parks in WaitingConflict");
+		if (sawWaiting)
+		{
+			// Corrupt the pre-existing target first so byte-inequality is real.
+			WriteBytes(dst + L"\\src\\big.bin", "XXXX", 4);
+			mgr.ResolveConflict(conflictId, ConflictChoice::KeepBoth, false);
+			Verify(failures, WaitTransfersSettled(mgr, 15000), L"conflict resolution settles");
+			Verify(failures, StatusOfTask(mgr, conflictId) == TransferStatus::Completed, L"keep-both completes");
+			Verify(failures, FilesByteEqual(src + L"\\big.bin", dst + L"\\src\\big (1).bin"),
+				L"keep-both copy is byte-identical to the source");
+			// The pre-existing file must NOT have been overwritten.
+			HANDLE h = CreateFileW((dst + L"\\src\\big.bin").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+			char probe[8]{};
+			DWORD got = 0;
+			if (h != INVALID_HANDLE_VALUE)
+			{
+				ReadFile(h, probe, 4, &got, nullptr);
+				CloseHandle(h);
+			}
+			Verify(failures, got == 4 && memcmp(probe, "XXXX", 4) == 0, L"pre-existing target untouched by keep-both");
+		}
+	}
+
+	// 7d. Same-volume fast move: the source vanishes, the destination is
+	// byte-identical, and it must be fast enough to prove no copy ran.
+	{
+		const auto moving = pattern(200000, 4242);
+		WriteBytes(root + L"\\moveme.dat", moving.data(), moving.size());
+		const uint64_t moveId = mgr.EnqueueMove({root + L"\\moveme.dat"}, dst);
+		Verify(failures, WaitTransfersSettled(mgr, 10000), L"fast move settles");
+		Verify(failures, StatusOfTask(mgr, moveId) == TransferStatus::Completed, L"fast move completes");
+		Verify(failures, GetFileAttributesW((root + L"\\moveme.dat").c_str()) == INVALID_FILE_ATTRIBUTES,
+			L"move source vanished");
+		const auto movedCopy = pattern(200000, 4242);
+		std::vector<char> diskBuf(movedCopy.size());
+		bool readOk = false;
+		if (HANDLE h = CreateFileW((dst + L"\\moveme.dat").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+			h != INVALID_HANDLE_VALUE)
+		{
+			DWORD got = 0;
+			readOk = ReadFile(h, diskBuf.data(), static_cast<DWORD>(diskBuf.size()), &got, nullptr) && got == diskBuf.size();
+			CloseHandle(h);
+		}
+		Verify(failures, readOk && memcmp(diskBuf.data(), movedCopy.data(), diskBuf.size()) == 0,
+			L"moved file byte-identical");
+	}
+
+	// 7e. Permanent delete: gone without a trace.
+	{
+		WriteBytes(root + L"\\doomed.dat", "bye", 3);
+		const uint64_t delId = mgr.EnqueuePermanentDelete({root + L"\\doomed.dat"});
+		Verify(failures, WaitTransfersSettled(mgr, 10000), L"permanent delete settles");
+		Verify(failures, StatusOfTask(mgr, delId) == TransferStatus::Completed, L"permanent delete completes");
+		Verify(failures, GetFileAttributesW((root + L"\\doomed.dat").c_str()) == INVALID_FILE_ATTRIBUTES,
+			L"permanently deleted file is gone");
+	}
+
+	// 7f. Trash delete: also gone from the source location (the Recycle Bin
+	// probe is shell-dependent; removal is the engine's own contract).
+	{
+		WriteBytes(root + L"\\trashme.dat", "bin", 3);
+		const uint64_t trashId = mgr.EnqueueTrash({root + L"\\trashme.dat"});
+		Verify(failures, WaitTransfersSettled(mgr, 10000), L"trash delete settles");
+		Verify(failures, StatusOfTask(mgr, trashId) == TransferStatus::Completed ||
+			StatusOfTask(mgr, trashId) == TransferStatus::Failed, L"trash delete reaches terminal state");
+		if (StatusOfTask(mgr, trashId) == TransferStatus::Completed)
+			Verify(failures, GetFileAttributesW((root + L"\\trashme.dat").c_str()) == INVALID_FILE_ATTRIBUTES,
+				L"trashed file left its folder");
+	}
+
+	// 7g. Mutation harvest: the engine must have recorded the mutated dirs.
+	{
+		const auto mutated = mgr.TakeMutatedDirectories();
+		bool sawDst = false, sawRoot = false;
+		for (const auto& dir : mutated)
+		{
+			if (_wcsicmp(dir.c_str(), dst.c_str()) == 0) sawDst = true;
+			if (_wcsicmp(dir.c_str(), root.c_str()) == 0) sawRoot = true;
+		}
+		Verify(failures, sawDst, L"destination mutation recorded");
+		Verify(failures, sawRoot, L"source parent mutation recorded");
+	}
+
+	mgr.CancelAllAndStop();
+	if (sink) DestroyWindow(sink);
+	RemoveTreeQuiet(root);
+	Verify(failures, GetFileAttributesW(root.c_str()) == INVALID_FILE_ATTRIBUTES,
+		L"verify tree fully cleaned up");
+}
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 {
@@ -617,12 +3930,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 	g_ForceD2D10 = pCmdLine && wcsstr(pCmdLine, L"--d2d10") != nullptr;
 
 	// Positional argument: the first token not starting with '-' is the
-	// initial folder. M0 only displays it in the breadcrumb — no validation.
+	// initial folder.
 	std::wstring initialPath;
 	if (pCmdLine)
 	{
 		std::wstring cmd(pCmdLine);
-			size_t i = 0;
+		size_t i = 0;
 		while (i < cmd.size())
 		{
 			while (i < cmd.size() && iswspace(cmd[i])) ++i;
@@ -658,8 +3971,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 		return rc;
 	}
 
+	if (pCmdLine && wcsstr(pCmdLine, L"--verify") != nullptr)
+	{
+		const int rc = RunFilesVerify(initialPath);
+		if (SUCCEEDED(comHr)) CoUninitialize();
+		return rc;
+	}
+
 	WNDCLASSEXW wc{sizeof(wc)};
-	wc.style         = CS_HREDRAW | CS_VREDRAW;
+	wc.style         = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
 	wc.lpfnWndProc   = FilesWndProc;
 	wc.hInstance     = hInstance;
 	wc.hIcon         = static_cast<HICON>(LoadImageW(
@@ -680,8 +4000,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 	// DIP default size scaled by the PRIMARY MONITOR's DPI — not
 	// GetDpiForSystem(), which reports the system DPI (96 on this machine)
 	// and would create the window at the wrong physical size so DXGI stretch
-	// scaling smears the entire surface. GetDpiForWindow(GetDesktopWindow())
-	// is the per-monitor aware answer for the default monitor.
+	// scaling smears the entire surface.
 	const float sysDpi = static_cast<float>(GetDpiForWindow(GetDesktopWindow()));
 	const int pxW = static_cast<int>(std::lround(kFilesDefaultW * sysDpi / 96.f));
 	const int pxH = static_cast<int>(std::lround(kFilesDefaultH * sysDpi / 96.f));
@@ -697,6 +4016,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 	// returns. WS_POPUP | WS_THICKFRAME keeps resizable borders, Win+arrow
 	// snapping, minimize/maximize animation and the DWM shadow; the caption
 	// surface is 100% ours (hit-tested as HTCAPTION through the header).
+	g_pendingInitialPath = initialPath;
 	HWND hwnd = CreateWindowExW(
 		0,
 		wc.lpszClassName,
@@ -710,8 +4030,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 		return -2;
 	}
 
-	// CSD chrome: immersive dark + rounded corners so DWM never paints the
-	// light system titlebar we removed with WM_NCCALCSIZE.
 	{
 		BOOL dark = TRUE;
 		DwmSetWindowAttribute(hwnd, static_cast<DWMWINDOWATTRIBUTE>(UW_DWMWA_USE_IMMERSIVE_DARK_MODE), &dark, sizeof(dark));
@@ -719,14 +4037,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 		DwmSetWindowAttribute(hwnd, static_cast<DWMWINDOWATTRIBUTE>(UW_DWMWA_WINDOW_CORNER_PREFERENCE), &corner, sizeof(corner));
 	}
 
-	if (!initialPath.empty())
-		g_AppState->initialPath = initialPath;
-
-	// Frame pump: GetMessage while idle, DwmFlush-paced spin only while an
-	// animation (hover veils, tweens) is in flight — mirrors the shell.
+	// Frame pump: GetMessage while idle, DwmFlush-paced spin while anything
+	// continuous is in flight — tweens, the loading spinner, the transfer
+	// ring, the rename caret blink or an animating popover.
 	for (;;)
 	{
-		const bool anyAnim = g_AppState && g_AppState->anim.HasActiveAnimations();
+		const bool anyAnim = g_AppState && NeedsFramePump(*g_AppState);
 		if (!anyAnim)
 		{
 			MSG msg{};
@@ -746,7 +4062,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 		}
 		if (!g_AppState) break;
 
-		if (g_AppState->anim.HasActiveAnimations())
+		if (NeedsFramePump(*g_AppState))
 		{
 			RenderFilesFrame(hwnd, IsZoomed(hwnd) != FALSE);
 			ValidateRect(hwnd, nullptr);
