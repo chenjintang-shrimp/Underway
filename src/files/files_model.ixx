@@ -309,6 +309,70 @@ export inline std::wstring ParentDirectoryPath(std::wstring_view path)
 	return p.substr(0, cut);
 }
 
+// Whitespace-tokenised filter match: every token must be a case-insensitive
+// substring of `name` (multi-keyword AND). An empty query always matches.
+export inline bool MatchesFilterTokensCI(std::wstring_view name, std::wstring_view filterQuery)
+{
+	auto containsCI = [](std::wstring_view haystack, std::wstring_view needle) {
+		if (needle.size() > haystack.size()) return false;
+		for (size_t i = 0; i + needle.size() <= haystack.size(); ++i)
+		{
+			bool match = true;
+			for (size_t j = 0; j < needle.size(); ++j)
+				if (std::towlower(haystack[i + j]) != std::towlower(needle[j])) { match = false; break; }
+			if (match) return true;
+		}
+		return false;
+	};
+	size_t pos = 0;
+	bool sawToken = false;
+	while (pos < filterQuery.size())
+	{
+		while (pos < filterQuery.size() && std::iswspace(filterQuery[pos])) ++pos;
+		size_t end = pos;
+		while (end < filterQuery.size() && !std::iswspace(filterQuery[end])) ++end;
+		if (end <= pos) break;
+		sawToken = true;
+		if (!containsCI(name, filterQuery.substr(pos, end - pos))) return false;
+		pos = end;
+	}
+	(void)sawToken;  // no tokens at all = empty query = universal match
+	return true;
+}
+
+// Parent directory of `itemFullPath` expressed relative to `rootDir`
+// (case-insensitive prefix comparison, trailing separators stripped first).
+// A direct child of the root yields an empty string; deeper nesting yields
+// e.g. L"src\\files". Empty when the item does not live under the root.
+export inline std::wstring RelativeSubpathDisplay(std::wstring_view rootDir, std::wstring_view itemFullPath)
+{
+	std::wstring root = TrimTrailingSeparators(rootDir);
+	std::wstring full = TrimTrailingSeparators(itemFullPath);
+	if (root.empty() || full.empty()) return {};
+
+	const size_t sep = full.find_last_of(L'\\');
+	if (sep == std::wstring_view::npos) return {};
+	std::wstring parent = full.substr(0, sep);
+
+	auto equalsCI = [](std::wstring_view a, std::wstring_view b) {
+		if (a.size() != b.size()) return false;
+		for (size_t i = 0; i < a.size(); ++i)
+			if (std::towlower(a[i]) != std::towlower(b[i])) return false;
+		return true;
+	};
+	auto startsWithCI = [](std::wstring_view text, std::wstring_view prefix) {
+		if (prefix.size() > text.size()) return false;
+		for (size_t i = 0; i < prefix.size(); ++i)
+			if (std::towlower(text[i]) != std::towlower(prefix[i])) return false;
+		return true;
+	};
+
+	if (equalsCI(parent, root)) return {};  // direct child: nothing to annotate
+	if (!startsWithCI(parent, root)) return {};
+	if (parent.size() <= root.size() || parent[root.size()] != L'\\') return {};
+	return parent.substr(root.size() + 1);
+}
+
 // Tab titles carry ONLY the leaf name (or the drive root itself) — never the
 // parent chain (design doc §2.5).
 export inline std::wstring TabTitleForPath(std::wstring_view path)
@@ -340,6 +404,15 @@ export struct TabState
 	int          selectionAnchor{-1};  // fixed end of a shift-range selection
 	bool         loading{false};
 	std::wstring errorText;
+
+	// M3: per-tab type-to-filter & scoped recursive search.
+	std::wstring           filterText;
+	bool                   searchActive{false};
+	std::wstring           searchQuery;
+	std::wstring           searchRoot;     // currentPath snapshot when search began
+	uint64_t               searchGen{0};   // generation paired with DirectorySearchWorker
+	bool                   searching{false};
+	std::vector<FileEntry> searchResults;
 };
 
 export struct TabManager
@@ -450,8 +523,97 @@ export struct TabManager
 		return true;
 	}
 
-	// The compact 32 DIP strip appears only with 2+ tabs (design doc §3).
+		// The compact 32 DIP strip appears only with 2+ tabs (design doc §3).
 	bool ShouldShowTabBar() const { return tabs.size() > 1; }
+};
+
+// --- dual-pane workspace (M3) ---------------------------------------------------
+//
+// Two independent TabManagers (left/right) with a globally unique tab id
+// sequence across both — the DirectoryLoader/DirectorySearchWorker parking
+// slots key on tabId, so a collision would cross-wire results. In
+// single-pane mode only panes[0] exists and every accessor resolves to it.
+export struct PaneWorkspace
+{
+	TabManager panes[2];
+	bool       splitEnabled{false};
+	int        activePane{0};
+	float      splitRatio{0.5f};
+	int        nextTabId{1};   // globally unique across panes
+
+	TabManager&       ActiveTabs()       { return panes[splitEnabled ? activePane : 0]; }
+	const TabManager& ActiveTabs() const { return panes[splitEnabled ? activePane : 0]; }
+	TabState*         ActiveTab()        { return ActiveTabs().Active(); }
+	const TabState*   ActiveTab() const  { return ActiveTabs().Active(); }
+
+	// Opens a tab in `pane`, re-writing its id from the GLOBAL sequence so
+	// no two tabs across the panes ever share an id. TabManager::nextId is
+	// not used under PaneWorkspace.
+	int NewTabIn(int pane, std::wstring path = {})
+	{
+		const int index = panes[pane].NewTab(std::move(path));
+		panes[pane].tabs.back().id = nextTabId++;
+		return index;
+	}
+
+	// First call splits: the right pane clones the left's current location
+	// (empty string when there is nothing to clone) — true means the caller
+	// must kick off a load for that fresh right-pane tab. Second call
+	// collapses back: the ACTIVE pane's tabs survive in panes[0], the other
+	// pane's are discarded.
+	bool ToggleSplit()
+	{
+		if (!splitEnabled)
+		{
+			splitEnabled = true;
+			activePane   = (std::clamp)(activePane, 0, 1);
+			if (panes[1].tabs.empty())
+			{
+				std::wstring clonePath;
+				if (TabState* cur = panes[0].Active())
+					clonePath = cur->currentPath;
+				NewTabIn(1, clonePath);
+				return true;   // fresh tab needs its initial load
+			}
+			return false;
+		}
+		const int keep = (std::clamp)(activePane, 0, 1);
+		if (keep == 1)
+			panes[0] = std::move(panes[1]);
+		panes[1] = TabManager{};
+		panes[1].nextId = nextTabId;
+		splitEnabled = false;
+		activePane   = 0;
+		return false;
+	}
+
+	void FocusPane(int pane)
+	{
+		if (splitEnabled && pane >= 0 && pane <= 1) activePane = pane;
+	}
+	void SwapFocus()
+	{
+		if (splitEnabled) activePane = 1 - activePane;
+	}
+
+	// Closes one tab. Returns true only when the WHOLE window should close
+	// (single-pane mode closing its last tab). In split mode an emptied pane
+	// collapses the split and merges the surviving pane into panes[0].
+	bool CloseTabIn(int pane, int index)
+	{
+		const bool empty = panes[pane].CloseTab(index);
+		if (!empty) return false;
+		if (!splitEnabled) return true;   // last tab of the only pane: close window
+
+		const int survivor = 1 - pane;
+		if (survivor == 1)
+			panes[0] = std::move(panes[1]);
+		panes[1] = TabManager{};
+		panes[1].nextId = nextTabId;
+		splitEnabled = false;
+		activePane   = 0;
+		return false;
+	}
 };
 
 // --- bookmarks -----------------------------------------------------------------
@@ -821,6 +983,8 @@ export enum FilesMenuId : int
 	kFilesNewFolder,
 	kFilesMoveTrash,
 	kFilesDeletePermanent,
+	// M3: reveal a search hit in its own folder (appended — existing values never move).
+	kFilesRevealInFolder,
 };
 
 export enum class FilesMenuTarget
@@ -847,11 +1011,16 @@ export struct FilesMenuItem
 // bulk-action menu: the user already said what they mean by selecting.
 export inline std::vector<FilesMenuItem> BuildFilesContextMenuItems(
 	FilesMenuTarget target, bool isBookmarked, bool showHidden,
-	bool hasClipboardFiles = false, int selectedCount = 0)
+	bool hasClipboardFiles = false, int selectedCount = 0,
+	bool inSearchResult = false)
 {
 	std::vector<FilesMenuItem> items;
 	auto sep = [&] { items.push_back({0, {}, true}); };
 	const bool multi = selectedCount >= 2 &&
+		(target == FilesMenuTarget::FolderRow || target == FilesMenuTarget::FileRow);
+	// M3: a single-target menu opened on a recursive-search hit offers to
+	// leave the search view and land on the hit inside its real folder.
+	const bool reveal = inSearchResult && !multi &&
 		(target == FilesMenuTarget::FolderRow || target == FilesMenuTarget::FileRow);
 	switch (target)
 	{
@@ -870,6 +1039,8 @@ export inline std::vector<FilesMenuItem> BuildFilesContextMenuItems(
 			if (target == FilesMenuTarget::FolderRow)
 			{
 				items.push_back({kFilesOpen, L"Open"});
+				if (reveal)
+					items.push_back({kFilesRevealInFolder, L"Open Containing Folder"});
 				items.push_back({kFilesOpenNewTab, L"Open in New Tab"});
 				items.push_back({kFilesOpenTerminal, L"Open in Terminal"});
 				sep();
@@ -890,6 +1061,8 @@ export inline std::vector<FilesMenuItem> BuildFilesContextMenuItems(
 			else
 			{
 				items.push_back({kFilesOpen, L"Open"});
+				if (reveal)
+					items.push_back({kFilesRevealInFolder, L"Open Containing Folder"});
 				items.push_back({kFilesOpenTerminal, L"Open in Terminal"});
 				sep();
 				items.push_back({kFilesCut, L"Cut"});

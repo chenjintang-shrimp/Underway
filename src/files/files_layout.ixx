@@ -31,6 +31,34 @@ export constexpr float kFilesRowsInsetX   = 8.f;    // rows float 8 DIP off the 
 export constexpr float kFilesRowInnerPad  = 14.f;   // icon/text padding inside a row
 export constexpr float kFilesRowNameX     = 46.f;   // name text x inside a row (icon + gap)
 
+// M3 efficiency overlays & dual-pane metrics.
+export constexpr float kFilesPaneHeaderH     = 28.f;
+export constexpr float kFilesSplitterHitW    = 6.f;   // hit width; the visual is still a 1px hairline
+export constexpr float kFilesFilterPillH     = 34.f;
+export constexpr float kFilesFilterPillMinW  = 218.f;
+export constexpr float kFilesFilterPillMaxW  = 320.f;
+export constexpr float kFilesMinSplitRatio   = 0.25f;
+export constexpr float kFilesMaxSplitRatio   = 0.75f;
+
+// One pane's content geometry inside the main body: pane header (split mode
+// only), tab strip, column header and the virtual list viewport.
+export struct PaneLayout
+{
+	Rect  bounds;          // the pane's full region inside mainBody
+	Rect  paneHeader;      // 28 DIP path strip in split mode; zero rect in single-pane
+	bool  showTabBar{false};
+	Rect  tabBar;
+	Rect  columnHeader;
+	Rect  colName;
+	Rect  colSize;
+	Rect  colModified;     // collapses to zero width below 360 DIP pane width
+	bool  showModifiedCol{true};
+	bool  showColHeader{true};   // the whole header row hides below 240 DIP pane width
+	Rect  listViewport;
+	Rect  scrollbarTrack;
+	float contentTop{0.f};
+};
+
 // Internal geometry constants (not exported — the struct carries the results).
 namespace files_geom
 {
@@ -114,6 +142,14 @@ export struct FilesShellLayout
 	Rect listViewport;    // rows clip region (below the column header)
 	Rect scrollbarTrack;  // slim strip inside the viewport's right edge
 	float contentTop{0.f};// header bottom + tab bar — where content starts
+
+	// M3 dual panes (paneCount == 1: panes[0] covers all of mainBody without
+	// a pane header). The top-level M1 fields above always mirror panes[0]
+	// bit-exactly so single-pane consumers never drift.
+	int        paneCount{1};
+	PaneLayout panes[2];
+	bool       splitEnabled{false};
+	Rect       splitterRect;   // split-mode center seam hit rect (kFilesSplitterHitW wide)
 };
 
 // Compute every rectangle of the CSD shell for a window of `w`x`h` DIP.
@@ -121,8 +157,14 @@ export struct FilesShellLayout
 // height); the 22px visual circle is their Center(22,22) at render time.
 // `showTabBar` inserts the compact 32 DIP tab strip under the header and
 // shifts the column header + list viewport down accordingly.
+// M3: `splitEnabled` divides mainBody into two panes at `splitRatio`
+// (clamped to [kFilesMinSplitRatio, kFilesMaxSplitRatio]); each pane then
+// carries its own 28 DIP pane header, tab strip and columns. Single-pane
+// output is bit-exact with the pre-split layout.
 export inline FilesShellLayout ComputeFilesShellLayout(float w, float h, bool sidebarVisible,
-	bool showTabBar = false, bool showTransferBtn = false)
+	bool showTabBar = false, bool showTransferBtn = false,
+	bool splitEnabled = false, float splitRatio = 0.5f,
+	bool showRightTabBar = false)
 {
 	using namespace files_geom;
 	FilesShellLayout L{};
@@ -187,25 +229,87 @@ export inline FilesShellLayout ComputeFilesShellLayout(float w, float h, bool si
 	const float rightClusterX = L.showTransferBtn ? L.transferBtn.x : L.splitBtn.x;
 	L.breadcrumbBar = {crumbX, kCrumbY, (std::max)(0.f, rightClusterX - kControlGap - crumbX), kCrumbH};
 
-	// --- M1 content column: tab bar → column header → virtual list ---
-	const float tabH = showTabBar ? kFilesTabBarH : 0.f;
-	L.contentTop = kFilesHeaderH + tabH;
-	L.tabBar     = {mainX, kFilesHeaderH, mainW, tabH};
-	L.columnHeader = {mainX, L.contentTop, mainW, kFilesColHeaderH};
-	const float listY = L.contentTop + kFilesColHeaderH;
-	L.listViewport   = {mainX, listY, mainW, (std::max)(0.f, h - listY)};
-	L.scrollbarTrack = {w - kFilesScrollbarW, listY, kFilesScrollbarW, (std::max)(0.f, h - listY)};
+	// --- content column: tab bar → column header → virtual list ---
+	// One pane-local geometry pass; in single-pane mode `bounds` IS the full
+	// mainBody and the pane header collapses away, so the result reproduces
+	// the original M1/M2 rectangles bit-exactly.
+	auto computePane = [&](Rect bounds, bool paneTabBar, bool withPaneHeader) -> PaneLayout {
+		PaneLayout P{};
+		P.bounds     = bounds;
+		P.showTabBar = paneTabBar;
+		if (withPaneHeader)
+			P.paneHeader = {bounds.x, bounds.y, bounds.w, kFilesPaneHeaderH};
+		const float stripY = withPaneHeader ? P.paneHeader.Bottom() : bounds.y;
 
-	// Column text extents (click regions for sorting AND text anchors). Rows
-	// float 8 DIP off the edges with a slim scrollbar strip at the far right;
-	// the numeric columns right-align inside kFilesRowInnerPad of the row's
-	// right edge so header labels and row values share one right margin.
-	const float rowsRight = w - kFilesRowsInsetX - kFilesScrollbarW;
-	L.colModified = {rowsRight - kFilesRowInnerPad - kFilesModColW, L.contentTop, kFilesModColW, kFilesColHeaderH};
-	L.colSize     = {L.colModified.x - 12.f - kFilesSizeColW, L.contentTop, kFilesSizeColW, kFilesColHeaderH};
-	const float colNameX = mainX + kFilesRowsInsetX + kFilesRowNameX;
-	L.colName = {colNameX, L.contentTop, (std::max)(0.f, L.colSize.x - 12.f - colNameX), kFilesColHeaderH};
+		const float tabH = paneTabBar ? kFilesTabBarH : 0.f;
+		P.contentTop = stripY + tabH;
+		P.tabBar     = {bounds.x, stripY, bounds.w, tabH};
+		P.columnHeader = {bounds.x, P.contentTop, bounds.w, kFilesColHeaderH};
+		const float listY = P.contentTop + kFilesColHeaderH;
+		P.listViewport   = {bounds.x, listY, bounds.w, (std::max)(0.f, bounds.Bottom() - listY)};
+		P.scrollbarTrack = {bounds.Right() - kFilesScrollbarW, listY,
+			kFilesScrollbarW, (std::max)(0.f, bounds.Bottom() - listY)};
+
+		// Column text extents (click regions for sorting AND text anchors).
+		// Rows float 8 DIP off the edges with a slim scrollbar strip at the
+		// far right; numeric columns right-align inside kFilesRowInnerPad of
+		// the row's right edge so header labels and row values share one
+		// right margin. Narrow panes (< 360 DIP) fold the Modified column.
+		P.showModifiedCol = bounds.w >= 360.f;
+		// Compactness tiers (§1.1): full columns → Modified folds at 360 →
+		// the entire header row folds at 240 so narrow panes never render a
+		// clipped, illegible strip of labels.
+		P.showColHeader   = bounds.w >= 240.f;
+		const float rowsRight = bounds.Right() - kFilesRowsInsetX - kFilesScrollbarW;
+		const float modW      = P.showModifiedCol ? kFilesModColW : 0.f;
+		P.colModified = {rowsRight - kFilesRowInnerPad - modW, P.contentTop, modW, kFilesColHeaderH};
+		P.colSize     = {P.colModified.x - 12.f - kFilesSizeColW, P.contentTop, kFilesSizeColW, kFilesColHeaderH};
+		const float colNameX = bounds.x + kFilesRowsInsetX + kFilesRowNameX;
+		P.colName = {colNameX, P.contentTop, (std::max)(0.f, P.colSize.x - 12.f - colNameX), kFilesColHeaderH};
+		return P;
+	};
+
+	L.splitEnabled = splitEnabled;
+	if (!splitEnabled)
+	{
+		L.paneCount = 1;
+		L.panes[0]  = computePane(L.mainBody, showTabBar, false);
+		L.panes[1]  = {};
+	}
+	else
+	{
+		L.paneCount = 2;
+		const float ratio = (std::clamp)(splitRatio, kFilesMinSplitRatio, kFilesMaxSplitRatio);
+		const float leftW = L.mainBody.w * ratio;
+		Rect leftBounds  = {L.mainBody.x, L.mainBody.y, leftW, L.mainBody.h};
+		Rect rightBounds = {L.mainBody.x + leftW, L.mainBody.y,
+			(std::max)(0.f, L.mainBody.w - leftW), L.mainBody.h};
+		L.panes[0] = computePane(leftBounds, showTabBar, true);
+		L.panes[1] = computePane(rightBounds, showRightTabBar, true);
+		const float seamX = L.mainBody.x + leftW;
+		L.splitterRect = {seamX - kFilesSplitterHitW * 0.5f, L.mainBody.y,
+			kFilesSplitterHitW, L.mainBody.h};
+	}
+
+	// The top-level M1 fields keep mirroring pane 0 bit-exactly: every
+	// pre-split consumer reads exactly the values it always did.
+	const PaneLayout& P0 = L.panes[0];
+	L.tabBar         = P0.tabBar;
+	L.columnHeader   = P0.columnHeader;
+	L.colName        = P0.colName;
+	L.colSize        = P0.colSize;
+	L.colModified    = P0.colModified;
+	L.listViewport   = P0.listViewport;
+	L.scrollbarTrack = P0.scrollbarTrack;
+	L.contentTop     = P0.contentTop;
+	L.showTabBar     = P0.showTabBar;
 	return L;
+}
+
+// Center-seam hit test for the split divider; false in single-pane mode.
+export inline bool HitTestSplitDivider(const FilesShellLayout& L, float x, float y)
+{
+	return L.splitEnabled && L.paneCount == 2 && L.splitterRect.Contains(x, y);
 }
 
 // Which header chrome button (if any) owns the point, in window-local DIP.
@@ -397,14 +501,106 @@ export inline Rect ComputeTransferPopoverRect(Rect transferBtn, float windowW, f
 
 // Bottom-right multi-selection summary pill: a 28 DIP capsule hugging the
 // list viewport's inner corner with a 14 DIP breathing margin on both sides.
-export inline Rect ComputeMultiSelectPillRect(Rect listViewport, float contentW)
+// `bottomLift` shifts the whole pill upward (the M3 filter pill raises it
+// by kFilesFilterPillH + 8 DIP so the two capsules never overlap).
+export inline Rect ComputeMultiSelectPillRect(Rect listViewport, float contentW, float bottomLift = 0.f)
 {
 	constexpr float kPillH  = 28.f;
 	constexpr float kPadX   = 12.f;
 	constexpr float kMargin = 14.f;
 	const float w = contentW + 2.f * kPadX;
 	return {listViewport.Right() - kMargin - w,
-		listViewport.Bottom() - kMargin - kPillH, w, kPillH};
+		listViewport.Bottom() - kMargin - bottomLift - kPillH, w, kPillH};
+}
+
+// Type-to-filter capsule anchored on the list viewport's bottom-right corner
+// (14 DIP margin on both axes). Width hugs the text within [min, max], never
+// exceeding the viewport's own width minus the margins.
+export inline Rect ComputeFilterPillRect(Rect listViewport, float textWidth)
+{
+	constexpr float kMargin = 14.f;
+	const float hiW = (std::max)(kFilesFilterPillMinW, listViewport.w - kMargin * 2.f);
+	const float w   = (std::clamp)(textWidth + 72.f,
+		kFilesFilterPillMinW, (std::min)(kFilesFilterPillMaxW, hiW));
+	return {listViewport.Right() - kMargin - w,
+		listViewport.Bottom() - kMargin - kFilesFilterPillH, w, kFilesFilterPillH};
+}
+
+// Quick Look floating card geometry (docs/underway-files-spec.svg FLOAT 3).
+export struct QuickLookLayout
+{
+	Rect card;      // centred floating card
+	Rect header;    // title + subtitle region (top-left)
+	Rect openBtn;   // open-externally round button hit rect
+	Rect closeBtn;  // close round button hit rect
+	Rect stage;     // preview stage
+	Rect prevBtn;   // previous-item round button hit rect
+	Rect nextBtn;   // next-item round button hit rect
+};
+
+export inline QuickLookLayout ComputeQuickLookLayout(float windowW, float windowH)
+{
+	QuickLookLayout ql{};
+	const float cardW = (std::clamp)(windowW * 0.72f, 440.f, 760.f);
+	const float cardH = (std::clamp)(windowH * 0.74f, 340.f, 560.f);
+	ql.card = {(windowW - cardW) * 0.5f, (windowH - cardH) * 0.5f, cardW, cardH};
+
+	ql.header = {ql.card.x + 20.f, ql.card.y + 14.f, (std::max)(0.f, ql.card.w - 120.f), 40.f};
+
+	// Hit rects: 24x24 squares centred on the spec circles (radius 12).
+	// Close centre = (card.Right() - 24, card.y + 28); open 30 DIP left of it.
+	ql.closeBtn = {ql.card.Right() - 24.f - 12.f, ql.card.y + 28.f - 12.f, 24.f, 24.f};
+	ql.openBtn  = {ql.card.Right() - 54.f - 12.f, ql.card.y + 28.f - 12.f, 24.f, 24.f};
+
+	ql.stage = {ql.card.x + 20.f, ql.card.y + 62.f,
+		(std::max)(0.f, ql.card.w - 40.f), (std::max)(0.f, ql.card.h - 90.f)};
+
+	// Prev/next: radius-13 circles centred 20 DIP inside the stage edges,
+	// vertically centred on the stage; hit rects are the 26x26 bounding boxes.
+	const float midY = ql.stage.CenterY();
+	ql.prevBtn = {ql.stage.x + 20.f - 13.f, midY - 13.f, 26.f, 26.f};
+	ql.nextBtn = {ql.stage.Right() - 20.f - 13.f, midY - 13.f, 26.f, 26.f};
+	return ql;
+}
+
+// The × clear button's hit rect on the filter pill: the spec circle
+// (radius 9 centred 17 DIP inside the pill's right edge) expanded by
+// 4 DIP in every direction. Pure geometry — shared with the painter.
+export inline Rect ComputeFilterPillClearRect(Rect pill)
+{
+	const float cx = pill.Right() - 17.f;
+	const float cy = pill.y + pill.h * 0.5f;
+	return {cx - 13.f, cy - 13.f, 26.f, 26.f};
+}
+
+// Quick Look hit priority: corner buttons first, chevrons next, then the
+// stage, then anywhere else inside the card, and finally the dimmed
+// backdrop (which dismisses the overlay).
+export enum class QuickLookHit { None, Backdrop, OpenBtn, CloseBtn, PrevBtn, NextBtn, Stage, Card };
+
+export inline QuickLookHit HitTestQuickLook(const QuickLookLayout& ql, float x, float y)
+{
+	if (ql.closeBtn.Contains(x, y)) return QuickLookHit::CloseBtn;
+	if (ql.openBtn.Contains(x, y))  return QuickLookHit::OpenBtn;
+	if (ql.prevBtn.Contains(x, y))  return QuickLookHit::PrevBtn;
+	if (ql.nextBtn.Contains(x, y))  return QuickLookHit::NextBtn;
+	if (ql.stage.Contains(x, y))    return QuickLookHit::Stage;
+	if (ql.card.Contains(x, y))     return QuickLookHit::Card;
+	return QuickLookHit::Backdrop;
+}
+
+// Aspect-preserving contain-fit of a srcW x srcH image inside `stage`.
+// Zero-sized sources return a zero-area rect centred on the stage (the
+// division is guarded, never UB).
+export inline Rect ComputeAspectFitRect(Rect stage, float srcW, float srcH, float pad = 0.f)
+{
+	const Rect inner = stage.Inset(pad);
+	if (srcW <= 0.f || srcH <= 0.f)
+		return {inner.CenterX(), inner.CenterY(), 0.f, 0.f};
+	const float scale = (std::min)(inner.w / srcW, inner.h / srcH);
+	const float w = srcW * scale;
+	const float h = srcH * scale;
+	return {inner.x + (inner.w - w) * 0.5f, inner.y + (inner.h - h) * 0.5f, w, h};
 }
 
 // Centred confirmation card (the scrim itself is the renderer's business;
