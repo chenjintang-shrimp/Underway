@@ -2037,6 +2037,220 @@ void TestFilesMenuAndLayoutM2()
 	}
 }
 
+// --- M3: dual-pane workspace, filter/Quick Look geometry, search helpers -----
+void TestFilesM3Workspace()
+{
+	// 1. Split layout: the panes partition mainBody exactly, the seam is a
+	// 6 DIP hit strip centred on the shared edge, and both panes carry the
+	// 28 DIP pane header plus their own tab strip.
+	{
+		const auto one = ComputeFilesShellLayout(1080.f, 680.f, true, true, false, false, 0.5f, false);
+		CHECK(one.paneCount == 1);
+		CHECK(!one.splitEnabled);
+		CHECK(one.panes[0].bounds == one.mainBody);
+		CHECK_NEAR(one.panes[0].paneHeader.h, 0.f, 1e-4f);
+		CHECK_NEAR(one.splitterRect.w, 0.f, 1e-4f);
+		// The single-pane mirrors keep reproducing pane 0 bit-exactly.
+		CHECK(one.tabBar == one.panes[0].tabBar);
+		CHECK(one.listViewport == one.panes[0].listViewport);
+
+		const auto two = ComputeFilesShellLayout(1080.f, 680.f, true, true, false, true, 0.5f, true);
+		CHECK(two.paneCount == 2);
+		CHECK(two.splitEnabled);
+		const PaneLayout& lp = two.panes[0];
+		const PaneLayout& rp = two.panes[1];
+		CHECK_NEAR(lp.bounds.w + rp.bounds.w, two.mainBody.w, 1e-3f);
+		CHECK_NEAR(lp.bounds.Right(), rp.bounds.x, 1e-3f);
+		CHECK_NEAR(lp.paneHeader.h, kFilesPaneHeaderH, 1e-4f);
+		CHECK_NEAR(rp.paneHeader.h, kFilesPaneHeaderH, 1e-4f);
+		CHECK_NEAR(lp.tabBar.y, lp.bounds.y + kFilesPaneHeaderH, 1e-4f);
+		CHECK_NEAR(two.splitterRect.w, kFilesSplitterHitW, 1e-4f);
+		CHECK_NEAR(two.splitterRect.CenterX(), lp.bounds.Right(), 1e-3f);
+		CHECK(HitTestSplitDivider(two, two.splitterRect.CenterX(), two.splitterRect.CenterY()));
+		CHECK(!HitTestSplitDivider(one, two.splitterRect.CenterX(), two.splitterRect.CenterY()));
+		// Each pane draws its own column header strip; the single-pane
+		// mirror contract is pane 0, not the right pane.
+		CHECK(two.columnHeader == lp.columnHeader);
+	}
+
+	// 2. Split ratio clamping: extreme ratios fold into [0.25, 0.75].
+	{
+		const auto tiny = ComputeFilesShellLayout(1080.f, 680.f, true, true, false, true, 0.01f, true);
+		CHECK_NEAR(tiny.panes[0].bounds.w, tiny.mainBody.w * kFilesMinSplitRatio, 1e-2f);
+		const auto huge = ComputeFilesShellLayout(1080.f, 680.f, true, true, false, true, 0.99f, true);
+		CHECK_NEAR(huge.panes[0].bounds.w, huge.mainBody.w * kFilesMaxSplitRatio, 1e-2f);
+	}
+
+	// 3. Compactness tiers: narrow panes fold Modified, then the header row.
+	{
+		const auto narrow = ComputeFilesShellLayout(900.f, 680.f, true, true, false, true, 0.5f, true);
+		// At half of the content area a pane is well under 360 DIP.
+		CHECK(narrow.panes[0].bounds.w < 360.f);
+		CHECK(!narrow.panes[0].showModifiedCol);
+		CHECK_NEAR(narrow.panes[0].colModified.w, 0.f, 1e-4f);
+		const auto wide = ComputeFilesShellLayout(1080.f, 680.f, true, true, false, false, 0.5f, false);
+		CHECK(wide.panes[0].showModifiedCol);
+		CHECK(wide.panes[0].colModified.w > 0.f);
+	}
+
+	// 4. Quick Look card geometry: 1080x680 clamps to the 760-wide cap and
+	// centres exactly; the hit priority walks buttons → stage → card →
+	// backdrop.
+	{
+		const QuickLookLayout ql = ComputeQuickLookLayout(1080.f, 680.f);
+		CHECK_NEAR(ql.card.w, 760.f, 1e-4f);
+		CHECK_NEAR(ql.card.h, 680.f * 0.74f, 1e-3f);
+		CHECK_NEAR(ql.card.CenterX(), 540.f, 1e-3f);
+		CHECK_NEAR(ql.card.CenterY(), 340.f, 1e-3f);
+		CHECK(HitTestQuickLook(ql, ql.closeBtn.CenterX(), ql.closeBtn.CenterY()) == QuickLookHit::CloseBtn);
+		CHECK(HitTestQuickLook(ql, ql.openBtn.CenterX(), ql.openBtn.CenterY()) == QuickLookHit::OpenBtn);
+		CHECK(HitTestQuickLook(ql, ql.nextBtn.CenterX(), ql.nextBtn.CenterY()) == QuickLookHit::NextBtn);
+		CHECK(HitTestQuickLook(ql, ql.prevBtn.CenterX(), ql.prevBtn.CenterY()) == QuickLookHit::PrevBtn);
+		// The chevrons sit inside the stage but must win over it.
+		CHECK(ql.stage.Contains(ql.prevBtn.CenterX(), ql.prevBtn.CenterY()));
+		CHECK(HitTestQuickLook(ql, ql.stage.CenterX(), ql.stage.CenterY()) == QuickLookHit::Stage);
+		// The header band is inside the card but outside the stage.
+		CHECK(HitTestQuickLook(ql, ql.header.CenterX(), ql.header.CenterY()) == QuickLookHit::Card);
+		CHECK(HitTestQuickLook(ql, 4.f, 4.f) == QuickLookHit::Backdrop);
+	}
+
+	// 5. Aspect-fit: contain mode centres the smaller dimension exactly.
+	{
+		const Rect stage{100.f, 100.f, 400.f, 300.f};
+		const Rect wide = ComputeAspectFitRect(stage, 800.f, 300.f);
+		CHECK_NEAR(wide.w, 400.f, 1e-3f);
+		CHECK_NEAR(wide.h, 150.f, 1e-3f);
+		CHECK_NEAR(wide.CenterX(), stage.CenterX(), 1e-3f);
+		CHECK_NEAR(wide.CenterY(), stage.CenterY(), 1e-3f);
+		const Rect exact = ComputeAspectFitRect(stage, 800.f, 600.f);
+		CHECK(exact == stage);
+		const Rect zero = ComputeAspectFitRect(stage, 0.f, 0.f);
+		CHECK_NEAR(zero.w, 0.f, 1e-4f);
+		CHECK_NEAR(zero.CenterX(), stage.CenterX(), 1e-3f);
+		// Width-constrained source: padding alone decides the fit width.
+		const Rect padded = ComputeAspectFitRect(stage, 400.f, 200.f, 10.f);
+		CHECK_NEAR(padded.w, 380.f, 1e-3f);
+		CHECK_NEAR(padded.h, 190.f, 1e-3f);
+	}
+
+	// 6. Filter pill clear rect: 26x26 hugging the pill's right edge.
+	{
+		const Rect pill{500.f, 600.f, 180.f, 28.f};
+		const Rect clr = ComputeFilterPillClearRect(pill);
+		CHECK_NEAR(clr.w, 26.f, 1e-4f);
+		CHECK_NEAR(clr.CenterX(), pill.Right() - 17.f, 1e-4f);
+		CHECK_NEAR(clr.CenterY(), pill.y + pill.h * 0.5f, 1e-4f);
+	}
+}
+
+// --- M3: filter tokens, relative subpaths, menu escape hatch ------------------
+void TestFilesM3Model()
+{
+	// 1. Whitespace-tokenised AND filter: every token must hit the name.
+	CHECK(MatchesFilterTokensCI(L"shell_log.ixx", L"shell"));
+	CHECK(MatchesFilterTokensCI(L"shell_log.ixx", L"LOG.IXX"));
+	CHECK(MatchesFilterTokensCI(L"shell_log.ixx", L"shell ixx"));
+	CHECK(!MatchesFilterTokensCI(L"shell_log.ixx", L"shell png"));
+	CHECK(MatchesFilterTokensCI(L"anything", L""));
+	CHECK(MatchesFilterTokensCI(L"anything", L"   "));
+	CHECK(MatchesFilterTokensCI(L"", L""));
+	CHECK(!MatchesFilterTokensCI(L"", L"x"));
+
+	// 2. Relative subpaths: direct children annotate nothing, deeper hits
+	// carry the folder chain below the search root, case-insensitively.
+	CHECK(RelativeSubpathDisplay(L"D:\\root", L"D:\\root\\a.txt").empty());
+	CHECK(RelativeSubpathDisplay(L"D:\\root", L"D:\\root\\sub\\a.txt") == L"sub");
+	CHECK(RelativeSubpathDisplay(L"D:\\root", L"D:\\root\\sub\\deep\\a.txt") == L"sub\\deep");
+	CHECK(RelativeSubpathDisplay(L"d:\\ROOT\\", L"D:\\root\\sub\\a.txt") == L"sub");
+	CHECK(RelativeSubpathDisplay(L"D:\\root", L"E:\\other\\a.txt").empty());
+	CHECK(RelativeSubpathDisplay(L"D:\\root", L"D:\\rootother\\a.txt").empty());
+
+	// 3. Parent paths: roots and UNC share roots have no navigable parent.
+	CHECK(ParentDirectoryPath(L"D:\\root\\file.txt") == L"D:\\root");
+	CHECK(ParentDirectoryPath(L"D:\\root") == L"D:\\");
+	CHECK(ParentDirectoryPath(L"D:\\").empty());
+	CHECK(ParentDirectoryPath(L"\\\\server\\share").empty());
+	CHECK(ParentDirectoryPath(L"\\\\server\\share\\dir") == L"\\\\server\\share");
+
+	// 4. PaneWorkspace: first toggle clones the active location into the
+	// right pane, collapse keeps the ACTIVE pane, tab ids never repeat.
+	{
+		PaneWorkspace ws{};
+		ws.NewTabIn(0, L"D:\\src");
+		CHECK(!ws.splitEnabled);
+		const bool fresh = ws.ToggleSplit();
+		CHECK(fresh);
+		CHECK(ws.splitEnabled);
+		CHECK(ws.panes[1].Active() != nullptr);
+		CHECK(ws.panes[1].Active()->currentPath == L"D:\\src");
+		// Ids are globally unique across panes.
+		CHECK(ws.panes[0].Active()->id != ws.panes[1].Active()->id);
+		ws.NewTabIn(0, L"D:\\other");
+		CHECK(ws.panes[0].Active()->id != ws.panes[1].Active()->id);
+
+		// Focus swapping is split-mode only.
+		ws.FocusPane(1);
+		CHECK(ws.activePane == 1);
+		ws.SwapFocus();
+		CHECK(ws.activePane == 0);
+		ws.SwapFocus();
+		CHECK(ws.activePane == 1);
+
+		// Collapse keeps the ACTIVE pane (pane 1 here) in panes[0].
+		const bool second = ws.ToggleSplit();
+		CHECK(!second);
+		CHECK(!ws.splitEnabled);
+		CHECK(ws.activePane == 0);
+		CHECK(ws.panes[0].Active() != nullptr);
+		CHECK(ws.panes[0].Active()->currentPath == L"D:\\src");   // pane 1's clone survived
+		CHECK(ws.panes[1].tabs.empty());
+
+		// CloseTabIn: an emptied pane collapses the split; the LAST tab of
+		// a single-pane window asks the caller to close the window.
+		PaneWorkspace ws2{};
+		ws2.NewTabIn(0, L"D:\\a");
+		CHECK(ws2.CloseTabIn(0, 0));   // true = close the window
+		PaneWorkspace ws3{};
+		ws3.NewTabIn(0, L"D:\\a");
+		ws3.ToggleSplit();
+		ws3.NewTabIn(0, L"D:\\b");
+		ws3.activePane = 0;
+		// Emptying pane 0 collapses the split and pane 1 takes over. Closing
+		// exactly pane 0's OWN tabs never asks the window to die — the
+		// survivor's clone rides into panes[0] during the merge.
+		const size_t ownTabs = ws3.panes[0].tabs.size();
+		CHECK(ownTabs == 2);
+		for (size_t n = 0; n < ownTabs; ++n)
+			CHECK(!ws3.CloseTabIn(0, static_cast<int>(ws3.panes[0].tabs.size()) - 1));
+		CHECK(!ws3.splitEnabled);
+		CHECK(ws3.ActiveTab() != nullptr);
+		CHECK(ws3.ActiveTab()->currentPath == L"D:\\a");   // pane 1's clone of the seed
+	}
+
+	// 5. The search-result menu earns "Open Containing Folder" only inside
+	// search mode — and never on a multi-selection bulk menu.
+	{
+		const auto searchMenu = BuildFilesContextMenuItems(FilesMenuTarget::FileRow,
+			false, false, false, 1, true);
+		bool hasReveal = false;
+		for (const auto& it : searchMenu)
+			if (it.id == kFilesRevealInFolder) hasReveal = true;
+		CHECK(hasReveal);
+		const auto normalMenu = BuildFilesContextMenuItems(FilesMenuTarget::FileRow,
+			false, false, false, 1, false);
+		hasReveal = false;
+		for (const auto& it : normalMenu)
+			if (it.id == kFilesRevealInFolder) hasReveal = true;
+		CHECK(!hasReveal);
+		const auto bulkMenu = BuildFilesContextMenuItems(FilesMenuTarget::FileRow,
+			false, false, false, 3, true);
+		hasReveal = false;
+		for (const auto& it : bulkMenu)
+			if (it.id == kFilesRevealInFolder) hasReveal = true;
+		CHECK(!hasReveal);
+	}
+}
+
 int main()
 {
 	TestRect();
@@ -2064,6 +2278,8 @@ int main()
 	TestFilesTransferModel();
 	TestFilesMultiSelection();
 	TestFilesMenuAndLayoutM2();
+	TestFilesM3Workspace();
+	TestFilesM3Model();
 
 	std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
 	if (g_failures == 0)
