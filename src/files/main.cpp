@@ -4151,7 +4151,9 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 		// still describes the row under the overlay.
 		if (!g_AppState) return 0;
 		auto& s = *g_AppState;
-		const uint64_t gen = static_cast<uint64_t>(wParam);
+		// The worker posts the generation in LPARAM (wParam is zero) —
+		// reading the wrong one fences out every single result.
+		const uint64_t gen = static_cast<uint64_t>(lParam);
 		if (!s.quickLook.active || gen != s.quickLook.generation) return 0;
 		PreviewData data;
 		if (!s.previewLoader.TakeCompleted(gen, data)) return 0;
