@@ -35,6 +35,16 @@ import shell.osd;
 import shell.popup_menu;
 import shell.window_mgr;
 import shell.alt_tab;
+import shell.tray_wire;
+import shell.tray_host;
+import shell.tray_overflow;
+import shell.ime_model;
+import shell.ime_service;
+import shell.ime_osd;
+
+// Push-driven IME state updates: ImeService posts this to the shell host
+// window whenever the TSF/InputSwitch snapshot actually changed.
+static constexpr UINT WM_APP_IME_CHANGED = WM_APP + 23;
 
 struct AppState
 {
@@ -52,6 +62,12 @@ struct AppState
 	OsdWindow              osd;
 	WindowManager          windowMgr;
 	AltTabWindow           altTab;
+	TrayHost               trayHost;
+	TrayOverflowWindow     trayOverflow;
+	ImeService             imeService;
+	PopupMenuWindow        imeMenu;
+	TooltipWindow          panelTooltip;
+	ImeSwitcherOsdWindow   imeOsd;
 	HANDLE                 hBackEvent = nullptr;
 	HANDLE                 hSuspendEvent      = nullptr;
 	HANDLE                 hResumedEvent      = nullptr;
@@ -68,6 +84,25 @@ struct AppState
 
 static AppState* g_AppState   = nullptr;
 static bool      g_ForceD2D10 = false;
+
+// GNOME 48 input-source dropdown anchored on the panel's IME capsule.
+// Returns false when nothing could be shown (no sources AND no mode toggle
+// is still rendered as the disabled placeholder row, so this practically
+// means "the window itself refused").
+static bool ShowImeDropdown()
+{
+	if (!g_AppState) return false;
+	const ImeSnapshot snap = g_AppState->imeService.Snapshot();
+	std::vector<PopupMenuItem> items = BuildImeDropdownMenuItems(snap);
+	const RECT pill = g_AppState->panel.ImePillScreenRectPx();
+	const int cx = (pill.left + pill.right) / 2;
+	// Anchored at the pill's bottom edge: the flip logic inside
+	// ComputePopupMenuWindowRect drops the card just below the 32 DIP bar.
+	g_AppState->imeMenu.Show(std::move(items), cx, pill.bottom);
+	const bool open = g_AppState->imeMenu.IsVisible();
+	g_AppState->panel.SetImeMenuOpen(open);
+	return open;
+}
 
 static void InitCatalog(AppCatalog& catalog)
 {
@@ -189,8 +224,21 @@ static void TriggerSuspend(HWND hwnd)
 	// chord on the default desktop without a collision window.
 	if (g_AppState->altTab.IsActive())
 		g_AppState->altTab.Cancel();
+	if (g_AppState->imeOsd.IsActive())
+		g_AppState->imeOsd.Cancel();
+	if (g_AppState->imeMenu.IsVisible())
+		g_AppState->imeMenu.Hide();
+	if (g_AppState->trayOverflow.IsVisible())
+	{
+		g_AppState->trayOverflow.Hide();
+		g_AppState->panel.SetTrayOverflowOpen(false);
+	}
 	if (g_AppState->spotlight.IsVisible())
 		g_AppState->spotlight.Hide(false);
+	// A suspended session must never resume with a phantom switcher session
+	// behind it: the Win modifier bookkeeping lives in the keyboard hook.
+	g_AppState->desktopShell.ForceResetImeSwitchHookState();
+	g_AppState->desktopShell.ForceResetAltTabHookState();
 	UnregisterSuspendHotKey(hwnd);
 	SetEvent(g_AppState->hSuspendEvent);
 }
@@ -326,6 +374,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 		g_AppState->panel.OnWindowsChanged(
 			g_AppState->desktopShell.RunningWindows(), g_AppState->quickSettings.IsVisible());
 		g_AppState->systemStatus.PollImeNow(g_AppState->desktopShell.LastNonShellForeground());
+		// Tray icons may belong to apps that just opened or closed windows;
+		// the IME snapshot tracks whichever non-shell window owns the focus.
+		if (g_AppState->trayHost.IsActive())
+			g_AppState->trayHost.PruneDeadIcons();
+		if (g_AppState->imeService.IsRunning())
+			g_AppState->imeService.RefreshForForeground(g_AppState->desktopShell.LastNonShellForeground());
 		if (g_AppState->pinBottom && !GetForegroundWindow() && !g_AppState->spotlight.IsVisible())
 			SetForegroundWindow(hwnd);
 		InvalidateRect(hwnd, nullptr, FALSE);
@@ -429,7 +483,76 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 				if (g_AppState->pinBottom && !GetForegroundWindow() && !g_AppState->spotlight.IsVisible())
 					SetForegroundWindow(hwnd);
 				g_AppState->systemStatus.PollTick(g_AppState->desktopShell.LastNonShellForeground());
+				if (g_AppState->trayHost.IsActive())
+					g_AppState->trayHost.PruneDeadIcons();
+				if (g_AppState->imeService.IsRunning())
+					g_AppState->imeService.RefreshForForeground(g_AppState->desktopShell.LastNonShellForeground());
 			}
+			return 0;
+
+		case WM_APP_IME_CHANGED:
+			if (g_AppState)
+			{
+				// Merge the precise TSF snapshot into the aggregate status
+				// capsule; CommitImeState itself re-posts the panel/QS repaint
+				// only when something actually changed.
+				const ImeSnapshot ime = g_AppState->imeService.Snapshot();
+				ImeIndicatorState state = ImeIndicatorState::Unknown;
+				if (ime.activeIndex >= 0 && ime.activeIndex < static_cast<int>(ime.sources.size()))
+				{
+					const LANGID lid = ime.sources[static_cast<size_t>(ime.activeIndex)].langId;
+					if (PRIMARYLANGID(lid) == LANG_CHINESE)
+						state = ime.isNativeMode ? ImeIndicatorState::Chinese : ImeIndicatorState::English;
+					else if (PRIMARYLANGID(lid) == LANG_ENGLISH)
+						state = ImeIndicatorState::English;
+				}
+				g_AppState->systemStatus.CommitImeState(state, ime.shortLabel,
+					ime.activeDisplayName, ime.hasImeModeToggle);
+				const SystemStatusSnapshot snap = g_AppState->systemStatus.Snapshot();
+				g_AppState->panel.OnStatusChanged(snap);
+				g_AppState->quickSettings.OnStatusChanged(snap);
+				if (g_AppState->imeMenu.IsVisible())
+				{
+					// Live-rebuild the open dropdown so the radio follows
+					// reality even when the source switched underneath it.
+					std::vector<PopupMenuItem> items = BuildImeDropdownMenuItems(ime);
+					const RECT pill = g_AppState->panel.ImePillScreenRectPx();
+					g_AppState->imeMenu.Show(std::move(items), (pill.left + pill.right) / 2, pill.bottom);
+				}
+			}
+			return 0;
+
+		case WM_APP_IME_SWITCH_STEP:
+			LogShellDiagnostic(L"imeswitch dispatch: step received");
+			if (g_AppState)
+			{
+				// The input-source switcher is mutually exclusive with the
+				// other floating chrome, same contract as the Alt+Tab picker.
+				if (g_AppState->spotlight.IsVisible())
+					g_AppState->spotlight.Hide(false);
+				if (g_AppState->quickSettings.IsVisible())
+					g_AppState->quickSettings.Toggle();
+				if (g_AppState->imeMenu.IsVisible())
+					g_AppState->imeMenu.Hide();
+				if (g_AppState->trayOverflow.IsVisible())
+				{
+					g_AppState->trayOverflow.Hide();
+					g_AppState->panel.SetTrayOverflowOpen(false);
+				}
+				g_AppState->imeOsd.Step(g_AppState->imeService.Snapshot().sources,
+					g_AppState->imeService.Snapshot().activeIndex,
+					static_cast<int>(wParam) == -1 ? -1 : +1);
+			}
+			return 0;
+
+		case WM_APP_IME_SWITCH_COMMIT:
+			LogShellDiagnostic(L"imeswitch dispatch: commit received");
+			if (g_AppState) g_AppState->imeOsd.Commit();
+			return 0;
+
+		case WM_APP_IME_SWITCH_CANCEL:
+			LogShellDiagnostic(L"imeswitch dispatch: cancel received");
+			if (g_AppState) g_AppState->imeOsd.Cancel();
 			return 0;
 
 
@@ -540,6 +663,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 			if (g_AppState)
 			{
 				g_AppState->systemStatus.Stop();
+				// Chrome and popovers first, then the background services:
+				// the tray host and the IME service outlive every window that
+				// ever queries them, and both die before the hook controller.
+				g_AppState->imeOsd.Destroy();
+				g_AppState->trayOverflow.Destroy();
+				g_AppState->imeMenu.Destroy();
+				g_AppState->panelTooltip.Destroy();
+				g_AppState->imeService.Stop();
+				g_AppState->trayHost.Destroy();
 				g_AppState->panel.Destroy();
 				g_AppState->quickSettings.Destroy();
 				g_AppState->osd.Destroy();
@@ -583,6 +715,30 @@ static int WriteWicPng(IWICImagingFactory* wicFactory, IWICBitmap* wicBitmap, co
 	if (SUCCEEDED(hr)) hr = frame->Commit();
 	if (SUCCEEDED(hr)) hr = encoder->Commit();
 	return SUCCEEDED(hr) ? 0 : 11;
+}
+
+// Builds a synthetic 16×16 solid-color tray icon snapshot — the fixtures
+// need the real DrawBitmap path verified, so a null-bitmap fallback dot
+// would not be enough evidence.
+static TrayIconSnapshot MakeFixtureTrayIcon(std::uint32_t hwnd32, std::uint32_t uid,
+	std::uint8_t r, std::uint8_t g, std::uint8_t b, const wchar_t* tip)
+{
+	TrayIconSnapshot icon{};
+	icon.key.hwnd32 = hwnd32;
+	icon.key.uid    = uid;
+	icon.tip        = tip;
+	icon.iconWidth  = 16;
+	icon.iconHeight = 16;
+	icon.iconGen    = 1;
+	icon.bgraPixels.resize(16u * 16u * 4u);
+	for (size_t i = 0; i < 16u * 16u; ++i)
+	{
+		icon.bgraPixels[i * 4 + 0] = b;
+		icon.bgraPixels[i * 4 + 1] = g;
+		icon.bgraPixels[i * 4 + 2] = r;
+		icon.bgraPixels[i * 4 + 3] = 0xFF;
+	}
+	return icon;
 }
 
 static int RunSelfTest(bool hoverDash, bool spotlightMode)
@@ -811,6 +967,105 @@ static int RunSelfTest(bool hoverDash, bool spotlightMode)
 							RenderTooltipContents(ui, 120.f, L"Notepad (2)");
 							outName = L"selftest_dash_tip.png";
 						}
+						else if (selftestState == L"tray_panel")
+						{
+							// Top-bar tray fixture: six synthetic icons (four
+							// inline + chevron overflow), the 中 IME capsule,
+							// then the overflow popover floating below-right
+							// with its two collapsed icons — one frame proves
+							// the strip geometry, the bitmap path and the
+							// popover tile grid at once.
+							std::vector<TrayIconSnapshot> icons;
+							icons.push_back(MakeFixtureTrayIcon(0xAA01, 1, 0x4C, 0x9A, 0xFF, L"Alpha Sync"));
+							icons.push_back(MakeFixtureTrayIcon(0xAA02, 1, 0x33, 0xCC, 0x66, L"Beta Net"));
+							icons.push_back(MakeFixtureTrayIcon(0xAA03, 7, 0xFF, 0xA5, 0x2A, L"Gamma Vault"));
+							icons.push_back(MakeFixtureTrayIcon(0xAA04, 1, 0xE5, 0x39, 0x80, L"Delta Notes"));
+							icons.push_back(MakeFixtureTrayIcon(0xAA05, 3, 0x35, 0xB4, 0xFF, L"Epsilon Cloud"));
+							icons.push_back(MakeFixtureTrayIcon(0xAA06, 1, 0xC0, 0xC0, 0xC8, L"Zeta Mixer"));
+
+							const PanelLayout panelLayout = MakePanelLayout(kWf, 32.f, snap, icons.size());
+							auto resolveBitmap = [&state](const TrayIconSnapshot& icon) -> ID2D1Bitmap* {
+								auto bmp = state.d2d.CreateBitmapFromMemory(
+									icon.bgraPixels.data(), icon.iconWidth, icon.iconHeight);
+								if (!bmp) return nullptr;
+								// The fixture frame ends before the bitmaps do:
+								// stash the owning ref in a static so WIC
+								// capture order never fights destruction.
+								static std::vector<Microsoft::WRL::ComPtr<ID2D1Bitmap>> keepAlive;
+								keepAlive.push_back(bmp);
+								return bmp.Get();
+							};
+							RenderPanelContents(ui, panelLayout, snap, false, 0, kWallpaperCount,
+								L"Thu 10:24", icons, true, false, resolveBitmap);
+
+							const size_t inlineCount = (std::min)(panelLayout.tray.inlineCount, icons.size());
+							std::vector<TrayIconSnapshot> over(
+								icons.begin() + static_cast<std::ptrdiff_t>(inlineCount), icons.end());
+							const TrayOverflowLayout overLayout = ComputeTrayOverflowLayout(over.size());
+							auto shift = state.d2d.PushTranslate(
+								kWf - overLayout.card.w - 10.f, 32.f + 6.f);
+							RenderTrayOverflowContents(ui, overLayout, over, resolveBitmap, 1.f);
+							outName = L"selftest_tray_panel.png";
+						}
+						else if (selftestState == L"ime_menu")
+						{
+							// IME capsule dropdown fixture: the pill in its
+							// pressed menuOpen wash, the radio dropdown below
+							// with three sources and the C/E mode toggle row.
+							ImeSnapshot ime{};
+							ime.indicatorState  = ImeIndicatorState::Chinese;
+							ime.shortLabel      = L"中";
+							ime.hasImeModeToggle = true;
+							ime.isNativeMode    = true;
+							ime.activeIndex     = 0;
+							InputSourceItem weasel{};
+							weasel.shortCode    = L"中";
+							weasel.languageName = L"中文 (简体)";
+							weasel.displayName  = L"小狼毫";
+							ime.sources.push_back(weasel);
+							InputSourceItem msPinyin{};
+							msPinyin.shortCode    = L"中";
+							msPinyin.languageName = L"中文 (简体)";
+							msPinyin.displayName  = L"微软拼音";
+							ime.sources.push_back(msPinyin);
+							InputSourceItem us{};
+							us.shortCode    = L"EN";
+							us.languageName = L"English (United States)";
+							us.displayName  = L"US";
+							ime.sources.push_back(us);
+
+							SystemStatusSnapshot menuSnap = snap;
+							menuSnap.imeState      = ImeIndicatorState::Chinese;
+							menuSnap.imeShortLabel = L"中";
+							const PanelLayout panelLayout = MakePanelLayout(kWf, 32.f, menuSnap, 0);
+							RenderPanelContents(ui, panelLayout, menuSnap, false, 0, kWallpaperCount,
+								L"Thu 10:24", {}, false, true, nullptr);
+
+							std::vector<PopupMenuItem> items = BuildImeDropdownMenuItems(ime);
+							const float menuW = 240.f;
+							auto shift = state.d2d.PushTranslate(
+								panelLayout.imePill.CenterX() - menuW * 0.5f, 32.f + 8.f);
+							RenderPopupContents(ui, menuW, items, -1, 0.f, 0.f);
+							outName = L"selftest_ime_menu.png";
+						}
+						else if (selftestState == L"ime_osd")
+						{
+							// Win+Space input-source switcher: three tiles,
+							// the middle one selected — accent ring language.
+							std::vector<InputSourceItem> sources;
+							InputSourceItem a{}; a.shortCode = L"中"; a.displayName = L"小狼毫";
+							InputSourceItem b{}; b.shortCode = L"中"; b.displayName = L"微软拼音";
+							InputSourceItem c{}; c.shortCode = L"EN"; c.displayName = L"US";
+							sources.push_back(a); sources.push_back(b); sources.push_back(c);
+
+							const ImeSwitcherOsdLayout layout = ComputeImeSwitcherOsdLayout(
+								static_cast<int>(sources.size()), 1);
+							auto shift = state.d2d.PushTranslate(
+								(kWf - layout.card.w) * 0.5f,
+								(kHf - layout.card.h) * 0.5f);
+							RenderImeSwitcherOsdContents(ui, layout, sources, 1, 1.f);
+							outName = L"selftest_ime_osd.png";
+						}
 						else if (selftestState == L"alttab")
 						{
 							// GNOME 48 picker fixture: four synthetic windows,
@@ -867,6 +1122,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 	// Keyboard takeover is intrinsic to the isolated desktop (no explorer
 	// owns the chords there) and opt-in everywhere else via --takeover-keys.
 	const bool    takeoverKeys = pinBottom || (pCmdLine && wcsstr(pCmdLine, L"--takeover-keys") != nullptr);
+	// The tray host is opt-in: on the isolated desktop it is the whole point,
+	// on the default desktop it would fight explorer's own tray.
+	const bool    trayHost     = pinBottom || (pCmdLine && wcsstr(pCmdLine, L"--tray-host") != nullptr);
 	g_ForceD2D10            = pCmdLine && wcsstr(pCmdLine, L"--d2d10") != nullptr;
 
 	if (pCmdLine && wcsstr(pCmdLine, L"--selftest-spotlight") != nullptr)
@@ -959,6 +1217,33 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 		LogShellDiagnostic(L"osd creation failed");
 	if (!g_AppState->altTab.Create(hInstance, hwnd, g_AppState->desktopShell, g_ForceD2D10, SystemAnimationsEnabled()))
 		LogShellDiagnostic(L"alt-tab window creation failed");
+
+	// Tray/IME subsystem: the host intercepts Shell_NotifyIcon wire traffic
+	// on this desktop, the overflow popover and the shared panel tooltip are
+	// pure chrome, and the IME service is the push-driven replacement for the
+	// legacy 2s language-bar polling.
+	int panelHeightPx = 32;
+	if (HWND ph = g_AppState->panel.Handle())
+	{
+		RECT prc{};
+		if (GetWindowRect(ph, &prc)) panelHeightPx = prc.bottom - prc.top;
+	}
+	if (!g_AppState->trayHost.Create(hInstance, trayHost, panelHeightPx))
+		LogShellDiagnostic(L"tray host creation failed");
+	if (!g_AppState->trayOverflow.Create(hInstance, g_ForceD2D10))
+		LogShellDiagnostic(L"tray overflow creation failed");
+	if (!g_AppState->imeMenu.Create(hInstance, g_ForceD2D10))
+		LogShellDiagnostic(L"ime menu creation failed");
+	if (!g_AppState->panelTooltip.Create(hInstance, g_ForceD2D10))
+		LogShellDiagnostic(L"panel tooltip creation failed");
+	if (!g_AppState->imeOsd.Create(hInstance, g_ForceD2D10, SystemAnimationsEnabled()))
+		LogShellDiagnostic(L"ime osd creation failed");
+	// The service never fails hard: InputSwitchControl loss degrades to the
+	// TSF+IMM32 backend internally. Starting it freezes the coarse polling
+	// path so the two never fight over the capsule label.
+	g_AppState->imeService.Start(hwnd, WM_APP_IME_CHANGED);
+	g_AppState->systemStatus.SetExternalImeProvider(true);
+	g_AppState->imeService.RefreshForForeground(g_AppState->desktopShell.LastNonShellForeground());
 	g_AppState->windowMgr.SetNotifyChanged([] {
 		if (g_AppState) g_AppState->desktopShell.NotifyWindowsChanged();
 	});
@@ -979,8 +1264,94 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 		g_AppState->panel.SetQuickSettingsOpen(g_AppState->quickSettings.IsVisible());
 	};
 	g_AppState->panel.onImeClicked = [] {
-		if (g_AppState)
+		if (!g_AppState) return;
+		if (g_AppState->imeService.IsRunning())
+			ShowImeDropdown();
+		else
 			g_AppState->systemStatus.ToggleInputMethod(g_AppState->desktopShell.LastNonShellForeground());
+	};
+	g_AppState->panel.onTrayIconMouse = [](const TrayIconKey& key, TrayMouseEvent ev, POINT screenPt) {
+		if (!g_AppState || !g_AppState->trayHost.IsActive()) return;
+		// The host owns the whole gesture contract (foreground grant, the
+		// app's version-dependent callback message, NIN_SELECT translation).
+		g_AppState->trayHost.DispatchMouseEvent(key, ev, screenPt);
+	};
+	g_AppState->panel.onTrayOverflowClicked = [] {
+		if (!g_AppState) return;
+		if (g_AppState->trayOverflow.IsVisible())
+		{
+			g_AppState->trayOverflow.Hide();
+			g_AppState->panel.SetTrayOverflowOpen(false);
+			return;
+		}
+		// Popovers are mutually exclusive on the panel strip.
+		if (g_AppState->imeMenu.IsVisible()) g_AppState->imeMenu.Hide();
+		if (g_AppState->quickSettings.IsVisible()) g_AppState->quickSettings.Toggle();
+		const POINT anchor = g_AppState->panel.TrayOverflowAnchorPx();
+		g_AppState->trayOverflow.Show(anchor.x, g_AppState->trayHost.VisibleIcons(),
+			g_AppState->panel.InlineTrayCount());
+		if (g_AppState->trayOverflow.IsVisible())
+			g_AppState->panel.SetTrayOverflowOpen(true);
+	};
+	g_AppState->panel.onTrayTooltipShow = [](const std::wstring& tip, int centerXpx, int bottomYpx) {
+		if (g_AppState && !tip.empty())
+			g_AppState->panelTooltip.ShowBelow(tip, centerXpx, bottomYpx);
+	};
+	g_AppState->panel.onTrayTooltipHide = [] {
+		if (g_AppState) g_AppState->panelTooltip.Hide();
+	};
+	g_AppState->trayHost.onIconsChanged = [] {
+		if (!g_AppState) return;
+		g_AppState->panel.SetTrayIcons(g_AppState->trayHost.VisibleIcons());
+	};
+	// Shell_NotifyIconGetRect answers with the icon's REAL on-screen slot:
+	// its inline rect when visible, the chevron rect once it has collapsed
+	// into the overflow popover. Without this the app's balloon/tooltips
+	// anchor onto the void explorer's taskbar used to occupy.
+	g_AppState->trayHost.onQueryIconRectPx = [](const TrayIconKey& key, RECT& outPx) -> bool {
+		return g_AppState && g_AppState->panel.QueryTrayIconScreenRectPx(key, outPx);
+	};
+	g_AppState->trayOverflow.onIconMouse = [](const TrayIconKey& key, TrayMouseEvent ev, POINT screenPt) {
+		// Overflow icons share the exact click semantics of their inline twins.
+		if (g_AppState && g_AppState->trayHost.IsActive())
+			g_AppState->trayHost.DispatchMouseEvent(key, ev, screenPt);
+	};
+	g_AppState->trayOverflow.onIconHover = [](const std::wstring& tip, int centerXpx, int bottomYpx) {
+		if (g_AppState && !tip.empty())
+			g_AppState->panelTooltip.ShowBelow(tip, centerXpx, bottomYpx);
+	};
+	g_AppState->trayOverflow.onHoverCleared = [] {
+		if (g_AppState) g_AppState->panelTooltip.Hide();
+	};
+	g_AppState->trayOverflow.onClose = [] {
+		if (g_AppState) g_AppState->panel.SetTrayOverflowOpen(false);
+	};
+	g_AppState->imeMenu.onSelect = [](int id) {
+		if (!g_AppState) return;
+		if (id == kImeMenuToggleMode)
+		{
+			const RECT pill = g_AppState->panel.ImePillScreenRectPx();
+			g_AppState->imeService.ToggleChineseEnglishMode(
+				g_AppState->desktopShell.LastNonShellForeground(), pill);
+		}
+		else if (id >= kImeMenuSourceBase)
+		{
+			g_AppState->imeService.ActivateSource(static_cast<size_t>(id - kImeMenuSourceBase),
+				g_AppState->desktopShell.LastNonShellForeground());
+		}
+	};
+	g_AppState->imeMenu.onClose = [] {
+		if (g_AppState) g_AppState->panel.SetImeMenuOpen(false);
+	};
+	g_AppState->imeOsd.onCommitIndex = [](int index) {
+		if (g_AppState)
+			g_AppState->imeService.ActivateSource(static_cast<size_t>(index),
+				g_AppState->desktopShell.LastNonShellForeground());
+	};
+	g_AppState->imeOsd.onResetHook = [] {
+		// The OSD watchdog committed a session the hook never saw end; drop
+		// the modifier bookkeeping so the next Win tap starts clean.
+		if (g_AppState) g_AppState->desktopShell.ForceResetImeSwitchHookState();
 	};
 	g_AppState->panel.SetWheelCallback([](int detents) {
 		if (g_AppState) g_AppState->systemStatus.AdjustVolumeByWheel(detents);
@@ -997,7 +1368,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 		if (g_AppState) g_AppState->systemStatus.SetBrightnessPercent(pct);
 	};
 	g_AppState->quickSettings.onImeTileClicked = [] {
-		if (g_AppState)
+		if (!g_AppState) return;
+		if (g_AppState->imeService.IsRunning())
+		{
+			// The tile is a shortcut to the same dropdown the IME pill opens;
+			// quick settings itself closes first so the menu never stacks on it.
+			if (g_AppState->quickSettings.IsVisible()) g_AppState->quickSettings.Toggle();
+			ShowImeDropdown();
+		}
+		else
 			g_AppState->systemStatus.ToggleInputMethod(g_AppState->desktopShell.LastNonShellForeground());
 	};
 	g_AppState->quickSettings.onClose = [] {
@@ -1020,6 +1399,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 	g_AppState->desktopShell.RegisterOwnWindow(g_AppState->quickSettings.Handle());
 	g_AppState->desktopShell.RegisterOwnWindow(g_AppState->osd.Handle());
 	g_AppState->desktopShell.RegisterOwnWindow(g_AppState->altTab.Handle());
+	g_AppState->desktopShell.RegisterOwnWindow(g_AppState->trayOverflow.Handle());
+	g_AppState->desktopShell.RegisterOwnWindow(g_AppState->imeMenu.Handle());
+	g_AppState->desktopShell.RegisterOwnWindow(g_AppState->panelTooltip.Handle());
+	g_AppState->desktopShell.RegisterOwnWindow(g_AppState->imeOsd.Handle());
 	g_AppState->desktopShell.SetPanelHookTarget(g_AppState->panel.Handle());
 	g_AppState->desktopShell.SetPanelStatusPillRectPx(g_AppState->panel.StatusPillScreenRectPx());
 	if (pinBottom && !g_AppState->desktopShell.IsShellRegistered())
@@ -1061,7 +1444,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 			|| g_AppState->dash.HasActiveAnimations()
 			|| g_AppState->panel.HasActiveAnimations()
 			|| g_AppState->quickSettings.HasActiveAnimations()
-			|| g_AppState->osd.HasActiveAnimations());
+			|| g_AppState->osd.HasActiveAnimations()
+			|| g_AppState->imeOsd.HasActiveAnimations()
+			|| g_AppState->trayOverflow.HasActiveAnimations());
 
 		if (!anyAnim)
 		{
@@ -1132,11 +1517,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 			g_AppState->quickSettings.RenderAnimatedFrame();
 		if (g_AppState && g_AppState->osd.HasActiveAnimations())
 			g_AppState->osd.RenderAnimatedFrame();
+		if (g_AppState && g_AppState->imeOsd.HasActiveAnimations())
+			g_AppState->imeOsd.RenderAnimatedFrame();
+		if (g_AppState && g_AppState->trayOverflow.HasActiveAnimations())
+			g_AppState->trayOverflow.RenderAnimatedFrame();
 
 		QueryPerformanceCounter(&t1);
 		QueryPerformanceFrequency(&freq);
 		const float frameMs = 1000.f * static_cast<float>(t1.QuadPart - t0.QuadPart) / static_cast<float>(freq.QuadPart);
-		if (frameMs < 2.f && g_AppState && (g_AppState->anim.HasActiveAnimations() || g_AppState->spotlight.HasActiveAnimations() || g_AppState->dash.HasActiveAnimations() || g_AppState->panel.HasActiveAnimations() || g_AppState->quickSettings.HasActiveAnimations() || g_AppState->osd.HasActiveAnimations()))
+		if (frameMs < 2.f && g_AppState && (g_AppState->anim.HasActiveAnimations() || g_AppState->spotlight.HasActiveAnimations() || g_AppState->dash.HasActiveAnimations() || g_AppState->panel.HasActiveAnimations() || g_AppState->quickSettings.HasActiveAnimations() || g_AppState->osd.HasActiveAnimations() || g_AppState->imeOsd.HasActiveAnimations() || g_AppState->trayOverflow.HasActiveAnimations()))
 		{
 			if (FAILED(DwmFlush()))
 				Sleep(14);
