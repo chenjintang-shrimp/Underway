@@ -35,32 +35,34 @@ export inline constexpr UINT WM_APP_SYS_STATUS_CHANGED = WM_APP + 20;
 export inline constexpr UINT WM_APP_OSD_TRIGGER        = WM_APP + 21;
 
 export enum class NetworkKind { Offline, Ethernet, Wifi };
+
 export enum class ImeIndicatorState { Unknown, English, Chinese, Other };
+
 export enum class OsdKind { Volume, Brightness };
 
 export struct SystemStatusSnapshot
 {
 	// power
-	bool  hasBattery{false};
-	bool  charging{false};
-	int   batteryPercent{0};        // 0..100
+	bool hasBattery{false};
+	bool charging{false};
+	int batteryPercent{0}; // 0..100
 	// audio
-	bool  audioAvailable{false};
-	bool  muted{false};
-	float volume{0.f};              // 0..1 master scalar
+	bool audioAvailable{false};
+	bool muted{false};
+	float volume{0.f}; // 0..1 master scalar
 	std::wstring audioDeviceName;
 	// brightness
-	bool  brightnessSupported{false};
-	int   brightnessPercent{0};     // 0..100
+	bool brightnessSupported{false};
+	int brightnessPercent{0}; // 0..100
 	// network
 	NetworkKind networkKind{NetworkKind::Offline};
-	int   wifiSignal{0};            // 0..100 quality
+	int wifiSignal{0}; // 0..100 quality
 	std::wstring networkName;
 	// input method
 	ImeIndicatorState imeState{ImeIndicatorState::Unknown};
 	std::wstring imeShortLabel;
-	std::wstring imeDisplayName;   // active profile label, e.g. "小狼毫" / "English"
-	bool imeHasModeToggle{false};  // active source exposes a Chinese/English mode item
+	std::wstring imeDisplayName; // active profile label, e.g. "小狼毫" / "English"
+	bool imeHasModeToggle{false}; // active source exposes a Chinese/English mode item
 };
 
 // --- pure logic (unit-testable, no Win32 dependencies beyond the types) ----
@@ -109,10 +111,13 @@ export class SystemStatusService
 {
 public:
 	SystemStatusService() = default;
-	SystemStatusService(const SystemStatusService&) = delete;
-	SystemStatusService& operator=(const SystemStatusService&) = delete;
+
+	SystemStatusService(const SystemStatusService &) = delete;
+
+	SystemStatusService &operator=(const SystemStatusService &) = delete;
 
 	bool Start(HWND notifyHwnd);
+
 	void Stop();
 
 	// Thread-safe snapshot copy: assembles the last committed state of every
@@ -122,7 +127,9 @@ public:
 	// --- audio actions (UI thread; executed on the audio worker thread) ----
 	// Gesture OSDs are posted after the worker has applied the change.
 	void AdjustVolumeByWheel(int detents);
+
 	void SetVolumeScalar(float volume01);
+
 	void ToggleMute(bool showOsd = false);
 
 	// Brightness write (debounced inside the worker, 40ms merge window).
@@ -136,12 +143,23 @@ public:
 	// External IME provider handoff (shell.ime_service): when engaged, the
 	// coarse 2s IMM32 poller stops overwriting the push-driven TSF state.
 	// ToggleInputMethod and the poll fallback stay live for the fallback path.
-	void SetExternalImeProvider(bool external) { externalImeProvider_.store(external, std::memory_order_release); }
-	bool HasExternalImeProvider() const { return externalImeProvider_.load(std::memory_order_acquire); }
+	void SetExternalImeProvider(bool external)
+	{
+		externalImeProvider_.store(external, std::memory_order_release);
+	}
+
+	bool HasExternalImeProvider() const
+	{
+		return externalImeProvider_.load(std::memory_order_acquire);
+	}
+
 	// Commits externally-driven IME state (posts the change message on real
 	// deltas only — the IME capsule never flickers from redundant pushes).
-	void CommitImeState(ImeIndicatorState state, std::wstring shortLabel,
-		std::wstring displayName, bool hasModeToggle);
+	void CommitImeState(
+		ImeIndicatorState state,
+		std::wstring      shortLabel,
+		std::wstring      displayName,
+		bool              hasModeToggle);
 
 	// WM_POWERBROADCAST forward: forces an immediate power re-read.
 	void NotifyPowerBroadcast();
@@ -149,33 +167,46 @@ public:
 	// UI-thread poll tick (2s cadence): power every 30s, network every 14s,
 	// IME every tick. Polls post the change message only on real deltas.
 	void PollTick(HWND fgHwnd = nullptr);
+
 	// Immediate IME probe (foreground window changed). Pass nullptr to probe
 	// whatever window currently owns the foreground.
 	void PollImeNow(HWND fgHwnd);
 
 	// --- backend entry points (called by the workers, never by the UI) -----
-	void CommitAudioState(bool available, bool muted, float volume, const std::wstring& deviceName);
+	void CommitAudioState(
+		bool                available,
+		bool                muted,
+		float               volume,
+		const std::wstring &deviceName);
+
 	void CommitBrightnessState(bool supported, int percent, bool osdEvent);
+
 	void PostOsd(OsdKind kind);
-	HWND NotifyHwnd() const { return notifyHwnd_; }
+
+	HWND NotifyHwnd() const
+	{
+		return notifyHwnd_;
+	}
+
 	// Network state re-read + commit, shared by the poll tick and the system
 	// change callbacks (which fire on arbitrary threads).
 	void QueryAndCommitNetwork();
 
 private:
-	HWND     notifyHwnd_{nullptr};
-	mutable std::mutex mtx_;
+	HWND                 notifyHwnd_{nullptr};
+	mutable std::mutex   mtx_;
 	SystemStatusSnapshot snap_;
 
-	SysStatusAudioWorker*      audio_{nullptr};
-	SysStatusBrightnessWorker* brightness_{nullptr};
+	SysStatusAudioWorker *     audio_{nullptr};
+	SysStatusBrightnessWorker *brightness_{nullptr};
 
-	int      pollTickCount_{0};
+	int               pollTickCount_{0};
 	std::atomic<bool> externalImeProvider_{false};
 
 	SystemStatusSnapshot LockedSnapshot() const;
 
 	void PollPower();
+
 	void PollIme(HWND fgHwnd);
 };
 
@@ -192,14 +223,20 @@ constexpr WPARAM kImcSetOpenStatus     = 0x0006;
 
 struct SysStatusAudioWorker
 {
-	SystemStatusService* service{nullptr};
+	SystemStatusService *service{nullptr};
 	HANDLE               stopEvent{nullptr};
 	DWORD                threadId{0};
 
-	std::thread          thread;
+	std::thread thread;
 
-	struct Command { int kind; float value; bool showOsd; };
-	std::mutex cmdMutex;
+	struct Command
+	{
+		int   kind;
+		float value;
+		bool  showOsd;
+	};
+
+	std::mutex           cmdMutex;
 	std::vector<Command> commands;
 
 	std::atomic<bool> rebindRequested{false};
@@ -210,28 +247,78 @@ struct SysStatusAudioWorker
 
 struct SysStatusBrightnessWorker
 {
-	SystemStatusService* service{nullptr};
+	SystemStatusService *service{nullptr};
 	HANDLE               stopEvent{nullptr};
 	HANDLE               writeEvent{nullptr};
 	std::thread          thread;
 	std::atomic<int>     pendingPercent{-1};
-	std::atomic<int> selfWritePercent{-1};
+	std::atomic<int>     selfWritePercent{-1};
 };
 
 // --- GUID literals verified against the 10.0.26100.0 SDK headers -----------
 // (mmdeviceapi.h, endpointvolume.h, wbemcli.h — written as literals because
 // clang modules must never see INITGUID-style extern definitions.)
-constexpr GUID kClsIdMMDeviceEnumerator       = {0xbcde0395, 0xe52f, 0x467c, {0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e}};
-constexpr GUID kIidIMMDeviceEnumerator        = {0xa95664d2, 0x9614, 0x4f35, {0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6}};
-constexpr GUID kIidIMMNotificationClient      = {0x7991eec9, 0x7e89, 0x4d85, {0x83, 0x90, 0x6c, 0x70, 0x3c, 0xec, 0x60, 0xc0}};
-constexpr GUID kIidIAudioEndpointVolume       = {0x5cdf2c82, 0x841e, 0x4546, {0x97, 0x22, 0x0c, 0xf7, 0x40, 0x78, 0x22, 0x9a}};
-constexpr GUID kIidIAudioEndpointVolumeCallback = {0x657804fa, 0xd6ad, 0x4496, {0x8a, 0x60, 0x35, 0x27, 0x52, 0xaf, 0x4f, 0x89}};
-constexpr GUID kAudioWriteContext = {0x669ad3d9, 0x7085, 0x4ddf, {0x82, 0xd4, 0x4f, 0xc2, 0x56, 0x30, 0x0a, 0x71}};
-constexpr GUID kClsIdWbemLocator              = {0x4590f811, 0x1d3a, 0x11d0, {0x89, 0x1f, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24}};
-constexpr GUID kIidIWbemLocator               = {0xdc12a687, 0x737f, 0x11cf, {0x88, 0x4d, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24}};
-constexpr GUID kIidIWbemObjectSink            = {0x7c857801, 0x7381, 0x11cf, {0x88, 0x4d, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24}};
+constexpr GUID kClsIdMMDeviceEnumerator = {
+	0xbcde0395,
+	0xe52f,
+	0x467c,
+	{0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e}
+};
+constexpr GUID kIidIMMDeviceEnumerator = {
+	0xa95664d2,
+	0x9614,
+	0x4f35,
+	{0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6}
+};
+constexpr GUID kIidIMMNotificationClient = {
+	0x7991eec9,
+	0x7e89,
+	0x4d85,
+	{0x83, 0x90, 0x6c, 0x70, 0x3c, 0xec, 0x60, 0xc0}
+};
+constexpr GUID kIidIAudioEndpointVolume = {
+	0x5cdf2c82,
+	0x841e,
+	0x4546,
+	{0x97, 0x22, 0x0c, 0xf7, 0x40, 0x78, 0x22, 0x9a}
+};
+constexpr GUID kIidIAudioEndpointVolumeCallback = {
+	0x657804fa,
+	0xd6ad,
+	0x4496,
+	{0x8a, 0x60, 0x35, 0x27, 0x52, 0xaf, 0x4f, 0x89}
+};
+constexpr GUID kAudioWriteContext = {
+	0x669ad3d9,
+	0x7085,
+	0x4ddf,
+	{0x82, 0xd4, 0x4f, 0xc2, 0x56, 0x30, 0x0a, 0x71}
+};
+constexpr GUID kClsIdWbemLocator = {
+	0x4590f811,
+	0x1d3a,
+	0x11d0,
+	{0x89, 0x1f, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24}
+};
+constexpr GUID kIidIWbemLocator = {
+	0xdc12a687,
+	0x737f,
+	0x11cf,
+	{0x88, 0x4d, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24}
+};
+constexpr GUID kIidIWbemObjectSink = {
+	0x7c857801,
+	0x7381,
+	0x11cf,
+	{0x88, 0x4d, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24}
+};
 // PKEY_Device_FriendlyName (devpkey.h): pid 14 on this fmtid.
-constexpr GUID kFmtidPkeyDeviceFriendlyName   = {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}};
+constexpr GUID kFmtidPkeyDeviceFriendlyName = {
+	0xa45c254e,
+	0xdf1c,
+	0x4efd,
+	{0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}
+};
 
 // --- minimal COM interface declarations (vtable-order faithful) -------------
 // Hand-declared so this module never depends on mmdeviceapi.h/endpointvolume.h
@@ -246,63 +333,130 @@ struct IMMNotificationClient;
 
 struct IPropertyStore : IUnknown
 {
-	virtual HRESULT STDMETHODCALLTYPE GetCount(DWORD* out) = 0;
-	virtual HRESULT STDMETHODCALLTYPE GetAt(DWORD index, PROPERTYKEY* key) = 0;
-	virtual HRESULT STDMETHODCALLTYPE GetValue(const PROPERTYKEY& key, PROPVARIANT* out) = 0;
-	virtual HRESULT STDMETHODCALLTYPE SetValue(const PROPERTYKEY& key, const PROPVARIANT& value) = 0;
+	virtual HRESULT STDMETHODCALLTYPE GetCount(DWORD *out) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE GetAt(DWORD index, PROPERTYKEY *key) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE GetValue(
+		const PROPERTYKEY &key,
+		PROPVARIANT *      out) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE SetValue(
+		const PROPERTYKEY &key,
+		const PROPVARIANT &value) = 0;
+
 	virtual HRESULT STDMETHODCALLTYPE Commit() = 0;
 };
 
 struct IMMDevice : IUnknown
 {
-	virtual HRESULT STDMETHODCALLTYPE Activate(const GUID& iid, DWORD clsCtx, PROPVARIANT* activationParams, void** outInterface) = 0;
-	virtual HRESULT STDMETHODCALLTYPE OpenPropertyStore(DWORD stgmAccess, IPropertyStore** out) = 0;
-	virtual HRESULT STDMETHODCALLTYPE GetId(LPWSTR* outId) = 0;
-	virtual HRESULT STDMETHODCALLTYPE GetState(DWORD* outState) = 0;
+	virtual HRESULT STDMETHODCALLTYPE Activate(
+		const GUID & iid,
+		DWORD        clsCtx,
+		PROPVARIANT *activationParams,
+		void **      outInterface) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE OpenPropertyStore(
+		DWORD            stgmAccess,
+		IPropertyStore **out) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE GetId(LPWSTR *outId) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE GetState(DWORD *outState) = 0;
 };
 
 struct IMMNotificationClient : IUnknown
 {
-	virtual HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR deviceId, DWORD newState) = 0;
+	virtual HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(
+		LPCWSTR deviceId,
+		DWORD   newState) = 0;
+
 	virtual HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR deviceId) = 0;
+
 	virtual HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR deviceId) = 0;
-	virtual HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(int flow, int role, LPCWSTR defaultDeviceId) = 0;
-	virtual HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR deviceId, const PROPERTYKEY key) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(
+		int     flow,
+		int     role,
+		LPCWSTR defaultDeviceId) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(
+		LPCWSTR           deviceId,
+		const PROPERTYKEY key) = 0;
 };
 
 struct IMMDeviceEnumerator : IUnknown
 {
-	virtual HRESULT STDMETHODCALLTYPE EnumAudioEndpoints(int dataFlow, DWORD stateMask, void** out) = 0;
-	virtual HRESULT STDMETHODCALLTYPE GetDefaultAudioEndpoint(int dataFlow, int role, IMMDevice** out) = 0;
+	virtual HRESULT STDMETHODCALLTYPE EnumAudioEndpoints(
+		int    dataFlow,
+		DWORD  stateMask,
+		void **out) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE GetDefaultAudioEndpoint(
+		int         dataFlow,
+		int         role,
+		IMMDevice **out) = 0;
+
 	// GetDevice sits between GetDefault and Register in the real vtable —
 	// omitting it shifted every later slot by one, so the notification
 	// registration landed on CDeviceEnumerator::GetDevice and tore the
 	// process apart (APPCRASH in MMDevApi.dll, 2026-11-29).
-	virtual HRESULT STDMETHODCALLTYPE GetDevice(LPCWSTR deviceId, IMMDevice** out) = 0;
-	virtual HRESULT STDMETHODCALLTYPE RegisterEndpointNotificationCallback(IMMNotificationClient* client) = 0;
-	virtual HRESULT STDMETHODCALLTYPE UnregisterEndpointNotificationCallback(IMMNotificationClient* client) = 0;
+	virtual HRESULT STDMETHODCALLTYPE GetDevice(LPCWSTR deviceId, IMMDevice **out) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE RegisterEndpointNotificationCallback(
+		IMMNotificationClient *client) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE UnregisterEndpointNotificationCallback(
+		IMMNotificationClient *client) = 0;
 };
 
 struct IAudioEndpointVolumeCallback : IUnknown
 {
-	virtual HRESULT STDMETHODCALLTYPE OnNotify(void* notifyData) = 0;
+	virtual HRESULT STDMETHODCALLTYPE OnNotify(void *notifyData) = 0;
 };
 
 struct IAudioEndpointVolume : IUnknown
 {
-	virtual HRESULT STDMETHODCALLTYPE RegisterControlChangeNotify(IAudioEndpointVolumeCallback* callback) = 0;
-	virtual HRESULT STDMETHODCALLTYPE UnregisterControlChangeNotify(IAudioEndpointVolumeCallback* callback) = 0;
-	virtual HRESULT STDMETHODCALLTYPE GetChannelCount(UINT* out) = 0;
-	virtual HRESULT STDMETHODCALLTYPE SetMasterVolumeLevel(float levelDb, const GUID* eventContext) = 0;
-	virtual HRESULT STDMETHODCALLTYPE SetMasterVolumeLevelScalar(float level, const GUID* eventContext) = 0;
-	virtual HRESULT STDMETHODCALLTYPE GetMasterVolumeLevel(float* levelDb) = 0;
-	virtual HRESULT STDMETHODCALLTYPE GetMasterVolumeLevelScalar(float* level) = 0;
-	virtual HRESULT STDMETHODCALLTYPE SetChannelVolumeLevel(UINT channel, float levelDb, const GUID* eventContext) = 0;
-	virtual HRESULT STDMETHODCALLTYPE SetChannelVolumeLevelScalar(UINT channel, float level, const GUID* eventContext) = 0;
-	virtual HRESULT STDMETHODCALLTYPE GetChannelVolumeLevel(UINT channel, float* levelDb) = 0;
-	virtual HRESULT STDMETHODCALLTYPE GetChannelVolumeLevelScalar(UINT channel, float* level) = 0;
-	virtual HRESULT STDMETHODCALLTYPE SetMute(BOOL mute, const GUID* eventContext) = 0;
-	virtual HRESULT STDMETHODCALLTYPE GetMute(BOOL* mute) = 0;
+	virtual HRESULT STDMETHODCALLTYPE RegisterControlChangeNotify(
+		IAudioEndpointVolumeCallback *callback) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE UnregisterControlChangeNotify(
+		IAudioEndpointVolumeCallback *callback) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE GetChannelCount(UINT *out) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE SetMasterVolumeLevel(
+		float       levelDb,
+		const GUID *eventContext) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE SetMasterVolumeLevelScalar(
+		float       level,
+		const GUID *eventContext) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE GetMasterVolumeLevel(float *levelDb) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE GetMasterVolumeLevelScalar(float *level) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE SetChannelVolumeLevel(
+		UINT        channel,
+		float       levelDb,
+		const GUID *eventContext) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE SetChannelVolumeLevelScalar(
+		UINT        channel,
+		float       level,
+		const GUID *eventContext) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE GetChannelVolumeLevel(UINT channel, float *levelDb)
+	= 0;
+
+	virtual HRESULT STDMETHODCALLTYPE GetChannelVolumeLevelScalar(
+		UINT   channel,
+		float *level) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE SetMute(BOOL mute, const GUID *eventContext) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE GetMute(BOOL *mute) = 0;
 };
 
 // AUDIO_VOLUME_NOTIFICATION_DATA (endpointvolume.h) — read by the callback.
@@ -328,97 +482,324 @@ struct IWbemContext;
 struct IWbemLocator : IUnknown
 {
 	virtual HRESULT STDMETHODCALLTYPE ConnectServer(
-		const BSTR networkResource, const BSTR user, const BSTR password, const BSTR locale,
-		long securityFlags, const BSTR authority, IWbemContext* ctx, IWbemServices** out) = 0;
+		const BSTR      networkResource,
+		const BSTR      user,
+		const BSTR      password,
+		const BSTR      locale,
+		long            securityFlags,
+		const BSTR      authority,
+		IWbemContext *  ctx,
+		IWbemServices **out) = 0;
 };
 
 struct IWbemObjectSink : IUnknown
 {
-	virtual HRESULT STDMETHODCALLTYPE Indicate(long objectCount, IWbemClassObject** objects) = 0;
-	virtual HRESULT STDMETHODCALLTYPE SetStatus(long flags, HRESULT result, const BSTR strParam, IWbemClassObject* objParam) = 0;
+	virtual HRESULT STDMETHODCALLTYPE Indicate(
+		long               objectCount,
+		IWbemClassObject **objects) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE SetStatus(
+		long              flags,
+		HRESULT           result,
+		const BSTR        strParam,
+		IWbemClassObject *objParam) = 0;
 };
 
 struct IWbemClassObject : IUnknown
 {
-	virtual HRESULT STDMETHODCALLTYPE GetQualifierSet(void** out) = 0;
-	virtual HRESULT STDMETHODCALLTYPE Get(LPCWSTR name, long flags, VARIANT* val, long* type, long* flavor) = 0;
-	virtual HRESULT STDMETHODCALLTYPE Put(LPCWSTR name, long flags, VARIANT* val, long type) = 0;
+	virtual HRESULT STDMETHODCALLTYPE GetQualifierSet(void **out) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE Get(
+		LPCWSTR  name,
+		long     flags,
+		VARIANT *val,
+		long *   type,
+		long *   flavor) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE Put(
+		LPCWSTR  name,
+		long     flags,
+		VARIANT *val,
+		long     type) = 0;
+
 	virtual HRESULT STDMETHODCALLTYPE Delete(LPCWSTR name) = 0;
-	virtual HRESULT STDMETHODCALLTYPE GetNames(LPCWSTR qualifierName, long flags, VARIANT* qualifierVal, void** names) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE GetNames(
+		LPCWSTR  qualifierName,
+		long     flags,
+		VARIANT *qualifierVal,
+		void **  names) = 0;
+
 	virtual HRESULT STDMETHODCALLTYPE BeginEnumeration(long enumFlags) = 0;
-	virtual HRESULT STDMETHODCALLTYPE Next(long flags, BSTR* name, VARIANT* val, long* type, long* flavor) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE Next(
+		long     flags,
+		BSTR *   name,
+		VARIANT *val,
+		long *   type,
+		long *   flavor) = 0;
+
 	virtual HRESULT STDMETHODCALLTYPE EndEnumeration() = 0;
-	virtual HRESULT STDMETHODCALLTYPE GetPropertyQualifierSet(LPCWSTR prop, void** out) = 0;
-	virtual HRESULT STDMETHODCALLTYPE Clone(IWbemClassObject** out) = 0;
-	virtual HRESULT STDMETHODCALLTYPE GetObjectText(long flags, BSTR* text) = 0;
-	virtual HRESULT STDMETHODCALLTYPE SpawnDerivedClass(long flags, IWbemClassObject** out) = 0;
-	virtual HRESULT STDMETHODCALLTYPE SpawnInstance(long flags, IWbemClassObject** out) = 0;
-	virtual HRESULT STDMETHODCALLTYPE CompareTo(long flags, IWbemClassObject* compareTo) = 0;
-	virtual HRESULT STDMETHODCALLTYPE GetPropertyOrigin(LPCWSTR name, BSTR* className) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE GetPropertyQualifierSet(LPCWSTR prop, void **out) =
+	0;
+
+	virtual HRESULT STDMETHODCALLTYPE Clone(IWbemClassObject **out) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE GetObjectText(long flags, BSTR *text) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE SpawnDerivedClass(
+		long               flags,
+		IWbemClassObject **out) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE SpawnInstance(long flags, IWbemClassObject **out) =
+	0;
+
+	virtual HRESULT STDMETHODCALLTYPE CompareTo(
+		long              flags,
+		IWbemClassObject *compareTo) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE GetPropertyOrigin(LPCWSTR name, BSTR *className) =
+	0;
+
 	virtual HRESULT STDMETHODCALLTYPE InheritsFrom(LPCWSTR ancestor) = 0;
-	virtual HRESULT STDMETHODCALLTYPE GetMethod(LPCWSTR name, long flags, IWbemClassObject** inParams, IWbemClassObject** outParams) = 0;
-	virtual HRESULT STDMETHODCALLTYPE PutMethod(LPCWSTR name, long flags, IWbemClassObject* inParams, IWbemClassObject* outParams) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE GetMethod(
+		LPCWSTR            name,
+		long               flags,
+		IWbemClassObject **inParams,
+		IWbemClassObject **outParams) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE PutMethod(
+		LPCWSTR           name,
+		long              flags,
+		IWbemClassObject *inParams,
+		IWbemClassObject *outParams) = 0;
+
 	virtual HRESULT STDMETHODCALLTYPE DeleteMethod(LPCWSTR name) = 0;
+
 	virtual HRESULT STDMETHODCALLTYPE BeginMethodEnumeration(long enumFlags) = 0;
-	virtual HRESULT STDMETHODCALLTYPE NextMethod(long flags, BSTR* name, IWbemClassObject** inParams, IWbemClassObject** outParams) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE NextMethod(
+		long               flags,
+		BSTR *             name,
+		IWbemClassObject **inParams,
+		IWbemClassObject **outParams) = 0;
+
 	virtual HRESULT STDMETHODCALLTYPE EndMethodEnumeration() = 0;
-	virtual HRESULT STDMETHODCALLTYPE GetMethodQualifierSet(LPCWSTR method, void** out) = 0;
-	virtual HRESULT STDMETHODCALLTYPE GetMethodOrigin(LPCWSTR methodName, BSTR* className) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE GetMethodQualifierSet(LPCWSTR method, void **out) =
+	0;
+
+	virtual HRESULT STDMETHODCALLTYPE GetMethodOrigin(
+		LPCWSTR methodName,
+		BSTR *  className) = 0;
 };
 
 struct IEnumWbemClassObject : IUnknown
 {
 	virtual HRESULT STDMETHODCALLTYPE Reset() = 0;
-	virtual HRESULT STDMETHODCALLTYPE Next(long timeout, ULONG count, IWbemClassObject** objects, ULONG* returned) = 0;
-	virtual HRESULT STDMETHODCALLTYPE NextAsync(ULONG count, IWbemObjectSink* sink) = 0;
-	virtual HRESULT STDMETHODCALLTYPE Clone(IEnumWbemClassObject** out) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE Next(
+		long               timeout,
+		ULONG              count,
+		IWbemClassObject **objects,
+		ULONG *            returned) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE NextAsync(ULONG count, IWbemObjectSink *sink) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE Clone(IEnumWbemClassObject **out) = 0;
+
 	virtual HRESULT STDMETHODCALLTYPE Skip(long timeout, ULONG count) = 0;
 };
 
 struct IWbemServices : IUnknown
 {
-	virtual HRESULT STDMETHODCALLTYPE OpenNamespace(const BSTR ns, long flags, IWbemContext* ctx, IWbemServices** out, void** callResult) = 0;
-	virtual HRESULT STDMETHODCALLTYPE CancelAsyncCall(IWbemObjectSink* sink) = 0;
-	virtual HRESULT STDMETHODCALLTYPE QueryObjectSink(long flags, IWbemObjectSink** out) = 0;
-	virtual HRESULT STDMETHODCALLTYPE GetObject(const BSTR objectPath, long flags, IWbemContext* ctx, IWbemClassObject** out, void** callResult) = 0;
-	virtual HRESULT STDMETHODCALLTYPE GetObjectAsync(const BSTR objectPath, long flags, IWbemContext* ctx, IWbemObjectSink* sink) = 0;
-	virtual HRESULT STDMETHODCALLTYPE PutClass(IWbemClassObject* obj, long flags, IWbemContext* ctx, void** callResult) = 0;
-	virtual HRESULT STDMETHODCALLTYPE PutClassAsync(IWbemClassObject* obj, long flags, IWbemContext* ctx, IWbemObjectSink* sink) = 0;
-	virtual HRESULT STDMETHODCALLTYPE DeleteClass(const BSTR className, long flags, IWbemContext* ctx, void** callResult) = 0;
-	virtual HRESULT STDMETHODCALLTYPE DeleteClassAsync(const BSTR className, long flags, IWbemContext* ctx, IWbemObjectSink* sink) = 0;
-	virtual HRESULT STDMETHODCALLTYPE CreateClassEnum(const BSTR superclass, long flags, IWbemContext* ctx, IEnumWbemClassObject** out) = 0;
-	virtual HRESULT STDMETHODCALLTYPE CreateClassEnumAsync(const BSTR superclass, long flags, IWbemContext* ctx, IWbemObjectSink* sink) = 0;
-	virtual HRESULT STDMETHODCALLTYPE PutInstance(IWbemClassObject* inst, long flags, IWbemContext* ctx, void** callResult) = 0;
-	virtual HRESULT STDMETHODCALLTYPE PutInstanceAsync(IWbemClassObject* inst, long flags, IWbemContext* ctx, IWbemObjectSink* sink) = 0;
-	virtual HRESULT STDMETHODCALLTYPE DeleteInstance(const BSTR objectPath, long flags, IWbemContext* ctx, void** callResult) = 0;
-	virtual HRESULT STDMETHODCALLTYPE DeleteInstanceAsync(const BSTR objectPath, long flags, IWbemContext* ctx, IWbemObjectSink* sink) = 0;
-	virtual HRESULT STDMETHODCALLTYPE CreateInstanceEnum(const BSTR className, long flags, IWbemContext* ctx, IEnumWbemClassObject** out) = 0;
-	virtual HRESULT STDMETHODCALLTYPE CreateInstanceEnumAsync(const BSTR className, long flags, IWbemContext* ctx, IWbemObjectSink* sink) = 0;
-	virtual HRESULT STDMETHODCALLTYPE ExecQuery(const BSTR queryLanguage, const BSTR query, long flags, IWbemContext* ctx, IEnumWbemClassObject** out) = 0;
-	virtual HRESULT STDMETHODCALLTYPE ExecQueryAsync(const BSTR queryLanguage, const BSTR query, long flags, IWbemContext* ctx, IWbemObjectSink* sink) = 0;
-	virtual HRESULT STDMETHODCALLTYPE ExecNotificationQuery(const BSTR queryLanguage, const BSTR query, long flags, IWbemContext* ctx, IEnumWbemClassObject** out) = 0;
-	virtual HRESULT STDMETHODCALLTYPE ExecNotificationQueryAsync(const BSTR queryLanguage, const BSTR query, long flags, IWbemContext* ctx, IWbemObjectSink* sink) = 0;
-	virtual HRESULT STDMETHODCALLTYPE ExecMethod(const BSTR objectPath, const BSTR methodName, long flags, IWbemContext* ctx, IWbemClassObject* inParams, IWbemClassObject** outParams, void** callResult) = 0;
-	virtual HRESULT STDMETHODCALLTYPE ExecMethodAsync(const BSTR objectPath, const BSTR methodName, long flags, IWbemContext* ctx, IWbemClassObject* inParams, IWbemObjectSink* sink) = 0;
+	virtual HRESULT STDMETHODCALLTYPE OpenNamespace(
+		const BSTR      ns,
+		long            flags,
+		IWbemContext *  ctx,
+		IWbemServices **out,
+		void **         callResult) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE CancelAsyncCall(IWbemObjectSink *sink) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE QueryObjectSink(long flags, IWbemObjectSink **out) =
+	0;
+
+	virtual HRESULT STDMETHODCALLTYPE GetObject(
+		const BSTR         objectPath,
+		long               flags,
+		IWbemContext *     ctx,
+		IWbemClassObject **out,
+		void **            callResult) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE GetObjectAsync(
+		const BSTR       objectPath,
+		long             flags,
+		IWbemContext *   ctx,
+		IWbemObjectSink *sink) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE PutClass(
+		IWbemClassObject *obj,
+		long              flags,
+		IWbemContext *    ctx,
+		void **           callResult) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE PutClassAsync(
+		IWbemClassObject *obj,
+		long              flags,
+		IWbemContext *    ctx,
+		IWbemObjectSink * sink) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE DeleteClass(
+		const BSTR    className,
+		long          flags,
+		IWbemContext *ctx,
+		void **       callResult) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE DeleteClassAsync(
+		const BSTR       className,
+		long             flags,
+		IWbemContext *   ctx,
+		IWbemObjectSink *sink) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE CreateClassEnum(
+		const BSTR             superclass,
+		long                   flags,
+		IWbemContext *         ctx,
+		IEnumWbemClassObject **out) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE CreateClassEnumAsync(
+		const BSTR       superclass,
+		long             flags,
+		IWbemContext *   ctx,
+		IWbemObjectSink *sink) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE PutInstance(
+		IWbemClassObject *inst,
+		long              flags,
+		IWbemContext *    ctx,
+		void **           callResult) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE PutInstanceAsync(
+		IWbemClassObject *inst,
+		long              flags,
+		IWbemContext *    ctx,
+		IWbemObjectSink * sink) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE DeleteInstance(
+		const BSTR    objectPath,
+		long          flags,
+		IWbemContext *ctx,
+		void **       callResult) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE DeleteInstanceAsync(
+		const BSTR       objectPath,
+		long             flags,
+		IWbemContext *   ctx,
+		IWbemObjectSink *sink) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE CreateInstanceEnum(
+		const BSTR             className,
+		long                   flags,
+		IWbemContext *         ctx,
+		IEnumWbemClassObject **out) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE CreateInstanceEnumAsync(
+		const BSTR       className,
+		long             flags,
+		IWbemContext *   ctx,
+		IWbemObjectSink *sink) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE ExecQuery(
+		const BSTR             queryLanguage,
+		const BSTR             query,
+		long                   flags,
+		IWbemContext *         ctx,
+		IEnumWbemClassObject **out) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE ExecQueryAsync(
+		const BSTR       queryLanguage,
+		const BSTR       query,
+		long             flags,
+		IWbemContext *   ctx,
+		IWbemObjectSink *sink) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE ExecNotificationQuery(
+		const BSTR             queryLanguage,
+		const BSTR             query,
+		long                   flags,
+		IWbemContext *         ctx,
+		IEnumWbemClassObject **out) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE ExecNotificationQueryAsync(
+		const BSTR       queryLanguage,
+		const BSTR       query,
+		long             flags,
+		IWbemContext *   ctx,
+		IWbemObjectSink *sink) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE ExecMethod(
+		const BSTR         objectPath,
+		const BSTR         methodName,
+		long               flags,
+		IWbemContext *     ctx,
+		IWbemClassObject * inParams,
+		IWbemClassObject **outParams,
+		void **            callResult) = 0;
+
+	virtual HRESULT STDMETHODCALLTYPE ExecMethodAsync(
+		const BSTR        objectPath,
+		const BSTR        methodName,
+		long              flags,
+		IWbemContext *    ctx,
+		IWbemClassObject *inParams,
+		IWbemObjectSink * sink) = 0;
 };
 
 // Tiny scoped COM pointer for the worker internals (Microsoft::WRL is avoided
 // here to keep clang module instantiation surfaces minimal).
-template <typename T>
+template<typename T>
 struct ComPtr
 {
-	T* ptr{nullptr};
+	T *ptr{nullptr};
+
 	ComPtr() = default;
-	ComPtr(const ComPtr&) = delete;
-	ComPtr& operator=(const ComPtr&) = delete;
-	~ComPtr() { Reset(); }
+
+	ComPtr(const ComPtr &) = delete;
+
+	ComPtr &operator=(const ComPtr &) = delete;
+
+	~ComPtr()
+	{
+		Reset();
+	}
+
 	void Reset()
 	{
-		if (ptr) { ptr->Release(); ptr = nullptr; }
+		if (ptr)
+		{
+			ptr->Release();
+			ptr = nullptr;
+		}
 	}
-	T** operator&() { Reset(); return &ptr; }
-	T* operator->() const { return ptr; }
-	operator T*() const { return ptr; }
+
+	T **operator&()
+	{
+		Reset();
+		return &ptr;
+	}
+
+	T *operator->() const
+	{
+		return ptr;
+	}
+
+	operator T *() const
+	{
+		return ptr;
+	}
 };
 
 // --- audio worker ------------------------------------------------------------
@@ -427,24 +808,27 @@ struct ComPtr
 class SysStatusAudioWorker::EndpointCallback final : public IAudioEndpointVolumeCallback
 {
 public:
-	explicit EndpointCallback(SysStatusAudioWorker* worker) : worker_(worker) {}
+	explicit EndpointCallback(SysStatusAudioWorker *worker) : worker_(worker)
+	{}
 
-	HRESULT STDMETHODCALLTYPE QueryInterface(const IID& iid, void** out) override
+	HRESULT STDMETHODCALLTYPE QueryInterface(const IID &iid, void **out) override
 	{
 		if (!out) return E_POINTER;
 		if (iid == IID_IUnknown || iid == kIidIAudioEndpointVolumeCallback)
 		{
-			*out = static_cast<IAudioEndpointVolumeCallback*>(this);
+			*out = static_cast<IAudioEndpointVolumeCallback *>(this);
 			InterlockedIncrement(&refs_);
 			return S_OK;
 		}
 		*out = nullptr;
 		return E_NOINTERFACE;
 	}
+
 	ULONG STDMETHODCALLTYPE AddRef() override
 	{
 		return static_cast<ULONG>(InterlockedIncrement(&refs_));
 	}
+
 	ULONG STDMETHODCALLTYPE Release() override
 	{
 		ULONG left = static_cast<ULONG>(InterlockedDecrement(&refs_));
@@ -452,11 +836,11 @@ public:
 		return left;
 	}
 
-	HRESULT STDMETHODCALLTYPE OnNotify(void* notifyData) override
+	HRESULT STDMETHODCALLTYPE OnNotify(void *notifyData) override
 	{
 		if (!worker_ || !notifyData) return S_OK;
-		auto* data = static_cast<AudioVolumeNotificationData*>(notifyData);
-		SystemStatusService* service = worker_->service;
+		auto *data = static_cast<AudioVolumeNotificationData *>(notifyData);
+		SystemStatusService *service = worker_->service;
 		if (!service) return S_OK;
 		// Own writes are read back by the worker; delayed echoes must not
 		// overwrite newer commands or generate a second OSD.
@@ -467,31 +851,34 @@ public:
 	}
 
 private:
-	SysStatusAudioWorker* worker_;
-	long refs_{1};
+	SysStatusAudioWorker *worker_;
+	long                  refs_{1};
 };
 
 class SysStatusAudioWorker::DeviceNotification final : public IMMNotificationClient
 {
 public:
-	explicit DeviceNotification(SysStatusAudioWorker* worker) : worker_(worker) {}
+	explicit DeviceNotification(SysStatusAudioWorker *worker) : worker_(worker)
+	{}
 
-	HRESULT STDMETHODCALLTYPE QueryInterface(const IID& iid, void** out) override
+	HRESULT STDMETHODCALLTYPE QueryInterface(const IID &iid, void **out) override
 	{
 		if (!out) return E_POINTER;
 		if (iid == IID_IUnknown || iid == kIidIMMNotificationClient)
 		{
-			*out = static_cast<IMMNotificationClient*>(this);
+			*out = static_cast<IMMNotificationClient *>(this);
 			InterlockedIncrement(&refs_);
 			return S_OK;
 		}
 		*out = nullptr;
 		return E_NOINTERFACE;
 	}
+
 	ULONG STDMETHODCALLTYPE AddRef() override
 	{
 		return static_cast<ULONG>(InterlockedIncrement(&refs_));
 	}
+
 	ULONG STDMETHODCALLTYPE Release() override
 	{
 		ULONG left = static_cast<ULONG>(InterlockedDecrement(&refs_));
@@ -499,9 +886,21 @@ public:
 		return left;
 	}
 
-	HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { return S_OK; }
-	HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
-	HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { return S_OK; }
+	HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override
+	{
+		return S_OK;
+	}
+
+	HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override
+	{
+		return S_OK;
+	}
+
+	HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override
+	{
+		return S_OK;
+	}
+
 	HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(int flow, int role, LPCWSTR) override
 	{
 		// Only the render+console endpoint is bound; any other change is noise.
@@ -509,14 +908,18 @@ public:
 			worker_->rebindRequested.store(true, std::memory_order_release);
 		return S_OK;
 	}
-	HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+
+	HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override
+	{
+		return S_OK;
+	}
 
 private:
-	SysStatusAudioWorker* worker_;
-	long refs_{1};
+	SysStatusAudioWorker *worker_;
+	long                  refs_{1};
 };
 
-std::wstring ReadEndpointFriendlyName(IMMDevice* device)
+std::wstring ReadEndpointFriendlyName(IMMDevice *device)
 {
 	if (!device) return {};
 	ComPtr<IPropertyStore> props;
@@ -535,20 +938,21 @@ std::wstring ReadEndpointFriendlyName(IMMDevice* device)
 	return name;
 }
 
-void AudioWorkerMain(SysStatusAudioWorker* worker)
+void AudioWorkerMain(SysStatusAudioWorker *worker)
 {
-	SystemStatusService* service = worker->service;
+	SystemStatusService *service = worker->service;
 	CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
-	ComPtr<IMMDeviceEnumerator>  enumerator;
-	ComPtr<IMMDevice>            device;
-	ComPtr<IAudioEndpointVolume> epv;
-	SysStatusAudioWorker::EndpointCallback*   epCallback     = nullptr;
-	SysStatusAudioWorker::DeviceNotification* devNotify      = nullptr;
-	bool epRegistered   = false;
-	bool enumRegistered = false;
+	ComPtr<IMMDeviceEnumerator>               enumerator;
+	ComPtr<IMMDevice>                         device;
+	ComPtr<IAudioEndpointVolume>              epv;
+	SysStatusAudioWorker::EndpointCallback *  epCallback     = nullptr;
+	SysStatusAudioWorker::DeviceNotification *devNotify      = nullptr;
+	bool                                      epRegistered   = false;
+	bool                                      enumRegistered = false;
 
-	auto releaseEndpoint = [&]() {
+	auto releaseEndpoint = [&]()
+	{
 		if (epRegistered && epv && epCallback)
 		{
 			epv->UnregisterControlChangeNotify(epCallback);
@@ -558,29 +962,44 @@ void AudioWorkerMain(SysStatusAudioWorker* worker)
 		device.Reset();
 	};
 
-	if (SUCCEEDED(CoCreateInstance(kClsIdMMDeviceEnumerator, nullptr, CLSCTX_ALL,
-		kIidIMMDeviceEnumerator, reinterpret_cast<void**>(&enumerator))))
+	if (SUCCEEDED(
+		CoCreateInstance(
+			kClsIdMMDeviceEnumerator,
+			nullptr,
+			CLSCTX_ALL,
+			kIidIMMDeviceEnumerator,
+			reinterpret_cast<void **>(&enumerator))))
 	{
 		devNotify = new SysStatusAudioWorker::DeviceNotification(worker);
 		if (SUCCEEDED(enumerator->RegisterEndpointNotificationCallback(devNotify)))
 			enumRegistered = true;
 	}
 
-	auto bindDefaultEndpoint = [&]() {
+	auto bindDefaultEndpoint = [&]()
+	{
 		releaseEndpoint();
 		ComPtr<IMMDevice> dev;
-		if (!enumerator || FAILED(enumerator->GetDefaultAudioEndpoint(kRenderFlow, kConsoleRole, &dev.ptr)) || !dev)
+		if (!enumerator || FAILED(
+			enumerator->GetDefaultAudioEndpoint(
+				kRenderFlow,
+				kConsoleRole,
+				&dev.ptr)) || !dev)
 		{
 			service->CommitAudioState(false, false, 0.f, {});
 			return;
 		}
-		void* rawVolume = nullptr;
-		if (FAILED(dev->Activate(kIidIAudioEndpointVolume, CLSCTX_ALL, nullptr, &rawVolume)) || !rawVolume)
+		void *rawVolume = nullptr;
+		if (FAILED(
+			dev->Activate(
+				kIidIAudioEndpointVolume,
+				CLSCTX_ALL,
+				nullptr,
+				&rawVolume)) || !rawVolume)
 		{
 			service->CommitAudioState(false, false, 0.f, {});
 			return;
 		}
-		epv.ptr = static_cast<IAudioEndpointVolume*>(rawVolume);
+		epv.ptr = static_cast<IAudioEndpointVolume *>(rawVolume);
 
 		if (!epCallback) epCallback = new SysStatusAudioWorker::EndpointCallback(worker);
 		epRegistered = SUCCEEDED(epv->RegisterControlChangeNotify(epCallback));
@@ -591,7 +1010,11 @@ void AudioWorkerMain(SysStatusAudioWorker* worker)
 		epv->GetMute(&muted);
 		device.ptr = dev.ptr;
 		dev.ptr    = nullptr; // adopt ownership into the outer ComPtr
-		service->CommitAudioState(true, muted != FALSE, scalar, ReadEndpointFriendlyName(device));
+		service->CommitAudioState(
+			true,
+			muted != FALSE,
+			scalar,
+			ReadEndpointFriendlyName(device));
 	};
 
 	bindDefaultEndpoint();
@@ -617,11 +1040,13 @@ void AudioWorkerMain(SysStatusAudioWorker* worker)
 			std::lock_guard lk(worker->cmdMutex);
 			commands.swap(worker->commands);
 		}
-		for (const auto& command : commands)
+		for (const auto &command: commands)
 		{
 			if (!epv) continue;
 			if (command.kind == 1)
-				epv->SetMasterVolumeLevelScalar((std::clamp)(command.value, 0.f, 1.f), &kAudioWriteContext);
+				epv->SetMasterVolumeLevelScalar(
+					(std::clamp)(command.value, 0.f, 1.f),
+					&kAudioWriteContext);
 			else if (command.kind == 2)
 			{
 				BOOL muted = FALSE;
@@ -632,11 +1057,14 @@ void AudioWorkerMain(SysStatusAudioWorker* worker)
 			{
 				float current = 0.f;
 				if (SUCCEEDED(epv->GetMasterVolumeLevelScalar(&current)))
-					epv->SetMasterVolumeLevelScalar(StepVolumeScalar(current, static_cast<int>(command.value)), &kAudioWriteContext);
+					epv->SetMasterVolumeLevelScalar(
+						StepVolumeScalar(current, static_cast<int>(command.value)),
+						&kAudioWriteContext);
 			}
 			float scalar = 0.f;
-			BOOL muted = FALSE;
-			if (SUCCEEDED(epv->GetMasterVolumeLevelScalar(&scalar)) && SUCCEEDED(epv->GetMute(&muted)))
+			BOOL  muted  = FALSE;
+			if (SUCCEEDED(epv->GetMasterVolumeLevelScalar(&scalar)) && SUCCEEDED(
+				epv->GetMute(&muted)))
 			{
 				service->CommitAudioState(true, muted != FALSE, scalar, {});
 				if (command.showOsd) service->PostOsd(OsdKind::Volume);
@@ -651,7 +1079,7 @@ void AudioWorkerMain(SysStatusAudioWorker* worker)
 	if (enumRegistered && enumerator && devNotify)
 		enumerator->UnregisterEndpointNotificationCallback(devNotify);
 	if (epCallback) epCallback->Release();
-	if (devNotify)  devNotify->Release();
+	if (devNotify) devNotify->Release();
 	enumerator.Reset();
 	CoUninitialize();
 }
@@ -662,24 +1090,27 @@ void AudioWorkerMain(SysStatusAudioWorker* worker)
 class BrightnessEventSink final : public IWbemObjectSink
 {
 public:
-	explicit BrightnessEventSink(SysStatusBrightnessWorker* worker) : worker_(worker) {}
+	explicit BrightnessEventSink(SysStatusBrightnessWorker *worker) : worker_(worker)
+	{}
 
-	HRESULT STDMETHODCALLTYPE QueryInterface(const IID& iid, void** out) override
+	HRESULT STDMETHODCALLTYPE QueryInterface(const IID &iid, void **out) override
 	{
 		if (!out) return E_POINTER;
 		if (iid == IID_IUnknown || iid == kIidIWbemObjectSink)
 		{
-			*out = static_cast<IWbemObjectSink*>(this);
+			*out = static_cast<IWbemObjectSink *>(this);
 			InterlockedIncrement(&refs_);
 			return S_OK;
 		}
 		*out = nullptr;
 		return E_NOINTERFACE;
 	}
+
 	ULONG STDMETHODCALLTYPE AddRef() override
 	{
 		return static_cast<ULONG>(InterlockedIncrement(&refs_));
 	}
+
 	ULONG STDMETHODCALLTYPE Release() override
 	{
 		ULONG left = static_cast<ULONG>(InterlockedDecrement(&refs_));
@@ -687,7 +1118,9 @@ public:
 		return left;
 	}
 
-	HRESULT STDMETHODCALLTYPE Indicate(long objectCount, IWbemClassObject** objects) override
+	HRESULT STDMETHODCALLTYPE Indicate(
+		long               objectCount,
+		IWbemClassObject **objects) override
 	{
 		if (!worker_ || !worker_->service) return S_OK;
 		for (long i = 0; i < objectCount; ++i)
@@ -698,13 +1131,14 @@ public:
 			if (SUCCEEDED(objects[i]->Get(L"Brightness", 0, &val, nullptr, nullptr)))
 			{
 				int percent = -1;
-				if (val.vt == VT_UI1)      percent = val.bVal;
-				else if (val.vt == VT_I4)  percent = val.lVal;
+				if (val.vt == VT_UI1) percent = val.bVal;
+				else if (val.vt == VT_I4) percent = val.lVal;
 				else if (val.vt == VT_UI4) percent = static_cast<int>(val.ulVal);
 				if (percent >= 0)
 				{
-					int expected = percent;
-					const bool ownWrite = worker_->selfWritePercent.compare_exchange_strong(expected, -1);
+					int        expected = percent;
+					const bool ownWrite = worker_->selfWritePercent.
+					                               compare_exchange_strong(expected, -1);
 					if (!ownWrite)
 					{
 						worker_->selfWritePercent.store(-1);
@@ -717,14 +1151,18 @@ public:
 		return S_OK;
 	}
 
-	HRESULT STDMETHODCALLTYPE SetStatus(long, HRESULT, const BSTR, IWbemClassObject*) override
+	HRESULT STDMETHODCALLTYPE SetStatus(
+		long,
+		HRESULT,
+		const BSTR,
+		IWbemClassObject *) override
 	{
 		return S_OK;
 	}
 
 private:
-	SysStatusBrightnessWorker* worker_;
-	long refs_{1};
+	SysStatusBrightnessWorker *worker_;
+	long                       refs_{1};
 };
 
 // dxva2.dll DDC/CI fallback entry points (delay-loaded: the dll is absent on
@@ -732,11 +1170,11 @@ private:
 struct DdcApi
 {
 	HMODULE module{nullptr};
-	using GetNumberOfPhysicalMonitorsFn = BOOL(WINAPI*)(HMONITOR, DWORD*);
-	using GetPhysicalMonitorsFn         = BOOL(WINAPI*)(HMONITOR, DWORD, void*);
-	using GetMonitorBrightnessFn        = BOOL(WINAPI*)(HANDLE, DWORD*, DWORD*, DWORD*);
-	using SetMonitorBrightnessFn        = BOOL(WINAPI*)(HANDLE, DWORD);
-	using DestroyPhysicalMonitorFn      = BOOL(WINAPI*)(HANDLE);
+	using GetNumberOfPhysicalMonitorsFn = BOOL(WINAPI *)(HMONITOR, DWORD *);
+	using GetPhysicalMonitorsFn = BOOL(WINAPI *)(HMONITOR, DWORD, void *);
+	using GetMonitorBrightnessFn = BOOL(WINAPI *)(HANDLE, DWORD *, DWORD *, DWORD *);
+	using SetMonitorBrightnessFn = BOOL(WINAPI *)(HANDLE, DWORD);
+	using DestroyPhysicalMonitorFn = BOOL(WINAPI *)(HANDLE);
 
 	GetNumberOfPhysicalMonitorsFn getNumberOfPhysicalMonitors{nullptr};
 	GetPhysicalMonitorsFn         getPhysicalMonitors{nullptr};
@@ -749,23 +1187,31 @@ struct DdcApi
 	{
 		module = LoadLibraryW(L"dxva2.dll");
 		if (!module) return false;
-		getNumberOfPhysicalMonitors = reinterpret_cast<GetNumberOfPhysicalMonitorsFn>(GetProcAddress(module, "GetNumberOfPhysicalMonitorsFromHMONITOR"));
-		getPhysicalMonitors         = reinterpret_cast<GetPhysicalMonitorsFn>(GetProcAddress(module, "GetPhysicalMonitorsFromHMONITOR"));
-		getMonitorBrightness        = reinterpret_cast<GetMonitorBrightnessFn>(GetProcAddress(module, "GetMonitorBrightness"));
-		setMonitorBrightness        = reinterpret_cast<SetMonitorBrightnessFn>(GetProcAddress(module, "SetMonitorBrightness"));
-		destroyPhysicalMonitor      = reinterpret_cast<DestroyPhysicalMonitorFn>(GetProcAddress(module, "DestroyPhysicalMonitor"));
+		getNumberOfPhysicalMonitors = reinterpret_cast<GetNumberOfPhysicalMonitorsFn>(
+			GetProcAddress(module, "GetNumberOfPhysicalMonitorsFromHMONITOR"));
+		getPhysicalMonitors = reinterpret_cast<GetPhysicalMonitorsFn>(GetProcAddress(
+			module,
+			"GetPhysicalMonitorsFromHMONITOR"));
+		getMonitorBrightness = reinterpret_cast<GetMonitorBrightnessFn>(GetProcAddress(
+			module,
+			"GetMonitorBrightness"));
+		setMonitorBrightness = reinterpret_cast<SetMonitorBrightnessFn>(GetProcAddress(
+			module,
+			"SetMonitorBrightness"));
+		destroyPhysicalMonitor = reinterpret_cast<DestroyPhysicalMonitorFn>(
+			GetProcAddress(module, "DestroyPhysicalMonitor"));
 		if (!getNumberOfPhysicalMonitors || !getPhysicalMonitors || !getMonitorBrightness
 			|| !setMonitorBrightness || !destroyPhysicalMonitor)
 		{
 			return false;
 		}
 		HMONITOR primary = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
-		DWORD count = 0;
+		DWORD    count   = 0;
 		if (!getNumberOfPhysicalMonitors(primary, &count) || count == 0) return false;
 		// PHYSICAL_MONITOR: HANDLE hPhysicalMonitor + WCHAR[128] description.
 		struct PhysicalMonitor
 		{
-			HANDLE h;
+			HANDLE  h;
 			wchar_t description[128];
 		};
 		std::vector<PhysicalMonitor> monitors(count);
@@ -789,22 +1235,23 @@ struct DdcApi
 	}
 };
 
-void BrightnessWorkerMain(SysStatusBrightnessWorker* worker)
+void BrightnessWorkerMain(SysStatusBrightnessWorker *worker)
 {
-	SystemStatusService* service = worker->service;
+	SystemStatusService *service = worker->service;
 	CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
 	ComPtr<IWbemLocator>     locator;
 	ComPtr<IWbemServices>    wmi;
 	ComPtr<IWbemClassObject> inParamsTemplate;
-	BrightnessEventSink* sink = nullptr;
-	bool eventQueryActive = false;
-	bool haveWmi = false;
-	DdcApi ddc;
-	bool haveDdc = false;
-	std::wstring methodsInstancePath;
+	BrightnessEventSink *    sink             = nullptr;
+	bool                     eventQueryActive = false;
+	bool                     haveWmi          = false;
+	DdcApi                   ddc;
+	bool                     haveDdc = false;
+	std::wstring             methodsInstancePath;
 
-	auto applyBrightness = [&](int percent) {
+	auto applyBrightness = [&](int percent)
+	{
 		if (haveWmi && inParamsTemplate && !methodsInstancePath.empty())
 		{
 			ComPtr<IWbemClassObject> inst;
@@ -824,7 +1271,14 @@ void BrightnessWorkerMain(SysStatusBrightnessWorker* worker)
 				VariantClear(&level);
 				BSTR path   = SysAllocString(methodsInstancePath.c_str());
 				BSTR method = SysAllocString(L"WmiSetBrightness");
-				if (wmi) wmi->ExecMethod(path, method, 0, nullptr, inst.ptr, nullptr, nullptr);
+				if (wmi) wmi->ExecMethod(
+					path,
+					method,
+					0,
+					nullptr,
+					inst.ptr,
+					nullptr,
+					nullptr);
 				SysFreeString(path);
 				SysFreeString(method);
 			}
@@ -832,21 +1286,36 @@ void BrightnessWorkerMain(SysStatusBrightnessWorker* worker)
 		else if (haveDdc && ddc.setMonitorBrightness && ddc.physicalMonitor)
 		{
 			DWORD minB = 0, curB = 0, maxB = 100;
-			if (ddc.getMonitorBrightness(ddc.physicalMonitor, &minB, &curB, &maxB) && maxB > minB)
+			if (ddc.getMonitorBrightness(ddc.physicalMonitor, &minB, &curB, &maxB) && maxB
+				> minB)
 			{
 				const DWORD target = minB + static_cast<DWORD>(
-					(static_cast<double>((std::clamp)(percent, 0, 100)) / 100.0) * (maxB - minB) + 0.5);
+					(static_cast<double>((std::clamp)(percent, 0, 100)) / 100.0) * (maxB -
+						minB) + 0.5);
 				ddc.setMonitorBrightness(ddc.physicalMonitor, target);
 			}
 		}
 	};
 
 	// WMI path: root\wmi → WmiMonitorBrightness (read) + event subscription.
-	if (SUCCEEDED(CoCreateInstance(kClsIdWbemLocator, nullptr, CLSCTX_INPROC_SERVER,
-		kIidIWbemLocator, reinterpret_cast<void**>(&locator))))
+	if (SUCCEEDED(
+		CoCreateInstance(
+			kClsIdWbemLocator,
+			nullptr,
+			CLSCTX_INPROC_SERVER,
+			kIidIWbemLocator,
+			reinterpret_cast<void **>(&locator))))
 	{
-		BSTR resource = SysAllocString(L"root\\wmi");
-		HRESULT hr = locator->ConnectServer(resource, nullptr, nullptr, nullptr, 0, nullptr, nullptr, &wmi);
+		BSTR    resource = SysAllocString(L"root\\wmi");
+		HRESULT hr       = locator->ConnectServer(
+			resource,
+			nullptr,
+			nullptr,
+			nullptr,
+			0,
+			nullptr,
+			nullptr,
+			&wmi);
 		SysFreeString(resource);
 		if (SUCCEEDED(hr) && wmi)
 		{
@@ -859,17 +1328,18 @@ void BrightnessWorkerMain(SysStatusBrightnessWorker* worker)
 			SysFreeString(query);
 			if (SUCCEEDED(hr) && rows)
 			{
-				IWbemClassObject* row = nullptr;
-				ULONG returned = 0;
+				IWbemClassObject *row      = nullptr;
+				ULONG             returned = 0;
 				if (SUCCEEDED(rows->Next(-1, 1, &row, &returned)) && returned > 0 && row)
 				{
 					VARIANT val{};
 					VariantInit(&val);
-					if (SUCCEEDED(row->Get(L"CurrentBrightness", 0, &val, nullptr, nullptr)))
+					if (SUCCEEDED(
+						row->Get(L"CurrentBrightness", 0, &val, nullptr, nullptr)))
 					{
 						int percent = -1;
-						if (val.vt == VT_UI1)      percent = val.bVal;
-						else if (val.vt == VT_I4)  percent = val.lVal;
+						if (val.vt == VT_UI1) percent = val.bVal;
+						else if (val.vt == VT_I4) percent = val.lVal;
 						else if (val.vt == VT_UI4) percent = static_cast<int>(val.ulVal);
 						if (percent >= 0)
 						{
@@ -889,27 +1359,37 @@ void BrightnessWorkerMain(SysStatusBrightnessWorker* worker)
 				// exec target must be a WmiMonitorBrightnessMethods INSTANCE.
 				ComPtr<IWbemClassObject> cls;
 				BSTR className = SysAllocString(L"WmiMonitorBrightnessMethods");
-				if (SUCCEEDED(wmi->GetObject(className, 0, nullptr, &cls, nullptr)) && cls)
+				if (SUCCEEDED(
+					wmi->GetObject(className, 0, nullptr, &cls, nullptr)) && cls)
 				{
 					ComPtr<IWbemClassObject> inParams;
 					BSTR methodName = SysAllocString(L"WmiSetBrightness");
-					if (SUCCEEDED(cls->GetMethod(methodName, 0, &inParams, nullptr)) && inParams)
+					if (SUCCEEDED(
+						cls->GetMethod(methodName, 0, &inParams, nullptr)) && inParams)
 					{
 						inParamsTemplate.ptr = inParams.ptr;
-						inParams.ptr = nullptr;
+						inParams.ptr         = nullptr;
 					}
 					SysFreeString(methodName);
 				}
 				SysFreeString(className);
 
 				ComPtr<IEnumWbemClassObject> methodRows;
-				BSTR wqlM = SysAllocString(L"WQL");
-				BSTR queryM = SysAllocString(L"SELECT * FROM WmiMonitorBrightnessMethods");
-				if (SUCCEEDED(wmi->ExecQuery(wqlM, queryM, 0x30, nullptr, &methodRows)) && methodRows)
+				BSTR                         wqlM   = SysAllocString(L"WQL");
+				BSTR                         queryM = SysAllocString(
+					L"SELECT * FROM WmiMonitorBrightnessMethods");
+				if (SUCCEEDED(
+					wmi->ExecQuery(
+						wqlM,
+						queryM,
+						0x30,
+						nullptr,
+						&methodRows)) && methodRows)
 				{
-					IWbemClassObject* row = nullptr;
-					ULONG returned = 0;
-					if (SUCCEEDED(methodRows->Next(-1, 1, &row, &returned)) && returned > 0 && row)
+					IWbemClassObject *row      = nullptr;
+					ULONG             returned = 0;
+					if (SUCCEEDED(methodRows->Next(-1, 1, &row, &returned)) && returned >
+						0 && row)
 					{
 						VARIANT pathVar{};
 						VariantInit(&pathVar);
@@ -926,10 +1406,16 @@ void BrightnessWorkerMain(SysStatusBrightnessWorker* worker)
 				SysFreeString(queryM);
 
 				// Async event subscription for Fn brightness keys.
-				sink = new BrightnessEventSink(worker);
-				BSTR wql2 = SysAllocString(L"WQL");
-				BSTR eventQuery = SysAllocString(L"SELECT * FROM WmiMonitorBrightnessEvent");
-				HRESULT eventHr = wmi->ExecNotificationQueryAsync(wql2, eventQuery, 0, nullptr, sink);
+				sink            = new BrightnessEventSink(worker);
+				BSTR wql2       = SysAllocString(L"WQL");
+				BSTR eventQuery = SysAllocString(
+					L"SELECT * FROM WmiMonitorBrightnessEvent");
+				HRESULT eventHr = wmi->ExecNotificationQueryAsync(
+					wql2,
+					eventQuery,
+					0,
+					nullptr,
+					sink);
 				SysFreeString(wql2);
 				SysFreeString(eventQuery);
 				eventQueryActive = SUCCEEDED(eventHr);
@@ -943,11 +1429,13 @@ void BrightnessWorkerMain(SysStatusBrightnessWorker* worker)
 		if (ddc.Load())
 		{
 			DWORD minB = 0, curB = 0, maxB = 0;
-			if (ddc.getMonitorBrightness(ddc.physicalMonitor, &minB, &curB, &maxB) && maxB > minB)
+			if (ddc.getMonitorBrightness(ddc.physicalMonitor, &minB, &curB, &maxB) && maxB
+				> minB)
 			{
-				haveDdc = true;
+				haveDdc           = true;
 				const int percent = static_cast<int>(
-					(static_cast<double>(curB - minB) / static_cast<double>(maxB - minB)) * 100.0 + 0.5);
+					(static_cast<double>(curB - minB) / static_cast<double>(maxB - minB))
+					* 100.0 + 0.5);
 				service->CommitBrightnessState(true, percent, false);
 			}
 		}
@@ -960,16 +1448,20 @@ void BrightnessWorkerMain(SysStatusBrightnessWorker* worker)
 	// 40ms debounce window. Event notifications arrive on COM threads.
 	for (;;)
 	{
-		HANDLE waits[2] = {worker->stopEvent, worker->writeEvent};
-		const DWORD woke = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+		HANDLE      waits[2] = {worker->stopEvent, worker->writeEvent};
+		const DWORD woke     = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
 		if (woke == WAIT_OBJECT_0) break;
 
 		// Debounce: wait a beat, then apply the LATEST requested level once.
 		Sleep(40);
-		const int percent = worker->pendingPercent.exchange(-1, std::memory_order_acq_rel);
+		const int percent = worker->pendingPercent.exchange(
+			-1,
+			std::memory_order_acq_rel);
 		if (percent >= 0 && (haveWmi || haveDdc))
 		{
-			if (haveWmi) worker->selfWritePercent.store(percent, std::memory_order_release);
+			if (haveWmi) worker->selfWritePercent.store(
+				percent,
+				std::memory_order_release);
 			applyBrightness(percent);
 			service->CommitBrightnessState(true, percent, false);
 		}
@@ -990,20 +1482,34 @@ void BrightnessWorkerMain(SysStatusBrightnessWorker* worker)
 struct WlanApi
 {
 	HMODULE module{nullptr};
-	using WlanOpenHandleFn = DWORD(WINAPI*)(DWORD, void*, DWORD*, HANDLE*);
-	using WlanEnumInterfacesFn = DWORD(WINAPI*)(HANDLE, void*, void**);
-	using WlanQueryInterfaceFn = DWORD(WINAPI*)(HANDLE, const GUID*, DWORD, void*, DWORD*, void**, DWORD*);
-	using WlanRegisterNotificationFn = DWORD(WINAPI*)(HANDLE, DWORD, BOOL, void*, void*, void*, DWORD*);
-	using WlanCloseHandleFn = DWORD(WINAPI*)(HANDLE, void*);
-	using WlanFreeMemoryFn = void(WINAPI*)(void*);
+	using WlanOpenHandleFn     = DWORD(WINAPI *)(DWORD, void *, DWORD *, HANDLE *);
+	using WlanEnumInterfacesFn = DWORD(WINAPI *)(HANDLE, void *, void **);
+	using WlanQueryInterfaceFn = DWORD(WINAPI *)(
+		HANDLE,
+		const GUID *,
+		DWORD,
+		void *,
+		DWORD *,
+		void **,
+		DWORD *);
+	using WlanRegisterNotificationFn = DWORD(WINAPI *)(
+		HANDLE,
+		DWORD,
+		BOOL,
+		void *,
+		void *,
+		void *,
+		DWORD *);
+	using WlanCloseHandleFn = DWORD(WINAPI *)(HANDLE, void *);
+	using WlanFreeMemoryFn  = void(WINAPI *)(void *);
 
-	WlanOpenHandleFn   openHandle{nullptr};
-	WlanEnumInterfacesFn enumInterfaces{nullptr};
-	WlanQueryInterfaceFn queryInterface{nullptr};
+	WlanOpenHandleFn           openHandle{nullptr};
+	WlanEnumInterfacesFn       enumInterfaces{nullptr};
+	WlanQueryInterfaceFn       queryInterface{nullptr};
 	WlanRegisterNotificationFn registerNotification{nullptr};
-	WlanCloseHandleFn    closeHandle{nullptr};
-	WlanFreeMemoryFn     freeMemory{nullptr};
-	bool                 loaded{false};
+	WlanCloseHandleFn          closeHandle{nullptr};
+	WlanFreeMemoryFn           freeMemory{nullptr};
+	bool                       loaded{false};
 
 	bool Load()
 	{
@@ -1011,13 +1517,25 @@ struct WlanApi
 		loaded = true;
 		module = LoadLibraryW(L"wlanapi.dll");
 		if (!module) return false;
-		openHandle   = reinterpret_cast<WlanOpenHandleFn>(GetProcAddress(module, "WlanOpenHandle"));
-		enumInterfaces = reinterpret_cast<WlanEnumInterfacesFn>(GetProcAddress(module, "WlanEnumInterfaces"));
-		queryInterface = reinterpret_cast<WlanQueryInterfaceFn>(GetProcAddress(module, "WlanQueryInterface"));
-		registerNotification = reinterpret_cast<WlanRegisterNotificationFn>(GetProcAddress(module, "WlanRegisterNotification"));
-		closeHandle    = reinterpret_cast<WlanCloseHandleFn>(GetProcAddress(module, "WlanCloseHandle"));
-		freeMemory     = reinterpret_cast<WlanFreeMemoryFn>(GetProcAddress(module, "WlanFreeMemory"));
-		return openHandle && enumInterfaces && queryInterface && closeHandle && freeMemory;
+		openHandle = reinterpret_cast<WlanOpenHandleFn>(GetProcAddress(
+			module,
+			"WlanOpenHandle"));
+		enumInterfaces = reinterpret_cast<WlanEnumInterfacesFn>(GetProcAddress(
+			module,
+			"WlanEnumInterfaces"));
+		queryInterface = reinterpret_cast<WlanQueryInterfaceFn>(GetProcAddress(
+			module,
+			"WlanQueryInterface"));
+		registerNotification = reinterpret_cast<WlanRegisterNotificationFn>(
+			GetProcAddress(module, "WlanRegisterNotification"));
+		closeHandle = reinterpret_cast<WlanCloseHandleFn>(GetProcAddress(
+			module,
+			"WlanCloseHandle"));
+		freeMemory = reinterpret_cast<WlanFreeMemoryFn>(GetProcAddress(
+			module,
+			"WlanFreeMemory"));
+		return openHandle && enumInterfaces && queryInterface && closeHandle &&
+				freeMemory;
 	}
 };
 
@@ -1026,8 +1544,8 @@ struct WlanApi
 // read matter, but the whole prefix must match the ABI).
 struct WlanDot11Ssid
 {
-	ULONG  uSSIDLength;
-	UCHAR  ucSSID[32];
+	ULONG uSSIDLength;
+	UCHAR ucSSID[32];
 };
 
 struct WlanAssociationAttributes
@@ -1052,11 +1570,11 @@ struct WlanSecurityAttributes
 
 struct WlanConnectionAttributes
 {
-	UINT isState;
-	UINT wlanConnectionMode;
-	wchar_t strProfileName[256];
+	UINT                      isState;
+	UINT                      wlanConnectionMode;
+	wchar_t                   strProfileName[256];
 	WlanAssociationAttributes wlanAssociationAttributes;
-	WlanSecurityAttributes wlanSecurityAttributes;
+	WlanSecurityAttributes    wlanSecurityAttributes;
 };
 
 struct WlanInterfaceInfo
@@ -1068,17 +1586,17 @@ struct WlanInterfaceInfo
 
 struct WlanInterfaceInfoList
 {
-	DWORD dwNumberOfItems;
-	DWORD dwIndex;
+	DWORD             dwNumberOfItems;
+	DWORD             dwIndex;
 	WlanInterfaceInfo interfaceInfo[1];
 };
 
 constexpr DWORD kWlanIntfOpcodeCurrentConnection = 7;
-constexpr UINT  kWlanInterfaceStateConnected = 1;
+constexpr UINT  kWlanInterfaceStateConnected     = 1;
 
 struct NetworkNotifyContext
 {
-	SystemStatusService* service{nullptr};
+	SystemStatusService *service{nullptr};
 	WlanApi              api;
 	bool                 wlanUsable{false};
 	HANDLE               wlanClient{nullptr};
@@ -1092,7 +1610,7 @@ NetworkNotifyContext g_networkCtx;
 
 // Reads the live network state. Callable from any thread (iphlpapi/wlanapi
 // are thread-safe); writes nothing itself.
-void QueryNetworkState(NetworkKind& kind, int& signal, std::wstring& name)
+void QueryNetworkState(NetworkKind &kind, int &signal, std::wstring &name)
 {
 	kind   = NetworkKind::Offline;
 	signal = 0;
@@ -1100,42 +1618,68 @@ void QueryNetworkState(NetworkKind& kind, int& signal, std::wstring& name)
 
 	if (g_networkCtx.wlanUsable)
 	{
-		HANDLE client = nullptr;
-		DWORD negotiated = 0;
-		if (g_networkCtx.api.openHandle(2, nullptr, &negotiated, &client) == ERROR_SUCCESS && client)
+		HANDLE client     = nullptr;
+		DWORD  negotiated = 0;
+		if (g_networkCtx.api.openHandle(2, nullptr, &negotiated, &client) == ERROR_SUCCESS
+			&& client)
 		{
-			WlanInterfaceInfoList* list = nullptr;
-			if (g_networkCtx.api.enumInterfaces(client, nullptr, reinterpret_cast<void**>(&list)) == ERROR_SUCCESS && list)
+			WlanInterfaceInfoList *list = nullptr;
+			if (g_networkCtx.api.enumInterfaces(
+				client,
+				nullptr,
+				reinterpret_cast<void **>(&list)) == ERROR_SUCCESS && list)
 			{
 				for (DWORD i = 0; i < list->dwNumberOfItems; ++i)
 				{
 					DWORD dataSize = 0;
-					void* data = nullptr;
-					DWORD opcode = 0;
-					if (g_networkCtx.api.queryInterface(client, &list->interfaceInfo[i].interfaceGuid,
-						kWlanIntfOpcodeCurrentConnection, nullptr, &dataSize, &data, &opcode) != ERROR_SUCCESS || !data)
+					void *data     = nullptr;
+					DWORD opcode   = 0;
+					if (g_networkCtx.api.queryInterface(
+						client,
+						&list->interfaceInfo[i].interfaceGuid,
+						kWlanIntfOpcodeCurrentConnection,
+						nullptr,
+						&dataSize,
+						&data,
+						&opcode) != ERROR_SUCCESS || !data)
 						continue;
 					if (dataSize >= sizeof(WlanConnectionAttributes))
 					{
-						auto* conn = static_cast<WlanConnectionAttributes*>(data);
+						auto *conn = static_cast<WlanConnectionAttributes *>(data);
 						if (conn->isState == kWlanInterfaceStateConnected)
 						{
-							kind = NetworkKind::Wifi;
-							signal = static_cast<int>((std::min)(100ul, conn->wlanAssociationAttributes.wlanSignalQuality));
-							const ULONG ssidLen = (std::min)(conn->wlanAssociationAttributes.dot11Ssid.uSSIDLength, 32ul);
-							std::string ssidBytes(reinterpret_cast<const char*>(conn->wlanAssociationAttributes.dot11Ssid.ucSSID),
+							kind   = NetworkKind::Wifi;
+							signal = static_cast<int>((std::min)(
+								100ul,
+								conn->wlanAssociationAttributes.wlanSignalQuality));
+							const ULONG ssidLen = (std::min)(
+								conn->wlanAssociationAttributes.dot11Ssid.uSSIDLength,
+								32ul);
+							std::string ssidBytes(
+								reinterpret_cast<const char *>(conn->
+									wlanAssociationAttributes.dot11Ssid.ucSSID),
 								static_cast<size_t>(ssidLen));
 							// SSIDs are technically arbitrary bytes; UTF-8 is the
 							// de-facto modern encoding.
 							if (!ssidBytes.empty())
 							{
-								int len = MultiByteToWideChar(CP_UTF8, 0,
-									ssidBytes.data(), static_cast<int>(ssidBytes.size()), nullptr, 0);
+								int len = MultiByteToWideChar(
+									CP_UTF8,
+									0,
+									ssidBytes.data(),
+									static_cast<int>(ssidBytes.size()),
+									nullptr,
+									0);
 								if (len > 0)
 								{
 									name.resize(static_cast<size_t>(len));
-									MultiByteToWideChar(CP_UTF8, 0,
-										ssidBytes.data(), static_cast<int>(ssidBytes.size()), name.data(), len);
+									MultiByteToWideChar(
+										CP_UTF8,
+										0,
+										ssidBytes.data(),
+										static_cast<int>(ssidBytes.size()),
+										name.data(),
+										len);
 								}
 								else
 								{
@@ -1161,12 +1705,12 @@ void QueryNetworkState(NetworkKind& kind, int& signal, std::wstring& name)
 
 	// Wired probe: an Ethernet-type interface that is operationally up and
 	// media-connected counts as online even when Wi-Fi is absent or down.
-	MIB_IF_TABLE2* table = nullptr;
+	MIB_IF_TABLE2 *table = nullptr;
 	if (GetIfTable2(&table) == NO_ERROR && table)
 	{
 		for (ULONG i = 0; i < table->NumEntries; ++i)
 		{
-			const MIB_IF_ROW2& row = table->Table[i];
+			const MIB_IF_ROW2 &row = table->Table[i];
 			if (row.Type != IF_TYPE_ETHERNET_CSMACD) continue;
 			if (row.OperStatus != IfOperStatusUp) continue;
 			if (row.MediaConnectState != MediaConnectStateConnected) continue;
@@ -1180,12 +1724,15 @@ void QueryNetworkState(NetworkKind& kind, int& signal, std::wstring& name)
 
 
 // Callbacks only wake the worker; network discovery may block in drivers.
-void CALLBACK WlanNotificationShim(void* /*data*/, void* /*context*/)
+void CALLBACK WlanNotificationShim(void * /*data*/, void * /*context*/)
 {
 	if (g_networkCtx.wakeEvent) SetEvent(g_networkCtx.wakeEvent);
 }
 
-void CALLBACK IpInterfaceChangeShim(void* context, MIB_IPINTERFACE_ROW* /*row*/, MIB_NOTIFICATION_TYPE /*type*/)
+void CALLBACK IpInterfaceChangeShim(
+	void *context,
+	MIB_IPINTERFACE_ROW * /*row*/,
+	MIB_NOTIFICATION_TYPE /*type*/)
 {
 	if (context && g_networkCtx.wakeEvent) SetEvent(g_networkCtx.wakeEvent);
 }
@@ -1205,8 +1752,8 @@ ImeProbeResult ProbeImeState(HWND fg)
 
 	DWORD tid = GetWindowThreadProcessId(fg, nullptr);
 	if (!tid) return result;
-	HKL layout = GetKeyboardLayout(tid);
-	const LANGID langid = LOWORD(reinterpret_cast<UINT_PTR>(layout));
+	HKL          layout  = GetKeyboardLayout(tid);
+	const LANGID langid  = LOWORD(reinterpret_cast<UINT_PTR>(layout));
 	const UINT   primary = PRIMARYLANGID(langid);
 
 	// Layout-level label: ISO-639 two letters, uppercased. This is the honest
@@ -1214,11 +1761,15 @@ ImeProbeResult ProbeImeState(HWND fg)
 	std::wstring layoutLabel;
 	{
 		wchar_t iso[8]{};
-		LCID lcid = MAKELCID(langid, SORT_DEFAULT);
-		if (GetLocaleInfoW(lcid, LOCALE_SISO639LANGNAME, iso, static_cast<int>(std::size(iso))) > 0)
+		LCID    lcid = MAKELCID(langid, SORT_DEFAULT);
+		if (GetLocaleInfoW(
+			lcid,
+			LOCALE_SISO639LANGNAME,
+			iso,
+			static_cast<int>(std::size(iso))) > 0)
 		{
 			layoutLabel = iso;
-			for (auto& ch : layoutLabel)
+			for (auto &ch: layoutLabel)
 				ch = static_cast<wchar_t>(std::towupper(ch));
 			if (layoutLabel.size() > 2) layoutLabel.resize(2);
 		}
@@ -1242,8 +1793,14 @@ ImeProbeResult ProbeImeState(HWND fg)
 		if (imeWnd)
 		{
 			DWORD_PTR openStatus = 0;
-			if (SendMessageTimeoutW(imeWnd, WM_IME_CONTROL, kImcGetOpenStatus, 0,
-				SMTO_ABORTIFHUNG, 30, &openStatus))
+			if (SendMessageTimeoutW(
+				imeWnd,
+				WM_IME_CONTROL,
+				kImcGetOpenStatus,
+				0,
+				SMTO_ABORTIFHUNG,
+				30,
+				&openStatus))
 			{
 				if (!openStatus)
 				{
@@ -1252,10 +1809,18 @@ ImeProbeResult ProbeImeState(HWND fg)
 					return result;
 				}
 				DWORD_PTR conversion = 0;
-				if (SendMessageTimeoutW(imeWnd, WM_IME_CONTROL, kImcGetConversionMode, 0,
-					SMTO_ABORTIFHUNG, 30, &conversion))
+				if (SendMessageTimeoutW(
+					imeWnd,
+					WM_IME_CONTROL,
+					kImcGetConversionMode,
+					0,
+					SMTO_ABORTIFHUNG,
+					30,
+					&conversion))
 				{
-					result.state = (conversion & IME_CMODE_NATIVE) ? ImeIndicatorState::Chinese : ImeIndicatorState::English;
+					result.state = (conversion & IME_CMODE_NATIVE)
+						               ? ImeIndicatorState::Chinese
+						               : ImeIndicatorState::English;
 					result.label = (conversion & IME_CMODE_NATIVE) ? L"中" : L"EN";
 					return result;
 				}
@@ -1273,17 +1838,18 @@ ImeProbeResult ProbeImeState(HWND fg)
 
 void SystemStatusService::QueryAndCommitNetwork()
 {
-	NetworkKind kind = NetworkKind::Offline;
-	int         signal = 0;
+	NetworkKind  kind   = NetworkKind::Offline;
+	int          signal = 0;
 	std::wstring name;
 	QueryNetworkState(kind, signal, name);
 
 	bool changed;
 	{
 		std::lock_guard lk(mtx_);
-		changed = snap_.networkKind != kind || snap_.wifiSignal != signal || snap_.networkName != name;
+		changed = snap_.networkKind != kind || snap_.wifiSignal != signal || snap_.
+				networkName != name;
 		snap_.networkKind = kind;
-		snap_.wifiSignal = signal;
+		snap_.wifiSignal  = signal;
 		snap_.networkName = std::move(name);
 	}
 	if (changed && notifyHwnd_)
@@ -1310,41 +1876,57 @@ bool SystemStatusService::Start(HWND notifyHwnd)
 	notifyHwnd_ = notifyHwnd;
 
 	// Audio worker (STA thread, owns WASAPI bindings).
-	audio_ = new SysStatusAudioWorker();
+	audio_            = new SysStatusAudioWorker();
 	audio_->service   = this;
 	audio_->stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 	audio_->thread    = std::thread(AudioWorkerMain, audio_);
 
 	// Brightness worker (MTA thread, owns WMI/DDC-CI).
-	brightness_ = new SysStatusBrightnessWorker();
+	brightness_             = new SysStatusBrightnessWorker();
 	brightness_->service    = this;
 	brightness_->stopEvent  = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 	brightness_->writeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 	brightness_->thread     = std::thread(BrightnessWorkerMain, brightness_);
 
 	// Network callbacks signal a worker instead of querying on the UI thread.
-	g_networkCtx.service = this;
+	g_networkCtx.service    = this;
 	g_networkCtx.wlanUsable = g_networkCtx.api.Load();
-	g_networkCtx.wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-	g_networkCtx.stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-	g_networkCtx.thread = std::thread([this] {
-		HANDLE waits[] = {g_networkCtx.stopEvent, g_networkCtx.wakeEvent};
-		while (WaitForMultipleObjects(2, waits, FALSE, INFINITE) == WAIT_OBJECT_0 + 1)
-			QueryAndCommitNetwork();
-	});
+	g_networkCtx.wakeEvent  = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+	g_networkCtx.stopEvent  = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	g_networkCtx.thread     = std::thread(
+		[this]
+		{
+			HANDLE waits[] = {g_networkCtx.stopEvent, g_networkCtx.wakeEvent};
+			while (WaitForMultipleObjects(2, waits, FALSE, INFINITE) == WAIT_OBJECT_0 + 1)
+				QueryAndCommitNetwork();
+		});
 	if (g_networkCtx.wlanUsable && g_networkCtx.api.registerNotification)
 	{
 		DWORD negotiated = 0;
-		if (g_networkCtx.api.openHandle(2, nullptr, &negotiated, &g_networkCtx.wlanClient) == ERROR_SUCCESS
+		if (g_networkCtx.api.openHandle(
+				2,
+				nullptr,
+				&negotiated,
+				&g_networkCtx.wlanClient) == ERROR_SUCCESS
 			&& g_networkCtx.wlanClient)
 		{
 			// WLAN_NOTIFICATION_SOURCE_ACM = 0x00000008
-			g_networkCtx.api.registerNotification(g_networkCtx.wlanClient, 0x00000008, FALSE,
-				reinterpret_cast<void*>(&WlanNotificationShim), nullptr, nullptr, nullptr);
+			g_networkCtx.api.registerNotification(
+				g_networkCtx.wlanClient,
+				0x00000008,
+				FALSE,
+				reinterpret_cast<void *>(&WlanNotificationShim),
+				nullptr,
+				nullptr,
+				nullptr);
 		}
 	}
-	NotifyIpInterfaceChange(AF_UNSPEC, reinterpret_cast<PIPINTERFACE_CHANGE_CALLBACK>(&IpInterfaceChangeShim),
-		this, FALSE, &g_networkCtx.ipChangeHandle);
+	NotifyIpInterfaceChange(
+		AF_UNSPEC,
+		reinterpret_cast<PIPINTERFACE_CHANGE_CALLBACK>(&IpInterfaceChangeShim),
+		this,
+		FALSE,
+		&g_networkCtx.ipChangeHandle);
 
 	// Initial reads: everything the pollers cover, right now.
 	PollPower();
@@ -1390,7 +1972,7 @@ void SystemStatusService::Stop()
 		CloseHandle(g_networkCtx.wakeEvent);
 		g_networkCtx.stopEvent = nullptr;
 		g_networkCtx.wakeEvent = nullptr;
-		g_networkCtx.service = nullptr;
+		g_networkCtx.service   = nullptr;
 	}
 	notifyHwnd_ = nullptr;
 }
@@ -1421,7 +2003,9 @@ void SystemStatusService::ToggleMute(bool showOsd)
 void SystemStatusService::SetBrightnessPercent(int percent)
 {
 	if (!brightness_) return;
-	brightness_->pendingPercent.store((std::clamp)(percent, 0, 100), std::memory_order_release);
+	brightness_->pendingPercent.store(
+		(std::clamp)(percent, 0, 100),
+		std::memory_order_release);
 	SetEvent(brightness_->writeEvent);
 	// The hardware worker publishes the applied value after the debounce.
 }
@@ -1435,11 +2019,23 @@ void SystemStatusService::ToggleInputMethod(HWND targetFgHwnd)
 	if (imeWnd)
 	{
 		DWORD_PTR openStatus = 0;
-		if (SendMessageTimeoutW(imeWnd, WM_IME_CONTROL, kImcGetOpenStatus, 0,
-			SMTO_ABORTIFHUNG, 30, &openStatus))
+		if (SendMessageTimeoutW(
+			imeWnd,
+			WM_IME_CONTROL,
+			kImcGetOpenStatus,
+			0,
+			SMTO_ABORTIFHUNG,
+			30,
+			&openStatus))
 		{
-			SendMessageTimeoutW(imeWnd, WM_IME_CONTROL, kImcSetOpenStatus,
-				openStatus ? 0 : 1, SMTO_ABORTIFHUNG, 30, nullptr);
+			SendMessageTimeoutW(
+				imeWnd,
+				WM_IME_CONTROL,
+				kImcSetOpenStatus,
+				openStatus ? 0 : 1,
+				SMTO_ABORTIFHUNG,
+				30,
+				nullptr);
 			PollImeNow(target);
 			return;
 		}
@@ -1455,33 +2051,43 @@ void SystemStatusService::NotifyPowerBroadcast()
 
 // --- commit helpers called by the workers --------------------------------------
 
-void SystemStatusService::CommitAudioState(bool available, bool muted, float volume,
-	const std::wstring& deviceName)
+void SystemStatusService::CommitAudioState(
+	bool                available,
+	bool                muted,
+	float               volume,
+	const std::wstring &deviceName)
 {
 	volume = (std::clamp)(volume, 0.f, 1.f);
 	bool changed;
 	{
-		std::lock_guard lk(mtx_);
-		const std::wstring& name = (!available || !deviceName.empty()) ? deviceName : snap_.audioDeviceName;
-		changed = snap_.audioAvailable != available || snap_.muted != muted || snap_.volume != volume || snap_.audioDeviceName != name;
+		std::lock_guard     lk(mtx_);
+		const std::wstring &name = (!available || !deviceName.empty())
+			                           ? deviceName
+			                           : snap_.audioDeviceName;
+		changed = snap_.audioAvailable != available || snap_.muted != muted || snap_.
+				volume != volume || snap_.audioDeviceName != name;
 		snap_.audioAvailable = available;
-		snap_.muted = muted;
-		snap_.volume = volume;
+		snap_.muted          = muted;
+		snap_.volume         = volume;
 		if (!available || !deviceName.empty()) snap_.audioDeviceName = deviceName;
 	}
 	if (changed && notifyHwnd_)
 		PostMessageW(notifyHwnd_, WM_APP_SYS_STATUS_CHANGED, 0, 0);
 }
 
-void SystemStatusService::CommitBrightnessState(bool supported, int percent, bool osdEvent)
+void SystemStatusService::CommitBrightnessState(
+	bool supported,
+	int  percent,
+	bool osdEvent)
 {
 	percent = (std::clamp)(percent, 0, 100);
 	bool changed;
 	{
 		std::lock_guard lk(mtx_);
-		changed = snap_.brightnessSupported != supported || snap_.brightnessPercent != percent;
+		changed = snap_.brightnessSupported != supported || snap_.brightnessPercent !=
+				percent;
 		snap_.brightnessSupported = supported;
-		snap_.brightnessPercent = percent;
+		snap_.brightnessPercent   = percent;
 	}
 	if (changed && notifyHwnd_)
 		PostMessageW(notifyHwnd_, WM_APP_SYS_STATUS_CHANGED, 0, 0);
@@ -1504,32 +2110,41 @@ void SystemStatusService::PollPower()
 	if (!GetSystemPowerStatus(&sps)) return;
 
 	const bool hasBattery = (sps.BatteryFlag & 128) == 0 && sps.BatteryFlag != 255;
-	const bool charging = hasBattery && (sps.BatteryFlag & 8) != 0;
-	const int percent = sps.BatteryLifePercent == 255 ? 100
-		: (std::clamp)(static_cast<int>(sps.BatteryLifePercent), 0, 100);
+	const bool charging   = hasBattery && (sps.BatteryFlag & 8) != 0;
+	const int  percent    = sps.BatteryLifePercent == 255
+		                        ? 100
+		                        : (std::clamp)(
+			                        static_cast<int>(sps.BatteryLifePercent),
+			                        0,
+			                        100);
 	bool changed;
 	{
 		std::lock_guard lk(mtx_);
-		changed = snap_.hasBattery != hasBattery || snap_.charging != charging || snap_.batteryPercent != percent;
-		snap_.hasBattery = hasBattery;
-		snap_.charging = charging;
+		changed = snap_.hasBattery != hasBattery || snap_.charging != charging || snap_.
+				batteryPercent != percent;
+		snap_.hasBattery     = hasBattery;
+		snap_.charging       = charging;
 		snap_.batteryPercent = percent;
 	}
 	if (changed && notifyHwnd_)
 		PostMessageW(notifyHwnd_, WM_APP_SYS_STATUS_CHANGED, 0, 0);
 }
 
-void SystemStatusService::CommitImeState(ImeIndicatorState state, std::wstring shortLabel,
-	std::wstring displayName, bool hasModeToggle)
+void SystemStatusService::CommitImeState(
+	ImeIndicatorState state,
+	std::wstring      shortLabel,
+	std::wstring      displayName,
+	bool              hasModeToggle)
 {
 	bool changed;
 	{
 		std::lock_guard lk(mtx_);
 		changed = snap_.imeState != state || snap_.imeShortLabel != shortLabel
-			|| snap_.imeDisplayName != displayName || snap_.imeHasModeToggle != hasModeToggle;
-		snap_.imeState = state;
-		snap_.imeShortLabel = std::move(shortLabel);
-		snap_.imeDisplayName = std::move(displayName);
+				|| snap_.imeDisplayName != displayName || snap_.imeHasModeToggle !=
+				hasModeToggle;
+		snap_.imeState         = state;
+		snap_.imeShortLabel    = std::move(shortLabel);
+		snap_.imeDisplayName   = std::move(displayName);
 		snap_.imeHasModeToggle = hasModeToggle;
 	}
 	if (changed && notifyHwnd_)
@@ -1542,7 +2157,7 @@ void SystemStatusService::PollIme(HWND fgHwnd)
 	// IMM32 poller would otherwise clobber precise TSF state every 2s.
 	if (externalImeProvider_.load(std::memory_order_acquire)) return;
 	ImeProbeResult probe = ProbeImeState(fgHwnd);
-	bool changed;
+	bool           changed;
 	{
 		std::lock_guard lk(mtx_);
 		changed = snap_.imeState != probe.state || snap_.imeShortLabel != probe.label;
@@ -1562,6 +2177,7 @@ void SystemStatusService::PollTick(HWND fgHwnd)
 {
 	++pollTickCount_;
 	PollImeNow(fgHwnd);
-	if (pollTickCount_ % 7 == 1 && g_networkCtx.wakeEvent) SetEvent(g_networkCtx.wakeEvent);
-	if (pollTickCount_ % 15 == 1) PollPower();             // ~30s cadence
+	if (pollTickCount_ % 7 == 1 && g_networkCtx.wakeEvent) SetEvent(
+		g_networkCtx.wakeEvent);
+	if (pollTickCount_ % 15 == 1) PollPower(); // ~30s cadence
 }

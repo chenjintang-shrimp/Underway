@@ -31,34 +31,37 @@ import shell.log;
 // officially supported path.
 // ---------------------------------------------------------------------------
 
-export constexpr float kAltTabCardW   = 200.f;
-export constexpr float kAltTabCardH   = 156.f;
-export constexpr float kAltTabCardGap = 12.f;
-export constexpr float kAltTabPadX    = 18.f;
-export constexpr float kAltTabPadTop  = 18.f;
+export constexpr float kAltTabCardW      = 200.f;
+export constexpr float kAltTabCardH      = 156.f;
+export constexpr float kAltTabCardGap    = 12.f;
+export constexpr float kAltTabPadX       = 18.f;
+export constexpr float kAltTabPadTop     = 18.f;
 export constexpr int   kAltTabMaxVisible = 5;
 export constexpr float kAltTabThumbBarH  = 28.f; // in-card bottom icon+title strip
 
 export struct AltTabLayout
 {
-	Rect  windowRectDip;            // window-sized rect in DIP, origin at the client top-left
-	int   visibleStart{0};
-	int   visibleCount{0};
-	std::vector<Rect> cardRects;      // length visibleCount, window DIP coordinates
-	std::vector<Rect> thumbRects;     // per-card live thumbnail slots
-	std::vector<Rect> cardIconRects;  // per-card 18x18 bottom-strip icon
+	Rect windowRectDip; // window-sized rect in DIP, origin at the client top-left
+	int visibleStart{0};
+	int visibleCount{0};
+	std::vector<Rect> cardRects; // length visibleCount, window DIP coordinates
+	std::vector<Rect> thumbRects; // per-card live thumbnail slots
+	std::vector<Rect> cardIconRects; // per-card 18x18 bottom-strip icon
 	std::vector<Rect> cardTitleRects; // per-card bottom-strip title text
 };
 
 // Pure layout: horizontal card strip of at most kAltTabMaxVisible cards, the
 // viewport following the selection one card at a time. Every formula is
 // unit-tested offline; the window class consumes the result verbatim.
-export inline AltTabLayout ComputeAltTabLayout(int itemCount, int selectedIndex, int prevVisibleStart)
+export inline AltTabLayout ComputeAltTabLayout(
+	int itemCount,
+	int selectedIndex,
+	int prevVisibleStart)
 {
 	AltTabLayout L{};
-	const int count = (std::max)(0, itemCount);
-	const int visibleCount = (std::min)(count, kAltTabMaxVisible);
-	const int maxStart = (std::max)(0, count - visibleCount);
+	const int    count        = (std::max)(0, itemCount);
+	const int    visibleCount = (std::min)(count, kAltTabMaxVisible);
+	const int    maxStart     = (std::max)(0, count - visibleCount);
 
 	int start = (std::clamp)(prevVisibleStart, 0, maxStart);
 	if (visibleCount > 0)
@@ -73,27 +76,39 @@ export inline AltTabLayout ComputeAltTabLayout(int itemCount, int selectedIndex,
 	L.visibleCount = visibleCount;
 
 	const float contentW = visibleCount > 0
-		? static_cast<float>(visibleCount) * kAltTabCardW + static_cast<float>(visibleCount - 1) * kAltTabCardGap
-		: 0.f;
+		                       ? static_cast<float>(visibleCount) * kAltTabCardW +
+		                       static_cast<float>(visibleCount - 1) * kAltTabCardGap
+		                       : 0.f;
 	const float windowW = contentW + 2.f * kAltTabPadX;
 	// No footer row: the accent ring and the thumbnails already answer which
 	// window is selected — repeating it as text is redundant chrome. Padding
 	// stays symmetric top and bottom. An empty session degenerates to a bare
 	// strip shell without card height.
 	const float windowH = 2.f * kAltTabPadTop + (visibleCount > 0 ? kAltTabCardH : 0.f);
-	L.windowRectDip = Rect{0.f, 0.f, windowW, windowH};
+	L.windowRectDip     = Rect{0.f, 0.f, windowW, windowH};
 
 	for (int i = 0; i < visibleCount; ++i)
 	{
-		const float cardX = kAltTabPadX + static_cast<float>(i) * (kAltTabCardW + kAltTabCardGap);
+		const float cardX = kAltTabPadX + static_cast<float>(i) * (kAltTabCardW +
+			kAltTabCardGap);
 		const Rect card{cardX, kAltTabPadTop, kAltTabCardW, kAltTabCardH};
 		L.cardRects.push_back(card);
-		L.thumbRects.push_back(Rect{card.x + 4.f, card.y + 4.f,
-			card.w - 8.f, card.h - 8.f - kAltTabThumbBarH});
+		L.thumbRects.push_back(
+			Rect{
+				card.x + 4.f,
+				card.y + 4.f,
+				card.w - 8.f,
+				card.h - 8.f - kAltTabThumbBarH
+			});
 		const Rect icon{card.x + 8.f, card.Bottom() - kAltTabThumbBarH + 5.f, 18.f, 18.f};
 		L.cardIconRects.push_back(icon);
-		L.cardTitleRects.push_back(Rect{icon.Right() + 6.f, card.Bottom() - kAltTabThumbBarH + 2.f,
-			(std::max)(0.f, card.Right() - 8.f - (icon.Right() + 6.f)), 24.f});
+		L.cardTitleRects.push_back(
+			Rect{
+				icon.Right() + 6.f,
+				card.Bottom() - kAltTabThumbBarH + 2.f,
+				(std::max)(0.f, card.Right() - 8.f - (icon.Right() + 6.f)),
+				24.f
+			});
 	}
 	return L;
 }
@@ -104,12 +119,17 @@ export inline Rect FitRectAspect(Rect container, int srcW, int srcH)
 {
 	if (srcW <= 0 || srcH <= 0 || container.w <= 0.f || container.h <= 0.f)
 		return container;
-	const float sw = static_cast<float>(srcW);
-	const float sh = static_cast<float>(srcH);
+	const float sw    = static_cast<float>(srcW);
+	const float sh    = static_cast<float>(srcH);
 	const float scale = (std::min)(container.w / sw, container.h / sh);
-	const float w = sw * scale;
-	const float h = sh * scale;
-	return Rect{container.x + (container.w - w) * 0.5f, container.y + (container.h - h) * 0.5f, w, h};
+	const float w     = sw * scale;
+	const float h     = sh * scale;
+	return Rect{
+		container.x + (container.w - w) * 0.5f,
+		container.y + (container.h - h) * 0.5f,
+		w,
+		h
+	};
 }
 
 // The classic quick-flip invariant: with the MRU-most-recent window being
@@ -125,14 +145,14 @@ export inline int InitialAltTabSelection(int itemCount, bool firstItemIsForegrou
 // (or for minimized windows, whose thumbnails are unreliable) the plate
 // carries a centered 44x44 application icon instead.
 export void RenderAltTabContents(
-	UiContext& ui,
-	const AltTabLayout& layout,
-	const std::vector<RunningWindowInfo>& items,
-	int selectedIndex,
-	int hoveredVisibleIdx,
-	bool drawThumbPlaceholders)
+	UiContext &                           ui,
+	const AltTabLayout &                  layout,
+	const std::vector<RunningWindowInfo> &items,
+	int                                   selectedIndex,
+	int                                   hoveredVisibleIdx,
+	bool                                  drawThumbPlaceholders)
 {
-	auto& d2d = ui.d2d;
+	auto &d2d = ui.d2d;
 
 	// Solid popover-dark strip with a hairline 10% white rim, rounded like
 	// the DWMWCP_ROUND corner preference the live window carries.
@@ -143,9 +163,9 @@ export void RenderAltTabContents(
 	{
 		const int idx = layout.visibleStart + i;
 		if (idx < 0 || static_cast<size_t>(idx) >= items.size()) continue;
-		const RunningWindowInfo& item = items[static_cast<size_t>(idx)];
-		const Rect card  = layout.cardRects[static_cast<size_t>(i)];
-		const Rect thumb = layout.thumbRects[static_cast<size_t>(i)];
+		const RunningWindowInfo &item  = items[static_cast<size_t>(idx)];
+		const Rect               card  = layout.cardRects[static_cast<size_t>(i)];
+		const Rect               thumb = layout.thumbRects[static_cast<size_t>(i)];
 
 		if (idx == selectedIndex)
 			d2d.FillRoundRect(card, 12.f, 0xFFFFFF, 0.12f);
@@ -169,62 +189,95 @@ export void RenderAltTabContents(
 		}
 
 		d2d.DrawExeIcon(layout.cardIconRects[static_cast<size_t>(i)], item.exePath);
-		d2d.DrawLabel(layout.cardTitleRects[static_cast<size_t>(i)], item.title, 12.f, 0xFFFFFF, 0.87f);
+		d2d.DrawLabel(
+			layout.cardTitleRects[static_cast<size_t>(i)],
+			item.title,
+			12.f,
+			0xFFFFFF,
+			0.87f);
 	}
 }
 
 export class AltTabWindow
 {
 public:
-	bool Create(HINSTANCE hInstance, HWND desktopHwnd, DesktopShellController& desktopShell,
-		bool forceD2D10, bool animationsEnabled);
-	void Destroy();
-	HWND Handle() const { return hwnd_; }
+	bool Create(
+		HINSTANCE               hInstance,
+		HWND                    desktopHwnd,
+		DesktopShellController &desktopShell,
+		bool                    forceD2D10,
+		bool                    animationsEnabled);
 
-	void Step(int delta);        // first press locks the session snapshot; repeats move the selection
-	void Commit();               // activate the selection and end the session
-	void Cancel();               // end without activating
-	bool IsActive() const { return active_; }
-	void OnWindowsChanged();     // drop dead windows from the live session snapshot
+	void Destroy();
+
+	HWND Handle() const
+	{
+		return hwnd_;
+	}
+
+	void Step(int delta);
+
+	// first press locks the session snapshot; repeats move the selection
+	void Commit(); // activate the selection and end the session
+	void Cancel(); // end without activating
+	bool IsActive() const
+	{
+		return active_;
+	}
+
+	void OnWindowsChanged(); // drop dead windows from the live session snapshot
 
 private:
-	static constexpr UINT_PTR kShowDelayTimerId = 1;
+	static constexpr UINT_PTR kShowDelayTimerId   = 1;
 	static constexpr UINT_PTR kAltWatchdogTimerId = 2;
-	static constexpr UINT     kShowDelayMs = 100;
-	static constexpr UINT     kWatchdogMs  = 100;
+	static constexpr UINT     kShowDelayMs        = 100;
+	static constexpr UINT     kWatchdogMs         = 100;
 
-	static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+	static LRESULT CALLBACK StaticWndProc(
+		HWND   hwnd,
+		UINT   msg,
+		WPARAM wParam,
+		LPARAM lParam);
+
 	LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 	float DpiScale() const;
-	void  Relayout();
-	void  ShowOverlay();
-	void  RegisterThumbnails();
-	void  ReleaseAllThumbnails();
-	void  EndSession();
-	void  RenderFrame();
-	int   CardIndexAt(float xDip, float yDip) const; // visible-row index, -1 when none
-	void  UpdateMouseInput(HWND hwnd, LPARAM lParam);
+
+	void Relayout();
+
+	void ShowOverlay();
+
+	void RegisterThumbnails();
+
+	void ReleaseAllThumbnails();
+
+	void EndSession();
+
+	void RenderFrame();
+
+	int  CardIndexAt(float xDip, float yDip) const; // visible-row index, -1 when none
+	void UpdateMouseInput(HWND hwnd, LPARAM lParam);
 
 	HWND                    hwnd_{nullptr};
 	HWND                    desktopHwnd_{nullptr};
-	DesktopShellController* desktopShell_{nullptr};
+	DesktopShellController *desktopShell_{nullptr};
 	D2DContext              d2d_;
 	Animator                anim_;
 	FrameClock              clock_;
 	UiInput                 input_;
 
 	std::vector<RunningWindowInfo> items_;
-	std::vector<HTHUMBNAIL>        thumbnails_; // parallel to visible rows; nullptr where skipped/failed
+	std::vector<HTHUMBNAIL>        thumbnails_;
+	// parallel to visible rows; nullptr where skipped/failed
 	AltTabLayout                   layout_{};
-	int  selected_{0};
-	int  visibleStart_{0};
-	int  hoveredVisibleIdx_{-1};
-	bool active_{false};
-	bool overlayShown_{false};
-	bool forceD2D10_{false};
-	bool animationsEnabled_{true};
-	bool trackingMouse_{false};
+	int                            selected_{0};
+	int                            visibleStart_{0};
+	int                            hoveredVisibleIdx_{-1};
+	bool                           active_{false};
+	bool                           overlayShown_{false};
+	bool                           forceD2D10_{false};
+	bool                           animationsEnabled_{true};
+	bool                           trackingMouse_{false};
 };
 
 module :private;
@@ -236,12 +289,16 @@ float AltTabWindow::DpiScale() const
 	return static_cast<float>(dpi ? dpi : 96) / 96.f;
 }
 
-bool AltTabWindow::Create(HINSTANCE hInstance, HWND desktopHwnd, DesktopShellController& desktopShell,
-	bool forceD2D10, bool animationsEnabled)
+bool AltTabWindow::Create(
+	HINSTANCE               hInstance,
+	HWND                    desktopHwnd,
+	DesktopShellController &desktopShell,
+	bool                    forceD2D10,
+	bool                    animationsEnabled)
 {
-	desktopHwnd_   = desktopHwnd;
-	desktopShell_  = &desktopShell;
-	forceD2D10_    = forceD2D10;
+	desktopHwnd_       = desktopHwnd;
+	desktopShell_      = &desktopShell;
+	forceD2D10_        = forceD2D10;
 	animationsEnabled_ = animationsEnabled;
 	anim_.SetAnimationsEnabled(animationsEnabled);
 
@@ -262,12 +319,22 @@ bool AltTabWindow::Create(HINSTANCE hInstance, HWND desktopHwnd, DesktopShellCon
 		wc.lpszClassName,
 		L"Underway AltTab",
 		WS_POPUP,
-		0, 0, 64, 64,
-		nullptr, nullptr, hInstance, this);
+		0,
+		0,
+		64,
+		64,
+		nullptr,
+		nullptr,
+		hInstance,
+		this);
 	if (!hwnd_) return false;
 
 	const DWORD cornerPref = DWMWCP_ROUND;
-	DwmSetWindowAttribute(hwnd_, DWMWA_WINDOW_CORNER_PREFERENCE, &cornerPref, sizeof(cornerPref));
+	DwmSetWindowAttribute(
+		hwnd_,
+		DWMWA_WINDOW_CORNER_PREFERENCE,
+		&cornerPref,
+		sizeof(cornerPref));
 	return true;
 }
 
@@ -283,7 +350,10 @@ void AltTabWindow::Destroy()
 
 void AltTabWindow::Relayout()
 {
-	layout_ = ComputeAltTabLayout(static_cast<int>(items_.size()), selected_, visibleStart_);
+	layout_ = ComputeAltTabLayout(
+		static_cast<int>(items_.size()),
+		selected_,
+		visibleStart_);
 	visibleStart_ = layout_.visibleStart;
 }
 
@@ -312,27 +382,36 @@ void AltTabWindow::Step(int delta)
 		// truthful source for which window the USER is actually on.
 		const HWND fgTruth = desktopShell_->LastNonShellForeground();
 		const bool firstIsFg = fgTruth != nullptr && items_.front().hwnd == fgTruth;
-		selected_      = InitialAltTabSelection(static_cast<int>(items_.size()), firstIsFg);
-		visibleStart_  = 0;
-		active_        = true;
-		overlayShown_  = false;
+		selected_ = InitialAltTabSelection(static_cast<int>(items_.size()), firstIsFg);
+		visibleStart_ = 0;
+		active_ = true;
+		overlayShown_ = false;
 		hoveredVisibleIdx_ = -1;
 		Relayout();
 		SetTimer(hwnd_, kShowDelayTimerId, kShowDelayMs, nullptr);
 		SetTimer(hwnd_, kAltWatchdogTimerId, kWatchdogMs, nullptr);
 		{
 			wchar_t buf[160]{};
-			swprintf_s(buf, L"alttab session born: items=%d initial=%d firstIsFg=%d fgTruth=%p head=%p",
-				static_cast<int>(items_.size()), selected_, firstIsFg ? 1 : 0,
-				reinterpret_cast<void*>(fgTruth), reinterpret_cast<void*>(items_.front().hwnd));
+			swprintf_s(
+				buf,
+				L"alttab session born: items=%d initial=%d firstIsFg=%d fgTruth=%p head=%p",
+				static_cast<int>(items_.size()),
+				selected_,
+				firstIsFg ? 1 : 0,
+				reinterpret_cast<void *>(fgTruth),
+				reinterpret_cast<void *>(items_.front().hwnd));
 			LogShellDiagnostic(buf);
 		}
 		return;
 	}
 
-	if (items_.empty()) { Cancel(); return; }
+	if (items_.empty())
+	{
+		Cancel();
+		return;
+	}
 	const int count = static_cast<int>(items_.size());
-	selected_ = (selected_ + delta + count) % count;
+	selected_       = (selected_ + delta + count) % count;
 	Relayout();
 
 	if (!overlayShown_)
@@ -380,7 +459,7 @@ void AltTabWindow::RegisterThumbnails()
 	{
 		const int idx = layout_.visibleStart + i;
 		if (idx < 0 || static_cast<size_t>(idx) >= items_.size()) continue;
-		const RunningWindowInfo& item = items_[static_cast<size_t>(idx)];
+		const RunningWindowInfo &item = items_[static_cast<size_t>(idx)];
 		// Minimized windows produce unreliable or frozen thumbnails: their
 		// slot is owned by the fallback icon plate instead.
 		if (item.minimized || !item.hwnd || !IsWindow(item.hwnd)) continue;
@@ -388,7 +467,12 @@ void AltTabWindow::RegisterThumbnails()
 		// Source size for the aspect fit: prefer the visible frame extent,
 		// fall back to the raw window rect, skip entirely when neither works.
 		RECT srcRc{};
-		bool haveSrc = SUCCEEDED(DwmGetWindowAttribute(item.hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &srcRc, sizeof(srcRc)));
+		bool haveSrc = SUCCEEDED(
+			DwmGetWindowAttribute(
+				item.hwnd,
+				DWMWA_EXTENDED_FRAME_BOUNDS,
+				&srcRc,
+				sizeof(srcRc)));
 		if (!haveSrc)
 			haveSrc = GetWindowRect(item.hwnd, &srcRc) != FALSE;
 		if (!haveSrc) continue;
@@ -400,16 +484,21 @@ void AltTabWindow::RegisterThumbnails()
 
 		// rcDestination is in the DESTINATION WINDOW'S CLIENT coordinates
 		// (physical pixels): the DIP layout rect scaled by the window DPI.
-		const Rect fit = FitRectAspect(layout_.thumbRects[static_cast<size_t>(i)], srcW, srcH);
+		const Rect fit = FitRectAspect(
+			layout_.thumbRects[static_cast<size_t>(i)],
+			srcW,
+			srcH);
 		DWM_THUMBNAIL_PROPERTIES props{};
-		props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY | DWM_TNP_SOURCECLIENTAREAONLY;
+		props.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY |
+				DWM_TNP_SOURCECLIENTAREAONLY;
 		props.rcDestination = RECT{
 			static_cast<LONG>(fit.x * scale + 0.5f),
 			static_cast<LONG>(fit.y * scale + 0.5f),
 			static_cast<LONG>(fit.Right() * scale + 0.5f),
-			static_cast<LONG>(fit.Bottom() * scale + 0.5f)};
-		props.fVisible = TRUE;
-		props.opacity  = 255;
+			static_cast<LONG>(fit.Bottom() * scale + 0.5f)
+		};
+		props.fVisible              = TRUE;
+		props.opacity               = 255;
 		props.fSourceClientAreaOnly = FALSE; // full frame: title bar included
 		if (FAILED(DwmUpdateThumbnailProperties(thumb, &props)))
 		{
@@ -422,7 +511,7 @@ void AltTabWindow::RegisterThumbnails()
 
 void AltTabWindow::ReleaseAllThumbnails()
 {
-	for (HTHUMBNAIL thumb : thumbnails_)
+	for (HTHUMBNAIL thumb: thumbnails_)
 	{
 		if (thumb) DwmUnregisterThumbnail(thumb);
 	}
@@ -440,10 +529,10 @@ void AltTabWindow::EndSession()
 	if (hwnd_ && overlayShown_)
 		ShowWindow(hwnd_, SW_HIDE);
 	overlayShown_ = false;
-	active_ = false;
+	active_       = false;
 	items_.clear();
-	selected_ = 0;
-	visibleStart_ = 0;
+	selected_          = 0;
+	visibleStart_      = 0;
 	hoveredVisibleIdx_ = -1;
 }
 
@@ -459,10 +548,13 @@ void AltTabWindow::Commit()
 	if (target && IsWindow(target))
 	{
 		const bool ok = ActivateWindow(target);
-		wchar_t buf[160]{};
-		swprintf_s(buf, L"alttab commit: target=%p activated=%d fgNow=%p",
-			reinterpret_cast<void*>(target), ok ? 1 : 0,
-			reinterpret_cast<void*>(GetForegroundWindow()));
+		wchar_t    buf[160]{};
+		swprintf_s(
+			buf,
+			L"alttab commit: target=%p activated=%d fgNow=%p",
+			reinterpret_cast<void *>(target),
+			ok ? 1 : 0,
+			reinterpret_cast<void *>(GetForegroundWindow()));
 		LogShellDiagnostic(buf);
 	}
 	else
@@ -484,11 +576,21 @@ void AltTabWindow::OnWindowsChanged()
 	// Mid-session births never join (the snapshot is locked); deaths are
 	// pruned. Selection clamps into range, empty sessions cancel outright.
 	std::vector<RunningWindowInfo> live = desktopShell_->MruOrderedWindows();
-	items_.erase(std::remove_if(items_.begin(), items_.end(),
-		[&](const RunningWindowInfo& w) {
-			return std::none_of(live.begin(), live.end(),
-				[&](const RunningWindowInfo& l) { return l.hwnd == w.hwnd; });
-		}), items_.end());
+	items_.erase(
+		std::remove_if(
+			items_.begin(),
+			items_.end(),
+			[&](const RunningWindowInfo &w)
+			{
+				return std::none_of(
+					live.begin(),
+					live.end(),
+					[&](const RunningWindowInfo &l)
+					{
+						return l.hwnd == w.hwnd;
+					});
+			}),
+		items_.end());
 
 	if (items_.empty())
 	{
@@ -518,8 +620,8 @@ int AltTabWindow::CardIndexAt(float xDip, float yDip) const
 void AltTabWindow::UpdateMouseInput(HWND hwnd, LPARAM lParam)
 {
 	const float scale = DpiScale();
-	input_.mouseX = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
-	input_.mouseY = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
+	input_.mouseX     = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
+	input_.mouseY     = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
 }
 
 void AltTabWindow::RenderFrame()
@@ -536,16 +638,20 @@ void AltTabWindow::RenderFrame()
 	}
 }
 
-LRESULT CALLBACK AltTabWindow::StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+LRESULT CALLBACK AltTabWindow::StaticWndProc(
+	HWND   hwnd,
+	UINT   msg,
+	WPARAM wParam,
+	LPARAM lParam)
 {
 	if (msg == WM_NCCREATE)
 	{
-		auto* cs   = reinterpret_cast<const CREATESTRUCTW*>(lParam);
-		auto* self = static_cast<AltTabWindow*>(cs->lpCreateParams);
+		auto *cs   = reinterpret_cast<const CREATESTRUCTW *>(lParam);
+		auto *self = static_cast<AltTabWindow *>(cs->lpCreateParams);
 		SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
 		if (self) self->hwnd_ = hwnd;
 	}
-	auto* self = reinterpret_cast<AltTabWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+	auto *self = reinterpret_cast<AltTabWindow *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 	if (self) return self->HandleMessage(hwnd, msg, wParam, lParam);
 	return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
@@ -622,7 +728,7 @@ LRESULT AltTabWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
 		case WM_MOUSELEAVE:
 			trackingMouse_ = false;
-			input_.mouseX  = input_.mouseY = -1.f;
+			input_.mouseX = input_.mouseY = -1.f;
 			if (hoveredVisibleIdx_ != -1)
 			{
 				hoveredVisibleIdx_ = -1;

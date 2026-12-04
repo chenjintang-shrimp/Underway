@@ -38,17 +38,27 @@ export class TrayHost
 {
 public:
 	TrayHost() = default;
-	TrayHost(const TrayHost&) = delete;
-	TrayHost& operator=(const TrayHost&) = delete;
+
+	TrayHost(const TrayHost &) = delete;
+
+	TrayHost &operator=(const TrayHost &) = delete;
 
 	// Creates the host windows. With enableHost == false the instance stays
 	// dormant (returns true, touches nothing) — the default-desktop safety
 	// gate. panelHeightPx is the vertical strip the fake taskbar reports.
 	bool Create(HINSTANCE hInstance, bool enableHost, int panelHeightPx);
+
 	void Destroy();
 
-	HWND Handle() const { return trayHwnd_; }
-	bool IsActive() const { return trayHwnd_ != nullptr; }
+	HWND Handle() const
+	{
+		return trayHwnd_;
+	}
+
+	bool IsActive() const
+	{
+		return trayHwnd_ != nullptr;
+	}
 
 	// DPI/display-change follow-up: the fake taskbar keeps covering the top
 	// strip of the primary screen.
@@ -64,14 +74,14 @@ public:
 	// Forwards one user gesture to the owning app's callback message,
 	// granting foreground rights first (Explorer behavior — otherwise the
 	// app's popup menu can never come to the front).
-	void DispatchMouseEvent(const TrayIconKey& key, TrayMouseEvent ev, POINT screenPtPx);
+	void DispatchMouseEvent(const TrayIconKey &key, TrayMouseEvent ev, POINT screenPtPx);
 
 	// The tray strip changed (icon added/removed/modified, visibility flip).
-	std::function<void()> onIconsChanged;
+	std::function<void()>                            onIconsChanged;
 	// Resolves an icon's screen-pixel rectangle for Shell_NotifyIconGetRect;
 	// the panel answers its exact on-screen slot (or the overflow chevron
 	// for collapsed icons). Returning false falls back to the strip corner.
-	std::function<bool(const TrayIconKey&, RECT&)> onQueryIconRectPx;
+	std::function<bool(const TrayIconKey &, RECT &)> onQueryIconRectPx;
 
 private:
 	struct Entry
@@ -80,24 +90,33 @@ private:
 		HWND             ownerHwnd{nullptr};
 	};
 
-	static LRESULT CALLBACK StaticTrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+	static LRESULT CALLBACK StaticTrayWndProc(
+		HWND   hwnd,
+		UINT   msg,
+		WPARAM wParam,
+		LPARAM lParam);
+
 	LRESULT HandleCopyData(HWND hwnd, WPARAM wParam, LPARAM lParam);
 
-	void   HandleNotifyIconMessage(const ParsedNotifyIcon& parsed);
-	bool   UpsertIcon(const ParsedNotifyIcon& parsed, bool isModify);
-	bool   RasterizeIcon(HICON hIcon, TrayIconSnapshot& into);
-	Entry* FindEntry(const TrayIconKey& key);
-	void   NotifyIconsChanged();
+	void HandleNotifyIconMessage(const ParsedNotifyIcon &parsed);
 
-	HINSTANCE hInstance_{nullptr};
-	HWND      trayHwnd_{nullptr};
-	HWND      notifyHwnd_{nullptr};
+	bool UpsertIcon(const ParsedNotifyIcon &parsed, bool isModify);
+
+	bool RasterizeIcon(HICON hIcon, TrayIconSnapshot &into);
+
+	Entry *FindEntry(const TrayIconKey &key);
+
+	void NotifyIconsChanged();
+
+	HINSTANCE                                  hInstance_{nullptr};
+	HWND                                       trayHwnd_{nullptr};
+	HWND                                       notifyHwnd_{nullptr};
 	Microsoft::WRL::ComPtr<IWICImagingFactory> wicFactory_;
 
 	std::vector<Entry> entries_;
-	int screenW_{0};
-	int panelHeightPx_{32};
-	bool inDestroy_{false};
+	int                screenW_{0};
+	int                panelHeightPx_{32};
+	bool               inDestroy_{false};
 };
 
 module :private;
@@ -110,16 +129,20 @@ namespace
 	}
 }
 
-LRESULT CALLBACK TrayHost::StaticTrayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+LRESULT CALLBACK TrayHost::StaticTrayWndProc(
+	HWND   hwnd,
+	UINT   msg,
+	WPARAM wParam,
+	LPARAM lParam)
 {
 	if (msg == WM_NCCREATE)
 	{
-		auto* cs   = reinterpret_cast<const CREATESTRUCTW*>(lParam);
-		auto* self = static_cast<TrayHost*>(cs->lpCreateParams);
+		auto *cs   = reinterpret_cast<const CREATESTRUCTW *>(lParam);
+		auto *self = static_cast<TrayHost *>(cs->lpCreateParams);
 		SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
 		if (self) self->trayHwnd_ = hwnd;
 	}
-	auto* self = reinterpret_cast<TrayHost*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+	auto *self = reinterpret_cast<TrayHost *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 	if (self && msg == WM_COPYDATA)
 		return self->HandleCopyData(hwnd, wParam, lParam);
 	if (self && msg == WM_DESTROY)
@@ -131,14 +154,18 @@ bool TrayHost::Create(HINSTANCE hInstance, bool enableHost, int panelHeightPx)
 {
 	if (!enableHost) return true; // dormant: never touch Shell_TrayWnd on a live desktop
 	if (trayHwnd_) return true;
-	hInstance_ = hInstance;
+	hInstance_     = hInstance;
 	panelHeightPx_ = panelHeightPx;
-	screenW_ = GetSystemMetrics(SM_CXSCREEN);
+	screenW_       = GetSystemMetrics(SM_CXSCREEN);
 
 	// WIC factory for immediate HICON rasterization inside WM_COPYDATA —
 	// icons arrive as borrowed handles the app may destroy right after
 	// Shell_NotifyIcon returns, so pixels are copied synchronously.
-	if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+	if (FAILED(
+		CoCreateInstance(
+			CLSID_WICImagingFactory,
+			nullptr,
+			CLSCTX_INPROC_SERVER,
 			IID_PPV_ARGS(&wicFactory_))))
 	{
 		LogShellDiagnostic(L"trayhost: WIC factory creation failed");
@@ -173,8 +200,14 @@ bool TrayHost::Create(HINSTANCE hInstance, bool enableHost, int panelHeightPx)
 		wc.lpszClassName,
 		L"Underway Tray Host",
 		WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
-		0, 0, screenW_, panelHeightPx_,
-		nullptr, nullptr, hInstance, this);
+		0,
+		0,
+		screenW_,
+		panelHeightPx_,
+		nullptr,
+		nullptr,
+		hInstance,
+		this);
 	if (!trayHwnd_)
 	{
 		LogShellDiagnostic(L"trayhost: Shell_TrayWnd creation failed");
@@ -182,8 +215,18 @@ bool TrayHost::Create(HINSTANCE hInstance, bool enableHost, int panelHeightPx)
 	}
 
 	notifyHwnd_ = CreateWindowExW(
-		0, wc2.lpszClassName, L"", WS_CHILD,
-		0, 0, screenW_, panelHeightPx_, trayHwnd_, nullptr, hInstance, nullptr);
+		0,
+		wc2.lpszClassName,
+		L"",
+		WS_CHILD,
+		0,
+		0,
+		screenW_,
+		panelHeightPx_,
+		trayHwnd_,
+		nullptr,
+		hInstance,
+		nullptr);
 	if (!notifyHwnd_)
 		LogShellDiagnostic(L"trayhost: TrayNotifyWnd child creation failed");
 
@@ -194,8 +237,11 @@ bool TrayHost::Create(HINSTANCE hInstance, bool enableHost, int panelHeightPx)
 
 	{
 		wchar_t diag[160]{};
-		swprintf_s(diag, L"trayhost: Shell_TrayWnd=%p TrayNotifyWnd=%p up, TaskbarCreated broadcast",
-			static_cast<void*>(trayHwnd_), static_cast<void*>(notifyHwnd_));
+		swprintf_s(
+			diag,
+			L"trayhost: Shell_TrayWnd=%p TrayNotifyWnd=%p up, TaskbarCreated broadcast",
+			static_cast<void *>(trayHwnd_),
+			static_cast<void *>(notifyHwnd_));
 		LogShellDiagnostic(diag);
 	}
 	return true;
@@ -221,27 +267,41 @@ void TrayHost::Destroy()
 
 void TrayHost::UpdatePanelGeometry(int screenW, int panelHeightPx)
 {
-	screenW_ = screenW;
+	screenW_       = screenW;
 	panelHeightPx_ = panelHeightPx;
 	if (!trayHwnd_) return;
-	SetWindowPos(trayHwnd_, nullptr, 0, 0, screenW, panelHeightPx, SWP_NOZORDER | SWP_NOACTIVATE);
+	SetWindowPos(
+		trayHwnd_,
+		nullptr,
+		0,
+		0,
+		screenW,
+		panelHeightPx,
+		SWP_NOZORDER | SWP_NOACTIVATE);
 	if (notifyHwnd_)
-		SetWindowPos(notifyHwnd_, nullptr, 0, 0, screenW, panelHeightPx, SWP_NOZORDER | SWP_NOACTIVATE);
+		SetWindowPos(
+			notifyHwnd_,
+			nullptr,
+			0,
+			0,
+			screenW,
+			panelHeightPx,
+			SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 std::vector<TrayIconSnapshot> TrayHost::VisibleIcons() const
 {
 	std::vector<TrayIconSnapshot> out;
 	out.reserve(entries_.size());
-	for (const auto& e : entries_)
+	for (const auto &e: entries_)
 		if (!e.snapshot.hidden)
 			out.push_back(e.snapshot);
 	return out;
 }
 
-TrayHost::Entry* TrayHost::FindEntry(const TrayIconKey& key)
+TrayHost::Entry *TrayHost::FindEntry(const TrayIconKey &key)
 {
-	for (auto& e : entries_)
+	for (auto &e: entries_)
 		if (e.snapshot.key == key)
 			return &e;
 	return nullptr;
@@ -256,8 +316,15 @@ void TrayHost::NotifyIconsChanged()
 void TrayHost::PruneDeadIcons()
 {
 	const size_t before = entries_.size();
-	entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
-		[](const Entry& e) { return !IsWindow(e.ownerHwnd); }), entries_.end());
+	entries_.erase(
+		std::remove_if(
+			entries_.begin(),
+			entries_.end(),
+			[](const Entry &e)
+			{
+				return !IsWindow(e.ownerHwnd);
+			}),
+		entries_.end());
 	if (entries_.size() != before)
 	{
 		LogShellDiagnostic(L"trayhost: pruned dead-owner icons");
@@ -265,9 +332,12 @@ void TrayHost::PruneDeadIcons()
 	}
 }
 
-void TrayHost::DispatchMouseEvent(const TrayIconKey& key, TrayMouseEvent ev, POINT screenPtPx)
+void TrayHost::DispatchMouseEvent(
+	const TrayIconKey &key,
+	TrayMouseEvent     ev,
+	POINT              screenPtPx)
 {
-	Entry* entry = FindEntry(key);
+	Entry *entry = FindEntry(key);
 	if (!entry) return;
 	if (!IsWindow(entry->ownerHwnd))
 	{
@@ -285,29 +355,45 @@ void TrayHost::DispatchMouseEvent(const TrayIconKey& key, TrayMouseEvent ev, POI
 	}
 
 	const auto messages = BuildTrayMouseCallbacks(
-		entry->snapshot.key.uid, entry->snapshot.version, ev, screenPtPx);
-	for (const auto& m : messages)
+		entry->snapshot.key.uid,
+		entry->snapshot.version,
+		ev,
+		screenPtPx);
+	for (const auto &m: messages)
 		PostMessageW(entry->ownerHwnd, entry->snapshot.callbackMsg, m.wParam, m.lParam);
 }
 
-bool TrayHost::RasterizeIcon(HICON hIcon, TrayIconSnapshot& into)
+bool TrayHost::RasterizeIcon(HICON hIcon, TrayIconSnapshot &into)
 {
 	if (!hIcon || !wicFactory_) return false;
 	Microsoft::WRL::ComPtr<IWICBitmap> bitmap;
-	if (FAILED(wicFactory_->CreateBitmapFromHICON(hIcon, bitmap.GetAddressOf())) || !bitmap)
+	if (FAILED(
+		wicFactory_->CreateBitmapFromHICON(hIcon, bitmap.GetAddressOf())) || !bitmap)
 		return false;
 	Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
-	if (FAILED(wicFactory_->CreateFormatConverter(converter.GetAddressOf())) || !converter)
+	if (FAILED(
+		wicFactory_->CreateFormatConverter(converter.GetAddressOf())) || !converter)
 		return false;
-	if (FAILED(converter->Initialize(bitmap.Get(), GUID_WICPixelFormat32bppPBGRA,
-			WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)))
+	if (FAILED(
+		converter->Initialize(
+			bitmap.Get(),
+			GUID_WICPixelFormat32bppPBGRA,
+			WICBitmapDitherTypeNone,
+			nullptr,
+			0.0,
+			WICBitmapPaletteTypeCustom)))
 		return false;
 	UINT w = 0, h = 0;
 	if (FAILED(converter->GetSize(&w, &h)) || w == 0 || h == 0 || w > 512 || h > 512)
 		return false;
-	const UINT stride = w * 4;
+	const UINT                stride = w * 4;
 	std::vector<std::uint8_t> pixels(static_cast<size_t>(stride) * h);
-	if (FAILED(converter->CopyPixels(nullptr, stride, static_cast<UINT>(pixels.size()), pixels.data())))
+	if (FAILED(
+		converter->CopyPixels(
+			nullptr,
+			stride,
+			static_cast<UINT>(pixels.size()),
+			pixels.data())))
 		return false;
 	into.iconWidth  = w;
 	into.iconHeight = h;
@@ -315,9 +401,9 @@ bool TrayHost::RasterizeIcon(HICON hIcon, TrayIconSnapshot& into)
 	return true;
 }
 
-bool TrayHost::UpsertIcon(const ParsedNotifyIcon& parsed, bool isModify)
+bool TrayHost::UpsertIcon(const ParsedNotifyIcon &parsed, bool isModify)
 {
-	Entry* entry = FindEntry(parsed.key);
+	Entry *    entry = FindEntry(parsed.key);
 	const bool isNew = entry == nullptr;
 	if (isNew)
 	{
@@ -325,17 +411,17 @@ bool TrayHost::UpsertIcon(const ParsedNotifyIcon& parsed, bool isModify)
 		// TaskbarCreated broadcast many apps blindly re-send MODIFY for the
 		// icon they believe already exists (Explorer behavior).
 		entries_.push_back({});
-		entry = &entries_.back();
-		entry->snapshot.key = parsed.key;
+		entry                   = &entries_.back();
+		entry->snapshot.key     = parsed.key;
 		entry->snapshot.version = 0;
-		entry->ownerHwnd = parsed.ownerHwnd;
+		entry->ownerHwnd        = parsed.ownerHwnd;
 	}
 	else if (!isModify)
 	{
 		// NIM_ADD for an existing key resets the registration wholesale.
-		entry->snapshot = {};
+		entry->snapshot     = {};
 		entry->snapshot.key = parsed.key;
-		entry->ownerHwnd = parsed.ownerHwnd;
+		entry->ownerHwnd    = parsed.ownerHwnd;
 	}
 
 	entry->ownerHwnd = parsed.ownerHwnd;
@@ -356,7 +442,7 @@ bool TrayHost::UpsertIcon(const ParsedNotifyIcon& parsed, bool isModify)
 	return true;
 }
 
-void TrayHost::HandleNotifyIconMessage(const ParsedNotifyIcon& parsed)
+void TrayHost::HandleNotifyIconMessage(const ParsedNotifyIcon &parsed)
 {
 	switch (parsed.message)
 	{
@@ -366,30 +452,46 @@ void TrayHost::HandleNotifyIconMessage(const ParsedNotifyIcon& parsed)
 			if (!IsWindow(parsed.ownerHwnd)) return; // dead owners never register
 			// Cheap before/after fingerprints (no pixel copies): visible
 			// order + identity + generation per entry.
-			struct Fingerprint { TrayIconKey key; std::wstring tip; std::uint64_t gen; bool hidden; };
-			auto fingerprint = [&] {
+			struct Fingerprint
+			{
+				TrayIconKey   key;
+				std::wstring  tip;
+				std::uint64_t gen;
+				bool          hidden;
+			};
+			auto fingerprint = [&]
+			{
 				std::vector<Fingerprint> out;
 				out.reserve(entries_.size());
-				for (const auto& e : entries_)
-					out.push_back({e.snapshot.key, e.snapshot.tip, e.snapshot.iconGen, e.snapshot.hidden});
+				for (const auto &e: entries_)
+					out.push_back(
+						{
+							e.snapshot.key,
+							e.snapshot.tip,
+							e.snapshot.iconGen,
+							e.snapshot.hidden
+						});
 				return out;
 			};
 			const auto before = fingerprint();
 			if (UpsertIcon(parsed, parsed.message == kNimModify))
 			{
-				const auto after = fingerprint();
-				bool changed = before.size() != after.size();
+				const auto after   = fingerprint();
+				bool       changed = before.size() != after.size();
 				for (size_t i = 0; !changed && i < before.size(); ++i)
 					changed = !(before[i].key == after[i].key)
-						|| before[i].tip != after[i].tip
-						|| before[i].gen != after[i].gen
-						|| before[i].hidden != after[i].hidden;
+							|| before[i].tip != after[i].tip
+							|| before[i].gen != after[i].gen
+							|| before[i].hidden != after[i].hidden;
 				if (changed)
 				{
 					wchar_t diag[192]{};
-					swprintf_s(diag, L"trayhost: icon %s uid=%u visible=%zu",
+					swprintf_s(
+						diag,
+						L"trayhost: icon %s uid=%u visible=%zu",
 						parsed.message == kNimAdd ? L"add" : L"modify",
-						parsed.key.uid, VisibleIcons().size());
+						parsed.key.uid,
+						VisibleIcons().size());
 					LogShellDiagnostic(diag);
 					NotifyIconsChanged();
 				}
@@ -417,11 +519,12 @@ void TrayHost::HandleNotifyIconMessage(const ParsedNotifyIcon& parsed)
 		}
 		case kNimSetVersion:
 		{
-			Entry* entry = FindEntry(parsed.key);
+			Entry *entry = FindEntry(parsed.key);
 			if (!entry) return;
 			// Versions other than 0 / 3 / 4 are meaningless; Vista+ apps ask
 			// for NOTIFYICON_VERSION_4 and the callback encoding hinges on it.
-			if (parsed.version == 0 || parsed.version == 3 || parsed.version == kNotifyIconVersion4)
+			if (parsed.version == 0 || parsed.version == 3 || parsed.version ==
+				kNotifyIconVersion4)
 				entry->snapshot.version = parsed.version;
 			else
 				entry->snapshot.version = kNotifyIconVersion4;
@@ -435,9 +538,9 @@ void TrayHost::HandleNotifyIconMessage(const ParsedNotifyIcon& parsed)
 
 LRESULT TrayHost::HandleCopyData(HWND hwnd, WPARAM wParam, LPARAM lParam)
 {
-	(void)hwnd;
-	(void)wParam;
-	auto* cds = reinterpret_cast<COPYDATASTRUCT*>(lParam);
+	(void) hwnd;
+	(void) wParam;
+	auto *cds = reinterpret_cast<COPYDATASTRUCT *>(lParam);
 	if (!cds || !cds->lpData) return 0;
 
 	if (cds->dwData == kCopyDataNotifyIcon)
@@ -464,10 +567,11 @@ LRESULT TrayHost::HandleCopyData(HWND hwnd, WPARAM wParam, LPARAM lParam)
 			// Fallback: the top-right strip corner — the icon lives somewhere
 			// in that run even when the panel cannot resolve the exact slot
 			// (e.g. during the first layout before any icon was drawn).
-			const float scale = static_cast<float>(GetDpiForWindow(trayHwnd_) ?
-				GetDpiForWindow(trayHwnd_) : 96) / 96.f;
+			const float scale = static_cast<float>(GetDpiForWindow(trayHwnd_)
+				                                       ? GetDpiForWindow(trayHwnd_)
+				                                       : 96) / 96.f;
 			const int inset = static_cast<int>(24.f * scale + 0.5f);
-			rcPx = RECT{screenW_ - inset, 0, screenW_, panelHeightPx_};
+			rcPx            = RECT{screenW_ - inset, 0, screenW_, panelHeightPx_};
 		}
 		return PackIconRectReply(static_cast<int>(query.message), rcPx);
 	}
@@ -482,7 +586,7 @@ LRESULT TrayHost::HandleCopyData(HWND hwnd, WPARAM wParam, LPARAM lParam)
 			case kAbmGetTaskbarPos:
 			{
 				if (!ab.hShared) return 1;
-				void* blob = SHLockShared(ab.hShared, ab.sourcePid);
+				void *blob = SHLockShared(ab.hShared, ab.sourcePid);
 				if (!blob) return 1;
 				// The fake taskbar IS the top strip the panel occupies: apps
 				// positioning against it (or reserving workspace) align with

@@ -33,19 +33,19 @@ import shell.popup_menu;
 // answers the device-local upload of one snapshot's pixels — the cache key
 // discipline (key + iconGen + d2d epoch) lives in the window.
 export inline void RenderTrayOverflowContents(
-	UiContext& ui,
-	const TrayOverflowLayout& L,
-	const std::vector<TrayIconSnapshot>& overflowIcons,
-	const std::function<ID2D1Bitmap*(const TrayIconSnapshot&)>& resolveBitmap,
-	float appearT)
+	UiContext &                                                    ui,
+	const TrayOverflowLayout &                                     L,
+	const std::vector<TrayIconSnapshot> &                          overflowIcons,
+	const std::function<ID2D1Bitmap * (const TrayIconSnapshot &)> &resolveBitmap,
+	float                                                          appearT)
 {
-	auto& d2d = ui.d2d;
+	auto &d2d = ui.d2d;
 	if (appearT < 1.f)
 	{
 		// Scale-up-from-92% + fade-in, GNOME popover language.
-		const float s = 0.92f + 0.08f * appearT;
-		auto opacity = d2d.PushOpacity(appearT);
-		auto scale = d2d.PushScale(s, s, L.card.CenterX(), 0.f);
+		const float s       = 0.92f + 0.08f * appearT;
+		auto        opacity = d2d.PushOpacity(appearT);
+		auto        scale   = d2d.PushScale(s, s, L.card.CenterX(), 0.f);
 		RenderTrayOverflowContents(ui, L, overflowIcons, resolveBitmap, 1.f);
 		return;
 	}
@@ -56,15 +56,19 @@ export inline void RenderTrayOverflowContents(
 	auto shape = d2d.PushRoundedClip(L.card, 16.f);
 	for (size_t i = 0; i < overflowIcons.size() && i < L.tileRects.size(); ++i)
 	{
-		const Rect tile = L.tileRects[i];
-		float overlay = OverlayAlpha(ui,
+		const Rect tile    = L.tileRects[i];
+		float      overlay = OverlayAlpha(
+			ui,
 			AnimId::Make("trayoverflow.tile", static_cast<UINT>(i)),
-			ui.input.IsHovered(tile), ui.input.IsPressed(tile), 0.10f, 0.16f);
+			ui.input.IsHovered(tile),
+			ui.input.IsPressed(tile),
+			0.10f,
+			0.16f);
 		if (overlay > 0.003f)
 			d2d.FillRoundRect(tile, 10.f, 0xFFFFFF, overlay);
 
-		const TrayIconSnapshot& icon = overflowIcons[i];
-		ID2D1Bitmap* bmp = resolveBitmap ? resolveBitmap(icon) : nullptr;
+		const TrayIconSnapshot &icon = overflowIcons[i];
+		ID2D1Bitmap *           bmp  = resolveBitmap ? resolveBitmap(icon) : nullptr;
 		if (bmp)
 		{
 			// 20×20 DIP centred in the 36 tile — small-icons language.
@@ -76,7 +80,10 @@ export inline void RenderTrayOverflowContents(
 		{
 			// Fallback glyph: a muted rounded dot — never an empty hole.
 			d2d.FillRoundRect(
-				Rect{tile.x + 11.f, tile.y + 11.f, 14.f, 14.f}, 7.f, Gnome::kFg, 0.38f);
+				Rect{tile.x + 11.f, tile.y + 11.f, 14.f, 14.f},
+				7.f,
+				Gnome::kFg,
+				0.38f);
 		}
 	}
 }
@@ -85,37 +92,65 @@ export class TrayOverflowWindow
 {
 public:
 	bool Create(HINSTANCE hInstance, bool forceD2D10);
+
 	void Destroy();
 
-	HWND Handle() const { return hwnd_; }
-	bool IsVisible() const { return visible_; }
+	HWND Handle() const
+	{
+		return hwnd_;
+	}
+
+	bool IsVisible() const
+	{
+		return visible_;
+	}
 
 	void SetIcons(std::vector<TrayIconSnapshot> icons);
+
 	// Opens below the overflow chevron; anchorRightXpx is the chevron's right
 	// edge in screen pixels so the card hugs it like Windows' own overflow.
-	void Show(int anchorRightXpx, const std::vector<TrayIconSnapshot>& allIcons, size_t inlineCount);
+	void Show(
+		int                                  anchorRightXpx,
+		const std::vector<TrayIconSnapshot> &allIcons,
+		size_t                               inlineCount);
+
 	void Hide();
 
-	bool HasActiveAnimations() const { return visible_ && anim_.HasActiveAnimations(); }
+	bool HasActiveAnimations() const
+	{
+		return visible_ && anim_.HasActiveAnimations();
+	}
+
 	void RenderAnimatedFrame();
 
-	std::function<void(const TrayIconKey&, TrayMouseEvent, POINT)> onIconMouse;
-	std::function<void(const std::wstring&, int, int)> onIconHover; // tip, centerXpx, bottomYpx
-	std::function<void()> onHoverCleared;
-	std::function<void()> onClose;
+	std::function<void(const TrayIconKey &, TrayMouseEvent, POINT)> onIconMouse;
+	std::function<void(const std::wstring &, int, int)>             onIconHover;
+	// tip, centerXpx, bottomYpx
+	std::function<void()>                                           onHoverCleared;
+	std::function<void()>                                           onClose;
 
 private:
-	static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+	static LRESULT CALLBACK StaticWndProc(
+		HWND   hwnd,
+		UINT   msg,
+		WPARAM wParam,
+		LPARAM lParam);
+
 	LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 	float DpiScale() const;
-	void  RenderFrame();
-	void  UpdateMouseInput(LPARAM lParam);
-	int   TileAt(float x, float y) const;
-	void  ClearHover();
+
+	void RenderFrame();
+
+	void UpdateMouseInput(LPARAM lParam);
+
+	int TileAt(float x, float y) const;
+
+	void ClearHover();
+
 	// (key identity + iconGen + device epoch) → bitmap upload, exactly the
 	// re-upload-once-per-generation discipline the panel cache uses.
-	ID2D1Bitmap* ResolveBitmap(const TrayIconSnapshot& icon);
+	ID2D1Bitmap *ResolveBitmap(const TrayIconSnapshot &icon);
 
 	HWND       hwnd_{nullptr};
 	D2DContext d2d_;
@@ -123,25 +158,26 @@ private:
 	FrameClock clock_;
 	UiInput    input_;
 
-	bool forceD2D10_{false};
-	bool visible_{false};
-	bool closing_{false};
-	bool trackingMouse_{false};
-	float widthDip_{0.f};
-	float heightDip_{0.f};
-	TrayOverflowLayout layout_{};
+	bool                          forceD2D10_{false};
+	bool                          visible_{false};
+	bool                          closing_{false};
+	bool                          trackingMouse_{false};
+	float                         widthDip_{0.f};
+	float                         heightDip_{0.f};
+	TrayOverflowLayout            layout_{};
 	std::vector<TrayIconSnapshot> icons_;
-	int hoveredTile_{-1};
-	DWORD hoverStartTick_{0};
-	bool  hoverTipShown_{false};
+	int                           hoveredTile_{-1};
+	DWORD                         hoverStartTick_{0};
+	bool                          hoverTipShown_{false};
 
 	struct BitmapEntry
 	{
-		TrayIconKey key{};
-		std::uint64_t gen{0};
-		UINT64 epoch{0};
+		TrayIconKey                         key{};
+		std::uint64_t                       gen{0};
+		UINT64                              epoch{0};
 		Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
 	};
+
 	std::vector<BitmapEntry> bitmapCache_;
 };
 
@@ -167,15 +203,21 @@ bool TrayOverflowWindow::Create(HINSTANCE hInstance, bool forceD2D10)
 	RegisterClassExW(&wc);
 
 	DWORD exStyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
-	exStyle |= forceD2D10 ? WS_EX_LAYERED : WS_EX_NOREDIRECTIONBITMAP;
+	exStyle       |= forceD2D10 ? WS_EX_LAYERED : WS_EX_NOREDIRECTIONBITMAP;
 
 	hwnd_ = CreateWindowExW(
 		exStyle,
 		wc.lpszClassName,
 		L"Underway Tray Overflow",
 		WS_POPUP,
-		0, 0, 8, 8,
-		nullptr, nullptr, hInstance, this);
+		0,
+		0,
+		8,
+		8,
+		nullptr,
+		nullptr,
+		hInstance,
+		this);
 	return hwnd_ != nullptr;
 }
 
@@ -200,12 +242,17 @@ void TrayOverflowWindow::SetIcons(std::vector<TrayIconSnapshot> icons)
 	if (hwnd_ && visible_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-void TrayOverflowWindow::Show(int anchorRightXpx, const std::vector<TrayIconSnapshot>& allIcons, size_t inlineCount)
+void TrayOverflowWindow::Show(
+	int                                  anchorRightXpx,
+	const std::vector<TrayIconSnapshot> &allIcons,
+	size_t                               inlineCount)
 {
 	if (!hwnd_) return;
 	// The popover hosts exactly the icons beyond the inline run.
 	if (allIcons.size() > inlineCount)
-		icons_.assign(allIcons.begin() + static_cast<ptrdiff_t>(inlineCount), allIcons.end());
+		icons_.assign(
+			allIcons.begin() + static_cast<ptrdiff_t>(inlineCount),
+			allIcons.end());
 	else
 		icons_.clear();
 	if (icons_.empty())
@@ -214,27 +261,30 @@ void TrayOverflowWindow::Show(int anchorRightXpx, const std::vector<TrayIconSnap
 		return;
 	}
 
-	layout_ = ComputeTrayOverflowLayout(icons_.size());
+	layout_    = ComputeTrayOverflowLayout(icons_.size());
 	widthDip_  = layout_.card.w;
 	heightDip_ = layout_.card.h;
 
-	const bool fresh = !visible_;
-	closing_ = false;
+	const bool fresh       = !visible_;
+	closing_               = false;
 	BOOL animationsEnabled = TRUE;
 	SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animationsEnabled, 0);
 	anim_.SetAnimationsEnabled(animationsEnabled != FALSE);
 	if (fresh) anim_.RestartTween(AnimId::Make("trayoverflow.open", 0), 0.f);
-	input_ = {};
+	input_       = {};
 	hoveredTile_ = -1;
 
 	const float scale = DpiScale();
-	const int w = static_cast<int>(widthDip_ * scale + 0.5f);
-	const int h = static_cast<int>(heightDip_ * scale + 0.5f);
-	const int sw = GetSystemMetrics(SM_CXSCREEN);
+	const int   w     = static_cast<int>(widthDip_ * scale + 0.5f);
+	const int   h     = static_cast<int>(heightDip_ * scale + 0.5f);
+	const int   sw    = GetSystemMetrics(SM_CXSCREEN);
 	// Right edge kisses the chevron's right edge; the bar itself is 32 DIP,
 	// the popover floats 6 DIP below it (GNOME panel-popover gap language).
-	int x = anchorRightXpx - w;
-	x = (std::clamp)(x, static_cast<int>(8.f * scale), (std::max)(8, sw - w - static_cast<int>(8.f * scale)));
+	int         x     = anchorRightXpx - w;
+	x                 = (std::clamp)(
+		x,
+		static_cast<int>(8.f * scale),
+		(std::max)(8, sw - w - static_cast<int>(8.f * scale)));
 	const int y = static_cast<int>(38.f * scale + 0.5f);
 
 	SetWindowPos(hwnd_, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
@@ -246,10 +296,13 @@ void TrayOverflowWindow::Show(int anchorRightXpx, const std::vector<TrayIconSnap
 		// first click would only activate the window instead of acting.
 		if (!SetForegroundWindow(hwnd_))
 		{
-			HWND fg = GetForegroundWindow();
+			HWND  fg        = GetForegroundWindow();
 			DWORD fgThread  = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
 			DWORD curThread = GetCurrentThreadId();
-			if (fgThread && fgThread != curThread && AttachThreadInput(curThread, fgThread, TRUE))
+			if (fgThread && fgThread != curThread && AttachThreadInput(
+				curThread,
+				fgThread,
+				TRUE))
 			{
 				SetForegroundWindow(hwnd_);
 				AttachThreadInput(curThread, fgThread, FALSE);
@@ -265,7 +318,7 @@ void TrayOverflowWindow::Hide()
 {
 	if (!hwnd_ || !visible_ || closing_) return;
 	closing_ = true;
-	input_ = {};
+	input_   = {};
 	ClearHover();
 	if (GetCapture() == hwnd_) ReleaseCapture();
 	SetTimer(hwnd_, 1, 16, nullptr);
@@ -295,23 +348,26 @@ void TrayOverflowWindow::ClearHover()
 	}
 }
 
-ID2D1Bitmap* TrayOverflowWindow::ResolveBitmap(const TrayIconSnapshot& icon)
+ID2D1Bitmap *TrayOverflowWindow::ResolveBitmap(const TrayIconSnapshot &icon)
 {
 	if (icon.bgraPixels.empty() || icon.iconWidth == 0 || icon.iconHeight == 0)
 		return nullptr;
-	for (auto& e : bitmapCache_)
+	for (auto &e: bitmapCache_)
 	{
 		if (e.key == icon.key && e.gen == icon.iconGen && e.epoch == d2d_.epoch)
 			return e.bitmap.Get();
 	}
-	auto bmp = d2d_.CreateBitmapFromMemory(icon.bgraPixels.data(), icon.iconWidth, icon.iconHeight);
+	auto bmp = d2d_.CreateBitmapFromMemory(
+		icon.bgraPixels.data(),
+		icon.iconWidth,
+		icon.iconHeight);
 	if (!bmp) return nullptr;
 	BitmapEntry entry;
-	entry.key   = icon.key;
-	entry.gen   = icon.iconGen;
-	entry.epoch = d2d_.epoch;
+	entry.key    = icon.key;
+	entry.gen    = icon.iconGen;
+	entry.epoch  = d2d_.epoch;
 	entry.bitmap = bmp;
-	auto* raw = bmp.Get();
+	auto *raw    = bmp.Get();
 	bitmapCache_.push_back(std::move(entry));
 	// The cache is keyed by (identity, generation, device epoch): stale
 	// entries can never be hit again, and the vector stays tiny in practice
@@ -329,10 +385,21 @@ void TrayOverflowWindow::RenderFrame()
 		return;
 	}
 	d2d_.Clear(0, 0.f);
-	UiContext ui{d2d_, anim_, input_};
-	const float openT = anim_.TweenFloat(AnimId::Make("trayoverflow.open", 0), closing_ ? 0.f : 1.f, 0.12f, ease::OutCubic);
-	RenderTrayOverflowContents(ui, layout_, icons_,
-		[this](const TrayIconSnapshot& icon) { return ResolveBitmap(icon); }, openT);
+	UiContext   ui{d2d_, anim_, input_};
+	const float openT = anim_.TweenFloat(
+		AnimId::Make("trayoverflow.open", 0),
+		closing_ ? 0.f : 1.f,
+		0.12f,
+		ease::OutCubic);
+	RenderTrayOverflowContents(
+		ui,
+		layout_,
+		icons_,
+		[this](const TrayIconSnapshot &icon)
+		{
+			return ResolveBitmap(icon);
+		},
+		openT);
 	const UINT64 epoch = d2d_.epoch;
 	d2d_.EndFrame();
 	anim_.EndFrame();
@@ -344,15 +411,17 @@ void TrayOverflowWindow::RenderFrame()
 	{
 		if (GetTickCount() - hoverStartTick_ >= 400)
 		{
-			const auto& icon = icons_[static_cast<size_t>(hoveredTile_)];
+			const auto &icon = icons_[static_cast<size_t>(hoveredTile_)];
 			if (!icon.tip.empty())
 			{
 				RECT wr{};
 				GetWindowRect(hwnd_, &wr);
 				const float scale = DpiScale();
 				const Rect tile = layout_.tileRects[static_cast<size_t>(hoveredTile_)];
-				const int centerX = wr.left + static_cast<int>((tile.x + tile.w * 0.5f) * scale + 0.5f);
-				const int bottomY = wr.top + static_cast<int>((tile.y + tile.h) * scale + 0.5f);
+				const int centerX = wr.left + static_cast<int>((tile.x + tile.w * 0.5f) *
+					scale + 0.5f);
+				const int bottomY = wr.top + static_cast<int>((tile.y + tile.h) * scale +
+					0.5f);
 				onIconHover(icon.tip, centerX, bottomY);
 				hoverTipShown_ = true;
 			}
@@ -376,25 +445,35 @@ void TrayOverflowWindow::RenderFrame()
 void TrayOverflowWindow::UpdateMouseInput(LPARAM lParam)
 {
 	const float scale = DpiScale();
-	input_.mouseX = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
-	input_.mouseY = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
+	input_.mouseX     = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
+	input_.mouseY     = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
 }
 
-LRESULT CALLBACK TrayOverflowWindow::StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+LRESULT CALLBACK TrayOverflowWindow::StaticWndProc(
+	HWND   hwnd,
+	UINT   msg,
+	WPARAM wParam,
+	LPARAM lParam)
 {
 	if (msg == WM_NCCREATE)
 	{
-		auto* cs   = reinterpret_cast<const CREATESTRUCTW*>(lParam);
-		auto* self = static_cast<TrayOverflowWindow*>(cs->lpCreateParams);
+		auto *cs   = reinterpret_cast<const CREATESTRUCTW *>(lParam);
+		auto *self = static_cast<TrayOverflowWindow *>(cs->lpCreateParams);
 		SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
 		if (self) self->hwnd_ = hwnd;
 	}
-	auto* self = reinterpret_cast<TrayOverflowWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+	auto *self = reinterpret_cast<TrayOverflowWindow *>(GetWindowLongPtrW(
+		hwnd,
+		GWLP_USERDATA));
 	if (self) return self->HandleMessage(hwnd, msg, wParam, lParam);
 	return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-LRESULT TrayOverflowWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+LRESULT TrayOverflowWindow::HandleMessage(
+	HWND   hwnd,
+	UINT   msg,
+	WPARAM wParam,
+	LPARAM lParam)
 {
 	if (closing_ && (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_CHAR ||
 		msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ||
@@ -408,7 +487,11 @@ LRESULT TrayOverflowWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LP
 			// DONOTROUND: the transparent surface's own 16 DIP card radius IS
 			// the corner shape (same lesson as the popup menu).
 			const DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_DONOTROUND;
-			DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners));
+			DwmSetWindowAttribute(
+				hwnd,
+				DWMWA_WINDOW_CORNER_PREFERENCE,
+				&corners,
+				sizeof(corners));
 			if (FAILED(d2d_.InitIndependent(forceD2D10_, true))) return -1;
 			d2d_.SetDpi(static_cast<float>(GetDpiForWindow(hwnd)));
 		}
@@ -451,10 +534,11 @@ LRESULT TrayOverflowWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LP
 			{
 				if (tile >= 0)
 				{
-					hoveredTile_ = tile;
+					hoveredTile_    = tile;
 					hoverStartTick_ = GetTickCount();
-					hoverTipShown_ = false;
-					if (onHoverCleared) onHoverCleared(); // re-arm: hide the previous bubble
+					hoverTipShown_  = false;
+					if (onHoverCleared) onHoverCleared();
+					// re-arm: hide the previous bubble
 					SetTimer(hwnd, 1, 16, nullptr);
 				}
 				else
@@ -477,7 +561,7 @@ LRESULT TrayOverflowWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LP
 
 		case WM_MOUSELEAVE:
 			trackingMouse_ = false;
-			input_.mouseX  = input_.mouseY = -1.f;
+			input_.mouseX = input_.mouseY = -1.f;
 			ClearHover();
 			InvalidateRect(hwnd, nullptr, FALSE);
 			return 0;
@@ -500,18 +584,21 @@ LRESULT TrayOverflowWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LP
 		{
 			UpdateMouseInput(lParam);
 			const bool wasDown = input_.mouseDown;
-			input_.mouseDown = false;
+			input_.mouseDown   = false;
 			if (GetCapture() == hwnd) ReleaseCapture();
-			const int tile = TileAt(input_.mouseX, input_.mouseY);
+			const int  tile         = TileAt(input_.mouseX, input_.mouseY);
 			const bool clickThrough = msg == WM_LBUTTONDBLCLK || (wasDown && tile >= 0
-				&& layout_.tileRects[static_cast<size_t>(tile)].Contains(input_.pressX, input_.pressY));
-			if (tile >= 0 && tile < static_cast<int>(icons_.size()) && clickThrough && onIconMouse)
+				&& layout_.tileRects[static_cast<size_t>(tile)].Contains(
+					input_.pressX,
+					input_.pressY));
+			if (tile >= 0 && tile < static_cast<int>(icons_.size()) && clickThrough &&
+				onIconMouse)
 			{
 				POINT screenPt{};
 				GetCursorPos(&screenPt);
 				TrayMouseEvent ev = TrayMouseEvent::LeftClick;
-				if (msg == WM_RBUTTONUP)        ev = TrayMouseEvent::RightClick;
-				else if (msg == WM_MBUTTONUP)   ev = TrayMouseEvent::MiddleClick;
+				if (msg == WM_RBUTTONUP) ev = TrayMouseEvent::RightClick;
+				else if (msg == WM_MBUTTONUP) ev = TrayMouseEvent::MiddleClick;
 				else if (msg == WM_LBUTTONDBLCLK) ev = TrayMouseEvent::DoubleClick;
 				ClearHover();
 				onIconMouse(icons_[static_cast<size_t>(tile)].key, ev, screenPt);

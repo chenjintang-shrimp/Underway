@@ -28,14 +28,14 @@ import shell.ime_model;
 // radius, 1 DIP white hairline at 10%); the selected tile carries the
 // 0.12 white fill + 2 DIP accent ring of GNOME 48 list selection.
 export inline void RenderImeSwitcherOsdContents(
-	UiContext& ui,
-	const ImeSwitcherOsdLayout& L,
-	const std::vector<InputSourceItem>& sources,
-	int selectedIndex,
-	float alpha)
+	UiContext &                         ui,
+	const ImeSwitcherOsdLayout &        L,
+	const std::vector<InputSourceItem> &sources,
+	int                                 selectedIndex,
+	float                               alpha)
 {
-	auto& d2d = ui.d2d;
-	auto opacity = ScopedOpacity(d2d, (std::clamp)(alpha, 0.f, 1.f));
+	auto &d2d     = ui.d2d;
+	auto  opacity = ScopedOpacity(d2d, (std::clamp)(alpha, 0.f, 1.f));
 	d2d.FillRoundRect(L.card, 18.f, Gnome::kOverviewBg, 1.f);
 	d2d.DrawRoundRect(L.card.Inset(0.5f), 17.5f, 0xFFFFFF, 0.10f, 1.f);
 
@@ -43,9 +43,9 @@ export inline void RenderImeSwitcherOsdContents(
 	{
 		const int sourceIndex = L.windowStart + static_cast<int>(i);
 		if (sourceIndex < 0 || sourceIndex >= static_cast<int>(sources.size())) break;
-		const InputSourceItem& src = sources[static_cast<size_t>(sourceIndex)];
-		const Rect tile = L.tileRects[i];
-		const bool selected = sourceIndex == selectedIndex;
+		const InputSourceItem &src      = sources[static_cast<size_t>(sourceIndex)];
+		const Rect             tile     = L.tileRects[i];
+		const bool             selected = sourceIndex == selectedIndex;
 
 		if (selected)
 		{
@@ -55,13 +55,24 @@ export inline void RenderImeSwitcherOsdContents(
 
 		// Upper half: the big short code (中 / EN / JA …).
 		Rect codeRect{tile.x, tile.y + 10.f, tile.w, 30.f};
-		d2d.DrawLabel(codeRect, src.shortCode, 20.f, Gnome::kFg, selected ? 0.98f : 0.72f,
-			TextAlign::Center, FontWeight::Bold);
+		d2d.DrawLabel(
+			codeRect,
+			src.shortCode,
+			20.f,
+			Gnome::kFg,
+			selected ? 0.98f : 0.72f,
+			TextAlign::Center,
+			FontWeight::Bold);
 		// Lower half: the profile label, one line, muted when unselected.
 		Rect nameRect{tile.x + 6.f, tile.y + tile.h - 26.f, tile.w - 12.f, 18.f};
-		d2d.DrawLabel(nameRect, src.displayName, 11.5f,
-			selected ? Gnome::kFg : Gnome::kFgMuted, selected ? 0.95f : 0.85f,
-			TextAlign::Center, FontWeight::Medium);
+		d2d.DrawLabel(
+			nameRect,
+			src.displayName,
+			11.5f,
+			selected ? Gnome::kFg : Gnome::kFgMuted,
+			selected ? 0.95f : 0.85f,
+			TextAlign::Center,
+			FontWeight::Medium);
 	}
 }
 
@@ -69,57 +80,80 @@ export class ImeSwitcherOsdWindow
 {
 public:
 	bool Create(HINSTANCE hInstance, bool forceD2D10, bool animationsEnabled);
+
 	void Destroy();
 
-	HWND Handle() const { return hwnd_; }
-	bool IsActive() const { return active_; }
+	HWND Handle() const
+	{
+		return hwnd_;
+	}
+
+	bool IsActive() const
+	{
+		return active_;
+	}
 
 	// Starts (or advances) one switching session: the selection steps by
 	// `delta` with wraparound and the card (re)appears. The 250ms watchdog
 	// inside polls the physical Win keys so a keyup the hook never saw still
 	// commits cleanly instead of stranding the session.
-	void Step(const std::vector<InputSourceItem>& sources, int currentIndex, int delta);
+	void Step(const std::vector<InputSourceItem> &sources, int currentIndex, int delta);
+
 	// Commits the current selection (activates it through onCommitIndex) and
 	// starts the 650ms hold-then-fadeout epilogue.
 	void Commit();
+
 	// Drops the session without activating anything.
 	void Cancel();
 
-	bool HasActiveAnimations() const { return active_ && (dirty_ || fading_ || entering_ || committed_); }
+	bool HasActiveAnimations() const
+	{
+		return active_ && (dirty_ || fading_ || entering_ || committed_);
+	}
+
 	void RenderAnimatedFrame();
 
 	std::function<void(int)> onCommitIndex;
-	std::function<void()>    onResetHook; // watchdog-fired commits re-sync the hook state machine
+	std::function<void()>    onResetHook;
+	// watchdog-fired commits re-sync the hook state machine
 
 private:
 	static constexpr UINT_PTR kWatchdogTimerId = 1;
 
-	static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+	static LRESULT CALLBACK StaticWndProc(
+		HWND   hwnd,
+		UINT   msg,
+		WPARAM wParam,
+		LPARAM lParam);
+
 	LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
 	float DpiScale() const;
-	void  UpdateWindowBounds();
-	void  RenderFrame();
-	void  BeginFadeOut();
 
-	HWND hwnd_{nullptr};
+	void UpdateWindowBounds();
+
+	void RenderFrame();
+
+	void BeginFadeOut();
+
+	HWND       hwnd_{nullptr};
 	D2DContext d2d_;
 	Animator   anim_;
 	FrameClock clock_;
 	UiInput    input_;
 
-	bool forceD2D10_{false};
-	bool animationsEnabled_{true};
-	bool active_{false};
-	bool dirty_{false};
-	bool fading_{false};
-	bool entering_{false};
-	bool committed_{false};
-	float alpha_{0.f};
-	float fadeStartAlpha_{0.f};
-	ULONGLONG transitionMs_{0};
-	ULONGLONG holdStartMs_{0};
-	int    selectedIndex_{-1};
+	bool                         forceD2D10_{false};
+	bool                         animationsEnabled_{true};
+	bool                         active_{false};
+	bool                         dirty_{false};
+	bool                         fading_{false};
+	bool                         entering_{false};
+	bool                         committed_{false};
+	float                        alpha_{0.f};
+	float                        fadeStartAlpha_{0.f};
+	ULONGLONG                    transitionMs_{0};
+	ULONGLONG                    holdStartMs_{0};
+	int                          selectedIndex_{-1};
 	std::vector<InputSourceItem> sources_;
 };
 
@@ -132,9 +166,12 @@ float ImeSwitcherOsdWindow::DpiScale() const
 	return static_cast<float>(dpi ? dpi : 96) / 96.f;
 }
 
-bool ImeSwitcherOsdWindow::Create(HINSTANCE hInstance, bool forceD2D10, bool animationsEnabled)
+bool ImeSwitcherOsdWindow::Create(
+	HINSTANCE hInstance,
+	bool      forceD2D10,
+	bool      animationsEnabled)
 {
-	forceD2D10_ = forceD2D10;
+	forceD2D10_        = forceD2D10;
 	animationsEnabled_ = animationsEnabled;
 	anim_.SetAnimationsEnabled(animationsEnabled);
 
@@ -146,7 +183,8 @@ bool ImeSwitcherOsdWindow::Create(HINSTANCE hInstance, bool forceD2D10, bool ani
 	wc.lpszClassName = L"UnderwayImeSwitcherOsdWnd";
 	RegisterClassExW(&wc);
 
-	DWORD exStyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+	DWORD exStyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
+			WS_EX_TRANSPARENT;
 	exStyle |= forceD2D10 ? WS_EX_LAYERED : WS_EX_NOREDIRECTIONBITMAP;
 
 	hwnd_ = CreateWindowExW(
@@ -154,8 +192,14 @@ bool ImeSwitcherOsdWindow::Create(HINSTANCE hInstance, bool forceD2D10, bool ani
 		wc.lpszClassName,
 		L"Underway IME Switcher OSD",
 		WS_POPUP,
-		0, 0, 8, 8,
-		nullptr, nullptr, hInstance, this);
+		0,
+		0,
+		8,
+		8,
+		nullptr,
+		nullptr,
+		hInstance,
+		this);
 	return hwnd_ != nullptr;
 }
 
@@ -173,52 +217,62 @@ void ImeSwitcherOsdWindow::Destroy()
 void ImeSwitcherOsdWindow::UpdateWindowBounds()
 {
 	if (!hwnd_) return;
-	const auto L = ComputeImeSwitcherOsdLayout(static_cast<int>(sources_.size()), selectedIndex_);
+	const auto L = ComputeImeSwitcherOsdLayout(
+		static_cast<int>(sources_.size()),
+		selectedIndex_);
 	const float scale = DpiScale();
 	// 24 DIP breathing room around the card for the elevation shadow.
-	const int w = static_cast<int>((L.card.w + 48.f) * scale + 0.5f);
-	const int h = static_cast<int>((L.card.h + 48.f) * scale + 0.5f);
-	const int sw = GetSystemMetrics(SM_CXSCREEN);
-	const int sh = GetSystemMetrics(SM_CYSCREEN);
-	const int x = (sw - w) / 2;
-	const int y = sh - static_cast<int>(140.f * scale + 0.5f) - h;
+	const int   w     = static_cast<int>((L.card.w + 48.f) * scale + 0.5f);
+	const int   h     = static_cast<int>((L.card.h + 48.f) * scale + 0.5f);
+	const int   sw    = GetSystemMetrics(SM_CXSCREEN);
+	const int   sh    = GetSystemMetrics(SM_CYSCREEN);
+	const int   x     = (sw - w) / 2;
+	const int   y     = sh - static_cast<int>(140.f * scale + 0.5f) - h;
 	SetWindowPos(hwnd_, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
 	d2d_.Resize(static_cast<UINT>((std::max)(1, w)), static_cast<UINT>((std::max)(1, h)));
 }
 
-void ImeSwitcherOsdWindow::Step(const std::vector<InputSourceItem>& sources, int currentIndex, int delta)
+void ImeSwitcherOsdWindow::Step(
+	const std::vector<InputSourceItem> &sources,
+	int                                 currentIndex,
+	int                                 delta)
 {
 	wchar_t diag[128]{};
-	swprintf_s(diag, L"imeosd step: sources=%zu current=%d delta=%d active=%d",
-		sources.size(), currentIndex, delta, active_ ? 1 : 0);
+	swprintf_s(
+		diag,
+		L"imeosd step: sources=%zu current=%d delta=%d active=%d",
+		sources.size(),
+		currentIndex,
+		delta,
+		active_ ? 1 : 0);
 	LogShellDiagnostic(diag);
 	if (!hwnd_ || sources.empty()) return;
-	sources_ = sources;
+	sources_        = sources;
 	const int count = static_cast<int>(sources_.size());
-	const int base = active_ ? selectedIndex_ : currentIndex;
-	selectedIndex_ = StepInputSourceIndex(base, count, delta);
+	const int base  = active_ ? selectedIndex_ : currentIndex;
+	selectedIndex_  = StepInputSourceIndex(base, count, delta);
 	if (selectedIndex_ < 0) return;
 
 	const ULONGLONG now = GetTickCount64();
 	if (!active_)
 	{
-		active_ = true;
-		alpha_ = animationsEnabled_ ? 0.f : 1.f;
+		active_         = true;
+		alpha_          = animationsEnabled_ ? 0.f : 1.f;
 		fadeStartAlpha_ = 0.f;
-		entering_ = animationsEnabled_;
-		transitionMs_ = now;
-		clock_.primed = false;
+		entering_       = animationsEnabled_;
+		transitionMs_   = now;
+		clock_.primed   = false;
 		UpdateWindowBounds();
 		ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
 	}
 	else if (fading_)
 	{
 		// A step during the epilogue re-opens the session seamlessly.
-		fading_ = false;
-		committed_ = false;
-		entering_ = animationsEnabled_;
+		fading_         = false;
+		committed_      = false;
+		entering_       = animationsEnabled_;
 		fadeStartAlpha_ = alpha_;
-		transitionMs_ = now;
+		transitionMs_   = now;
 	}
 	if (!animationsEnabled_) alpha_ = 1.f;
 	dirty_ = true;
@@ -238,7 +292,7 @@ void ImeSwitcherOsdWindow::Commit()
 	if (onCommitIndex && selectedIndex_ >= 0)
 		onCommitIndex(selectedIndex_);
 	holdStartMs_ = GetTickCount64();
-	dirty_ = true;
+	dirty_       = true;
 	SetTimer(hwnd_, kWatchdogTimerId, 60, nullptr); // drives the hold-then-fade epilogue
 	InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -255,10 +309,10 @@ void ImeSwitcherOsdWindow::Cancel()
 void ImeSwitcherOsdWindow::BeginFadeOut()
 {
 	if (!active_ || fading_) return;
-	fading_ = true;
+	fading_         = true;
 	fadeStartAlpha_ = alpha_;
-	transitionMs_ = GetTickCount64();
-	dirty_ = true;
+	transitionMs_   = GetTickCount64();
+	dirty_          = true;
 	InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -268,12 +322,12 @@ void ImeSwitcherOsdWindow::RenderFrame()
 	const float dt = clock_.Tick();
 	anim_.BeginFrame(dt);
 
-	const ULONGLONG now = GetTickCount64();
-	const float elapsed = static_cast<float>(now - transitionMs_);
+	const ULONGLONG now     = GetTickCount64();
+	const float     elapsed = static_cast<float>(now - transitionMs_);
 	if (entering_)
 	{
 		const float t = (std::min)(1.f, elapsed / 150.f);
-		alpha_ = fadeStartAlpha_ + (1.f - fadeStartAlpha_) * t;
+		alpha_        = fadeStartAlpha_ + (1.f - fadeStartAlpha_) * t;
 		if (t >= 1.f) entering_ = false;
 	}
 	if (fading_)
@@ -298,8 +352,10 @@ void ImeSwitcherOsdWindow::RenderFrame()
 	{
 		d2d_.Clear(0, 0.f);
 		{
-			auto shift = d2d_.PushTranslate(24.f, 24.f);
-			const auto L = ComputeImeSwitcherOsdLayout(static_cast<int>(sources_.size()), selectedIndex_);
+			auto       shift = d2d_.PushTranslate(24.f, 24.f);
+			const auto L     = ComputeImeSwitcherOsdLayout(
+				static_cast<int>(sources_.size()),
+				selectedIndex_);
 			UiContext ui{d2d_, anim_, input_};
 			RenderImeSwitcherOsdContents(ui, L, sources_, selectedIndex_, alpha_);
 		}
@@ -316,21 +372,31 @@ void ImeSwitcherOsdWindow::RenderAnimatedFrame()
 	if (hwnd_) ValidateRect(hwnd_, nullptr);
 }
 
-LRESULT CALLBACK ImeSwitcherOsdWindow::StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+LRESULT CALLBACK ImeSwitcherOsdWindow::StaticWndProc(
+	HWND   hwnd,
+	UINT   msg,
+	WPARAM wParam,
+	LPARAM lParam)
 {
 	if (msg == WM_NCCREATE)
 	{
-		auto* cs   = reinterpret_cast<const CREATESTRUCTW*>(lParam);
-		auto* self = static_cast<ImeSwitcherOsdWindow*>(cs->lpCreateParams);
+		auto *cs   = reinterpret_cast<const CREATESTRUCTW *>(lParam);
+		auto *self = static_cast<ImeSwitcherOsdWindow *>(cs->lpCreateParams);
 		SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
 		if (self) self->hwnd_ = hwnd;
 	}
-	auto* self = reinterpret_cast<ImeSwitcherOsdWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+	auto *self = reinterpret_cast<ImeSwitcherOsdWindow *>(GetWindowLongPtrW(
+		hwnd,
+		GWLP_USERDATA));
 	if (self) return self->HandleMessage(hwnd, msg, wParam, lParam);
 	return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-LRESULT ImeSwitcherOsdWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+LRESULT ImeSwitcherOsdWindow::HandleMessage(
+	HWND   hwnd,
+	UINT   msg,
+	WPARAM wParam,
+	LPARAM lParam)
 {
 	switch (msg)
 	{
@@ -373,7 +439,8 @@ LRESULT ImeSwitcherOsdWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, 
 				// (focus theft, session handoff) must still commit — the
 				// hook state machine is re-synced through onResetHook.
 				const bool winStillDown =
-					(GetAsyncKeyState(VK_LWIN) & 0x8000) || (GetAsyncKeyState(VK_RWIN) & 0x8000);
+						(GetAsyncKeyState(VK_LWIN) & 0x8000) || (GetAsyncKeyState(VK_RWIN)
+							& 0x8000);
 				if (!winStillDown && active_ && !committed_)
 				{
 					if (onResetHook) onResetHook();

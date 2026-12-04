@@ -19,31 +19,36 @@ export module files.transfer_model;
 // renders snapshots already formatted here — it never concatenates itself.
 // ---------------------------------------------------------------------------
 
-export enum class TransferKind   { Copy, Move, Trash, PermanentDelete };
-export enum class TransferStatus { Queued, Scanning, Running, Paused, WaitingConflict, Completed, Canceled, Failed };
+export enum class TransferKind { Copy, Move, Trash, PermanentDelete };
+
+export enum class TransferStatus
+{
+	Queued, Scanning, Running, Paused, WaitingConflict, Completed, Canceled, Failed
+};
+
 export enum class ConflictChoice { Ask, Overwrite, Skip, KeepBoth };
 
 export struct TransferTaskSnapshot
 {
-	uint64_t id{0};
+	uint64_t       id{0};
 	TransferKind   kind{TransferKind::Copy};
 	TransferStatus status{TransferStatus::Queued};
-	std::wstring headline;           // model-formatted; the UI never stitches
-	std::wstring destinationDir;
-	uint64_t totalBytes{0}, doneBytes{0};
-	uint32_t totalItems{0}, doneItems{0};
-	double   bytesPerSec{0.0};
-	bool     hasConflict{false};
-	std::wstring conflictTargetName; // only meaningful while WaitingConflict
-	std::wstring errorText;          // only meaningful while Failed
+	std::wstring   headline; // model-formatted; the UI never stitches
+	std::wstring   destinationDir;
+	uint64_t       totalBytes{0}, doneBytes{0};
+	uint32_t       totalItems{0}, doneItems{0};
+	double         bytesPerSec{0.0};
+	bool           hasConflict{false};
+	std::wstring   conflictTargetName; // only meaningful while WaitingConflict
+	std::wstring   errorText;          // only meaningful while Failed
 };
 
 export struct AggregateTransferState
 {
-	bool  hasAny{false};          // any undismissed task — drives transferBtn visibility
-	bool  hasActive{false};       // Running/Scanning/Paused/WaitingConflict
-	bool  hasConflict{false};     // any task waiting on a conflict decision
-	float overallProgress{0.f};   // ΣdoneBytes / ΣtotalBytes clamped to [0,1]
+	bool  hasAny{false};        // any undismissed task — drives transferBtn visibility
+	bool  hasActive{false};     // Running/Scanning/Paused/WaitingConflict
+	bool  hasConflict{false};   // any task waiting on a conflict decision
+	float overallProgress{0.f}; // ΣdoneBytes / ΣtotalBytes clamped to [0,1]
 };
 
 // --- path shape analysis -------------------------------------------------------
@@ -53,7 +58,7 @@ namespace transfer_paths
 	inline std::wstring NormalizeSlashes(std::wstring_view path)
 	{
 		std::wstring p(path);
-		for (auto& ch : p)
+		for (auto &ch: p)
 			if (ch == L'/') ch = L'\\';
 		while (p.size() > 1 && p.back() == L'\\') p.pop_back();
 		return p;
@@ -75,7 +80,8 @@ namespace transfer_paths
 		const size_t serverEnd = path.find(L'\\', 2);
 		if (serverEnd == std::wstring_view::npos) return {};
 		const size_t shareEnd = path.find(L'\\', serverEnd + 1);
-		return std::wstring(shareEnd == std::wstring_view::npos ? path : path.substr(0, shareEnd));
+		return std::wstring(
+			shareEnd == std::wstring_view::npos ? path : path.substr(0, shareEnd));
 	}
 
 	inline bool IsDrivePath(std::wstring_view path)
@@ -91,10 +97,10 @@ namespace transfer_paths
 // so a false negative only costs the copy fallback, never correctness.
 export inline bool ArePathsLikelySameVolume(std::wstring_view a, std::wstring_view b)
 {
-	const std::wstring na = transfer_paths::NormalizeSlashes(a);
-	const std::wstring nb = transfer_paths::NormalizeSlashes(b);
-	const bool aDrive = transfer_paths::IsDrivePath(na);
-	const bool bDrive = transfer_paths::IsDrivePath(nb);
+	const std::wstring na     = transfer_paths::NormalizeSlashes(a);
+	const std::wstring nb     = transfer_paths::NormalizeSlashes(b);
+	const bool         aDrive = transfer_paths::IsDrivePath(na);
+	const bool         bDrive = transfer_paths::IsDrivePath(nb);
 	if (aDrive && bDrive)
 		return std::towlower(na[0]) == std::towlower(nb[0]);
 	if (!aDrive && !bDrive)
@@ -115,7 +121,7 @@ export inline bool IsSameOrDescendantPath(std::wstring_view src, std::wstring_vi
 	if (transfer_paths::EqualsNoCase(s, d)) return true;
 	// Boundary-strict prefix: "D:\a" must NOT match "D:\ab".
 	return d.size() > s.size() && d[s.size()] == L'\\' &&
-		transfer_paths::EqualsNoCase(d.substr(0, s.size()), s);
+			transfer_paths::EqualsNoCase(d.substr(0, s.size()), s);
 }
 
 // Parent directory of a normalized path, "" at roots (mirrors
@@ -139,7 +145,9 @@ inline std::wstring TransferParentDir(std::wstring_view path)
 
 // True when srcPath's own parent IS dstDir — the same-folder self-paste case
 // that silently auto-renames instead of asking about a conflict.
-export inline bool IsSameParentDirectory(std::wstring_view srcPath, std::wstring_view dstDir)
+export inline bool IsSameParentDirectory(
+	std::wstring_view srcPath,
+	std::wstring_view dstDir)
 {
 	const std::wstring parent = TransferParentDir(srcPath);
 	if (parent.empty()) return false;
@@ -151,7 +159,8 @@ export inline bool IsSameParentDirectory(std::wstring_view srcPath, std::wstring
 // Splits "archive.tar.gz" into stem "archive.tar" + extension ".gz" — ONLY
 // the last dot suffix counts as the extension. A leading dot at position 0
 // (".gitignore") is part of the stem, never an extension marker.
-inline std::pair<std::wstring_view, std::wstring_view> SplitStemExtension(std::wstring_view name)
+inline std::pair<std::wstring_view, std::wstring_view> SplitStemExtension(
+	std::wstring_view name)
 {
 	const size_t dot = name.find_last_of(L'.');
 	if (dot == std::wstring_view::npos || dot == 0)
@@ -162,13 +171,18 @@ inline std::pair<std::wstring_view, std::wstring_view> SplitStemExtension(std::w
 // First collision-free variant of `desiredName` inside the directory the
 // `exists` probe interrogates: files gain " (n)" before their extension,
 // directories/bare names append it directly, counting up from 1.
-export inline std::wstring GenerateUniqueName(std::wstring_view desiredName, bool isDirectory,
-	const std::function<bool(std::wstring_view)>& exists)
+export inline std::wstring GenerateUniqueName(
+	std::wstring_view                             desiredName,
+	bool                                          isDirectory,
+	const std::function<bool(std::wstring_view)> &exists)
 {
 	if (!exists(desiredName)) return std::wstring(desiredName);
 	const auto [stem, ext] = isDirectory
-		? std::pair<std::wstring_view, std::wstring_view>{desiredName, {}}
-		: SplitStemExtension(desiredName);
+		                         ? std::pair<std::wstring_view, std::wstring_view>{
+			                         desiredName,
+			                         {}
+		                         }
+		                         : SplitStemExtension(desiredName);
 	for (int n = 1; n < 10000; ++n)
 	{
 		std::wstring candidate(stem);
@@ -185,7 +199,7 @@ export inline std::wstring GenerateUniqueName(std::wstring_view desiredName, boo
 // Windows filename legality. Empty/all-space names, lone dots, the seven
 // shell-reserved characters, control characters, trailing dots/spaces and
 // the DOS device names (with or without an extension) are all rejected.
-export inline bool ValidateWindowsFileName(std::wstring_view name, std::wstring& outError)
+export inline bool ValidateWindowsFileName(std::wstring_view name, std::wstring &outError)
 {
 	outError.clear();
 	if (name.empty() || name.find_first_not_of(L' ') == std::wstring_view::npos)
@@ -198,7 +212,7 @@ export inline bool ValidateWindowsFileName(std::wstring_view name, std::wstring&
 		outError = L"Name cannot be a navigation dot";
 		return false;
 	}
-	for (const wchar_t ch : name)
+	for (const wchar_t ch: name)
 	{
 		if (ch < 0x20)
 		{
@@ -219,15 +233,34 @@ export inline bool ValidateWindowsFileName(std::wstring_view name, std::wstring&
 	// Reserved DOS devices: the check applies to the stem so "con.txt" is
 	// just as illegal as "con".
 	const auto [stem, ext] = SplitStemExtension(name);
-	(void)ext;
+	(void) ext;
 	std::wstring upper(stem);
-	for (auto& ch : upper) ch = static_cast<wchar_t>(std::towupper(ch));
-	static const wchar_t* kDevices[] = {
-		L"CON", L"PRN", L"AUX", L"NUL",
-		L"COM1", L"COM2", L"COM3", L"COM4", L"COM5", L"COM6", L"COM7", L"COM8", L"COM9",
-		L"LPT1", L"LPT2", L"LPT3", L"LPT4", L"LPT5", L"LPT6", L"LPT7", L"LPT8", L"LPT9",
+	for (auto &ch: upper) ch = static_cast<wchar_t>(std::towupper(ch));
+	static const wchar_t *kDevices[] = {
+		L"CON",
+		L"PRN",
+		L"AUX",
+		L"NUL",
+		L"COM1",
+		L"COM2",
+		L"COM3",
+		L"COM4",
+		L"COM5",
+		L"COM6",
+		L"COM7",
+		L"COM8",
+		L"COM9",
+		L"LPT1",
+		L"LPT2",
+		L"LPT3",
+		L"LPT4",
+		L"LPT5",
+		L"LPT6",
+		L"LPT7",
+		L"LPT8",
+		L"LPT9",
 	};
-	for (const wchar_t* device : kDevices)
+	for (const wchar_t *device: kDevices)
 	{
 		if (upper == device)
 		{
@@ -242,7 +275,9 @@ export inline bool ValidateWindowsFileName(std::wstring_view name, std::wstring&
 // (start, length). Directories and extension-less names select everything;
 // dotfiles whose ONLY dot leads (".gitignore") also select everything;
 // regular files select just the stem so typing keeps the extension.
-export inline std::pair<size_t, size_t> InitialRenameSelectionRange(std::wstring_view name, bool isDirectory)
+export inline std::pair<size_t, size_t> InitialRenameSelectionRange(
+	std::wstring_view name,
+	bool              isDirectory)
 {
 	if (isDirectory) return {0, name.size()};
 	const size_t dot = name.find_last_of(L'.');
@@ -262,10 +297,16 @@ inline std::wstring FormatThousands(uint64_t value)
 
 // Task row headline. Single item: the verb + the item's own name; several
 // items collapse into a count — never a marketing word.
-export inline std::wstring FormatTransferHeadline(TransferKind kind, size_t topLevelCount, std::wstring_view singleName)
+export inline std::wstring FormatTransferHeadline(
+	TransferKind      kind,
+	size_t            topLevelCount,
+	std::wstring_view singleName)
 {
-	const wchar_t* verb = kind == TransferKind::Copy ? L"Copying" :
-	                      kind == TransferKind::Move ? L"Moving" : L"Deleting";
+	const wchar_t *verb = kind == TransferKind::Copy
+		                      ? L"Copying"
+		                      : kind == TransferKind::Move
+			                        ? L"Moving"
+			                        : L"Deleting";
 	std::wstring out(verb);
 	out += L' ';
 	if (topLevelCount <= 1)
@@ -304,7 +345,7 @@ export inline std::wstring FormatTransferSpeed(double bytesPerSec)
 	{
 		const double kb = bytesPerSec / 1024.0;
 		if (kb >= 100.0) swprintf_s(buf, L"%.0f KB/s", kb);
-		else             swprintf_s(buf, L"%.1f KB/s", kb);
+		else swprintf_s(buf, L"%.1f KB/s", kb);
 		return buf;
 	}
 	swprintf_s(buf, L"%.0f B/s", bytesPerSec);
@@ -313,11 +354,12 @@ export inline std::wstring FormatTransferSpeed(double bytesPerSec)
 
 // --- aggregation + rate estimation ------------------------------------------------
 
-export inline AggregateTransferState ComputeAggregateTransfer(const std::vector<TransferTaskSnapshot>& tasks)
+export inline AggregateTransferState ComputeAggregateTransfer(
+	const std::vector<TransferTaskSnapshot> &tasks)
 {
 	AggregateTransferState agg{};
-	uint64_t totalBytes = 0, doneBytes = 0;
-	for (const auto& task : tasks)
+	uint64_t               totalBytes = 0, doneBytes = 0;
+	for (const auto &task: tasks)
 	{
 		agg.hasAny = true;
 		switch (task.status)
@@ -333,9 +375,12 @@ export inline AggregateTransferState ComputeAggregateTransfer(const std::vector<
 		}
 		if (task.status == TransferStatus::WaitingConflict) agg.hasConflict = true;
 		// Canceled/failed work no longer counts toward the remaining bar.
-		if (task.status == TransferStatus::Queued || task.status == TransferStatus::Scanning ||
-			task.status == TransferStatus::Running || task.status == TransferStatus::Paused ||
-			task.status == TransferStatus::WaitingConflict || task.status == TransferStatus::Completed)
+		if (task.status == TransferStatus::Queued || task.status ==
+			TransferStatus::Scanning ||
+			task.status == TransferStatus::Running || task.status ==
+			TransferStatus::Paused ||
+			task.status == TransferStatus::WaitingConflict || task.status ==
+			TransferStatus::Completed)
 		{
 			totalBytes += task.totalBytes;
 			doneBytes  += task.doneBytes;
@@ -343,7 +388,8 @@ export inline AggregateTransferState ComputeAggregateTransfer(const std::vector<
 	}
 	if (totalBytes > 0)
 	{
-		const double ratio = static_cast<double>(doneBytes) / static_cast<double>(totalBytes);
+		const double ratio = static_cast<double>(doneBytes) / static_cast<double>(
+			totalBytes);
 		agg.overallProgress = static_cast<float>((std::clamp)(ratio, 0.0, 1.0));
 	}
 	return agg;
@@ -369,26 +415,30 @@ export struct SpeedTracker
 		if (dt > 1e-6)
 		{
 			const double delta = totalBytes >= lastBytes_
-				? static_cast<double>(totalBytes - lastBytes_) : 0.0;
+				                     ? static_cast<double>(totalBytes - lastBytes_)
+				                     : 0.0;
 			const double instantaneous = delta / dt;
-			ema_ = emaInitialized_
-				? 0.3 * instantaneous + 0.7 * ema_
-				: instantaneous;
+			ema_                       = emaInitialized_
+				                             ? 0.3 * instantaneous + 0.7 * ema_
+				                             : instantaneous;
 			emaInitialized_ = true;
 		}
 		lastBytes_   = totalBytes;
 		lastSeconds_ = secondsNow;
 	}
 
-	double SmoothedBytesPerSec() const { return emaInitialized_ ? ema_ : 0.0; }
+	double SmoothedBytesPerSec() const
+	{
+		return emaInitialized_ ? ema_ : 0.0;
+	}
 
 	void Reset()
 	{
-		primed_ = false;
+		primed_         = false;
 		emaInitialized_ = false;
-		ema_ = 0.0;
-		lastBytes_ = 0;
-		lastSeconds_ = 0.0;
+		ema_            = 0.0;
+		lastBytes_      = 0;
+		lastSeconds_    = 0.0;
 	}
 
 private:

@@ -19,13 +19,18 @@ module :private;
 void LogShellDiagnostic(std::wstring_view message)
 {
 	wchar_t local[32768]{};
-	DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, static_cast<DWORD>(std::size(local)));
+	DWORD   n = GetEnvironmentVariableW(
+		L"LOCALAPPDATA",
+		local,
+		static_cast<DWORD>(std::size(local)));
 	if (!n || n >= std::size(local)) return;
 	std::error_code ec;
-	auto dir = std::filesystem::path(local) / L"Underway";
+	auto            dir = std::filesystem::path(local) / L"Underway";
 	std::filesystem::create_directories(dir, ec);
 	std::wofstream file(dir / L"shell.log", std::ios::app);
-	SYSTEMTIME t{}; GetLocalTime(&t);
-	file << t.wYear << L'-' << t.wMonth << L'-' << t.wDay << L' ' << t.wHour << L':' << t.wMinute << L':' << t.wSecond
-		<< L" diag " << message << L'\n';
+	SYSTEMTIME     t{};
+	GetLocalTime(&t);
+	file << t.wYear << L'-' << t.wMonth << L'-' << t.wDay << L' ' << t.wHour << L':' << t.
+			wMinute << L':' << t.wSecond
+			<< L" diag " << message << L'\n';
 }

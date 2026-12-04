@@ -15,144 +15,147 @@
 //
 namespace underway
 {
-enum class SessionMode
-{
-	ActiveIsolated,
-	SuspendedDefault,
-	Stopping,
-};
-
-enum class SessionEvent
-{
-	SuspendRequested,
-	ResumeRequested,
-	QuitRequested,
-	ShellExited,
-	TimeoutExpired,
-};
-
-struct SessionTransition
-{
-	SessionMode from{SessionMode::ActiveIsolated};
-	SessionMode to{SessionMode::ActiveIsolated};
-	bool        restoreWorkArea{false};
-	bool        applyWorkArea{false};
-	bool        suspendWeasel{false};
-	bool        resumeWeasel{false};
-	bool        switchToDefault{false};
-	bool        switchToIsolated{false};
-	bool        enableDefaultHostControls{false};
-	bool        disableDefaultHostControls{false};
-	bool        notifyShellResumed{false};
-	bool        notifyShellExit{false};
-	bool        terminateSession{false};
-};
-
-class SessionStateMachine
-{
-public:
-	SessionMode Mode() const { return mode_; }
-
-	SessionTransition Apply(SessionEvent ev)
+	enum class SessionMode
 	{
-		SessionTransition t{};
-		t.from = mode_;
-		t.to   = mode_;
+		ActiveIsolated,
+		SuspendedDefault,
+		Stopping,
+	};
 
-		switch (ev)
+	enum class SessionEvent
+	{
+		SuspendRequested,
+		ResumeRequested,
+		QuitRequested,
+		ShellExited,
+		TimeoutExpired,
+	};
+
+	struct SessionTransition
+	{
+		SessionMode from{SessionMode::ActiveIsolated};
+		SessionMode to{SessionMode::ActiveIsolated};
+		bool        restoreWorkArea{false};
+		bool        applyWorkArea{false};
+		bool        suspendWeasel{false};
+		bool        resumeWeasel{false};
+		bool        switchToDefault{false};
+		bool        switchToIsolated{false};
+		bool        enableDefaultHostControls{false};
+		bool        disableDefaultHostControls{false};
+		bool        notifyShellResumed{false};
+		bool        notifyShellExit{false};
+		bool        terminateSession{false};
+	};
+
+	class SessionStateMachine
+	{
+	public:
+		SessionMode Mode() const
 		{
-		case SessionEvent::SuspendRequested:
+			return mode_;
+		}
+
+		SessionTransition Apply(SessionEvent ev)
+		{
+			SessionTransition t{};
+			t.from = mode_;
+			t.to   = mode_;
+
+			switch (ev)
+			{
+				case SessionEvent::SuspendRequested:
+					if (mode_ == SessionMode::ActiveIsolated)
+					{
+						t.restoreWorkArea           = true;
+						t.suspendWeasel             = true;
+						t.switchToDefault           = true;
+						t.enableDefaultHostControls = true;
+						t.to                        = SessionMode::SuspendedDefault;
+					}
+					break;
+
+				case SessionEvent::ResumeRequested:
+					if (mode_ == SessionMode::SuspendedDefault)
+					{
+						t.disableDefaultHostControls = true;
+						t.applyWorkArea              = true;
+						t.resumeWeasel               = true;
+						t.switchToIsolated           = true;
+						t.notifyShellResumed         = true;
+						t.to                         = SessionMode::ActiveIsolated;
+					}
+					break;
+
+				case SessionEvent::QuitRequested:
+				case SessionEvent::ShellExited:
+				case SessionEvent::TimeoutExpired:
+					if (mode_ != SessionMode::Stopping)
+					{
+						const bool onIsolated = (mode_ == SessionMode::ActiveIsolated);
+						t.switchToDefault = onIsolated;
+						t.restoreWorkArea = onIsolated;
+						t.disableDefaultHostControls = !onIsolated;
+						// QuitRequested asks the shell to close gracefully in both
+						// modes; ShellExited and TimeoutExpired skip the notification
+						// because the shell is already gone or about to be drained.
+						t.notifyShellExit = (ev == SessionEvent::QuitRequested);
+						t.terminateSession = true;
+						t.to = SessionMode::Stopping;
+					}
+					break;
+			}
+
+			mode_ = t.to;
+			return t;
+		}
+
+		// The caller ran the Resume transition and the input-desktop switch back
+		// to the isolated desktop failed permanently. Everything the resume steps
+		// already applied must be reversed so the session settles back into the
+		// suspended state with the user's default desktop fully functional, and
+		// the host controls are re-armed so the user can retry the return.
+		SessionTransition RollbackResumeFailed()
+		{
+			SessionTransition t{};
+			t.from = mode_;
+			t.to   = mode_;
 			if (mode_ == SessionMode::ActiveIsolated)
 			{
-				t.restoreWorkArea               = true;
-				t.suspendWeasel                 = true;
-				t.switchToDefault               = true;
-				t.enableDefaultHostControls     = true;
-				t.to                            = SessionMode::SuspendedDefault;
+				// Reverse order of the resume step list: the input desktop never
+				// left the default desktop, so only work area, Weasel and the host
+				// controls need to be rewound.
+				t.suspendWeasel             = true;
+				t.restoreWorkArea           = true;
+				t.enableDefaultHostControls = true;
+				t.to                        = SessionMode::SuspendedDefault;
 			}
-			break;
+			mode_ = t.to;
+			return t;
+		}
 
-		case SessionEvent::ResumeRequested:
+		// Symmetric recovery for a suspend whose SwitchDesktop back to the default
+		// desktop failed: the shell already released the suspend hotkey, so the
+		// session is re-anchored on the isolated desktop and the shell is asked to
+		// re-arm its suspend hotkey via the resumed notification. The work area
+		// and Weasel return to the isolated-desktop arrangement.
+		SessionTransition RollbackSuspendFailed()
+		{
+			SessionTransition t{};
+			t.from = mode_;
+			t.to   = mode_;
 			if (mode_ == SessionMode::SuspendedDefault)
 			{
-				t.disableDefaultHostControls    = true;
-				t.applyWorkArea                 = true;
-				t.resumeWeasel                  = true;
-				t.switchToIsolated              = true;
-				t.notifyShellResumed            = true;
-				t.to                            = SessionMode::ActiveIsolated;
+				t.applyWorkArea      = true;
+				t.resumeWeasel       = true;
+				t.notifyShellResumed = true;
+				t.to                 = SessionMode::ActiveIsolated;
 			}
-			break;
-
-		case SessionEvent::QuitRequested:
-		case SessionEvent::ShellExited:
-		case SessionEvent::TimeoutExpired:
-			if (mode_ != SessionMode::Stopping)
-			{
-				const bool onIsolated = (mode_ == SessionMode::ActiveIsolated);
-				t.switchToDefault           = onIsolated;
-				t.restoreWorkArea           = onIsolated;
-				t.disableDefaultHostControls = !onIsolated;
-				// QuitRequested asks the shell to close gracefully in both
-				// modes; ShellExited and TimeoutExpired skip the notification
-				// because the shell is already gone or about to be drained.
-				t.notifyShellExit           = (ev == SessionEvent::QuitRequested);
-				t.terminateSession          = true;
-				t.to                        = SessionMode::Stopping;
-			}
-			break;
+			mode_ = t.to;
+			return t;
 		}
 
-		mode_ = t.to;
-		return t;
-	}
-
-	// The caller ran the Resume transition and the input-desktop switch back
-	// to the isolated desktop failed permanently. Everything the resume steps
-	// already applied must be reversed so the session settles back into the
-	// suspended state with the user's default desktop fully functional, and
-	// the host controls are re-armed so the user can retry the return.
-	SessionTransition RollbackResumeFailed()
-	{
-		SessionTransition t{};
-		t.from = mode_;
-		t.to   = mode_;
-		if (mode_ == SessionMode::ActiveIsolated)
-		{
-			// Reverse order of the resume step list: the input desktop never
-			// left the default desktop, so only work area, Weasel and the host
-			// controls need to be rewound.
-			t.suspendWeasel             = true;
-			t.restoreWorkArea           = true;
-			t.enableDefaultHostControls = true;
-			t.to                        = SessionMode::SuspendedDefault;
-		}
-		mode_ = t.to;
-		return t;
-	}
-
-	// Symmetric recovery for a suspend whose SwitchDesktop back to the default
-	// desktop failed: the shell already released the suspend hotkey, so the
-	// session is re-anchored on the isolated desktop and the shell is asked to
-	// re-arm its suspend hotkey via the resumed notification. The work area
-	// and Weasel return to the isolated-desktop arrangement.
-	SessionTransition RollbackSuspendFailed()
-	{
-		SessionTransition t{};
-		t.from = mode_;
-		t.to   = mode_;
-		if (mode_ == SessionMode::SuspendedDefault)
-		{
-			t.applyWorkArea      = true;
-			t.resumeWeasel       = true;
-			t.notifyShellResumed = true;
-			t.to                 = SessionMode::ActiveIsolated;
-		}
-		mode_ = t.to;
-		return t;
-	}
-
-private:
-	SessionMode mode_{SessionMode::ActiveIsolated};
-};
+	private:
+		SessionMode mode_{SessionMode::ActiveIsolated};
+	};
 } // namespace underway

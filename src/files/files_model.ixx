@@ -48,8 +48,8 @@ export struct SortSpec
 // for names differing only by case or padding.
 export inline int CompareNaturalCI(std::wstring_view a, std::wstring_view b)
 {
-	size_t ia = 0, ib = 0;
-	int zerosTie = 0;
+	size_t ia       = 0, ib = 0;
+	int    zerosTie = 0;
 	while (ia < a.size() && ib < b.size())
 	{
 		const wchar_t ca = a[ia], cb = b[ib];
@@ -71,13 +71,15 @@ export inline int CompareNaturalCI(std::wstring_view a, std::wstring_view b)
 				const size_t zerosA = sa - ia, zerosB = sb - ib;
 				if (zerosA != zerosB) zerosTie = zerosA < zerosB ? -1 : 1;
 			}
-			ia = ea; ib = eb;
+			ia = ea;
+			ib = eb;
 			continue;
 		}
 		const wchar_t la = static_cast<wchar_t>(std::towlower(ca));
 		const wchar_t lb = static_cast<wchar_t>(std::towlower(cb));
 		if (la != lb) return la < lb ? -1 : 1;
-		++ia; ++ib;
+		++ia;
+		++ib;
 	}
 	if (ia < a.size()) return 1;
 	if (ib < b.size()) return -1;
@@ -87,13 +89,13 @@ export inline int CompareNaturalCI(std::wstring_view a, std::wstring_view b)
 	return ord < 0 ? -1 : ord > 0 ? 1 : 0;
 }
 
-inline uint64_t FileTimeTicks(const FILETIME& ft)
+inline uint64_t FileTimeTicks(const FILETIME &ft)
 {
 	return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
 }
 
 // Raw column comparison without any Name fallback.
-inline int CompareColumnValue(const FileEntry& a, const FileEntry& b, SortColumn column)
+inline int CompareColumnValue(const FileEntry &a, const FileEntry &b, SortColumn column)
 {
 	switch (column)
 	{
@@ -118,17 +120,21 @@ inline int CompareColumnValue(const FileEntry& a, const FileEntry& b, SortColumn
 // ALWAYS ascending so a descending column never degrades into reverse chaos.
 // stable_sort keeps fully-identical rows in original order (deterministic
 // even for NTFS case-duplicate names).
-export inline void SortFileEntries(std::vector<FileEntry>& entries, const SortSpec& spec)
+export inline void SortFileEntries(std::vector<FileEntry> &entries, const SortSpec &spec)
 {
-	std::stable_sort(entries.begin(), entries.end(), [&](const FileEntry& a, const FileEntry& b) {
-		if (a.isDirectory != b.isDirectory) return a.isDirectory;
-		int cmp = CompareColumnValue(a, b, spec.column);
-		if (!spec.ascending) cmp = -cmp;
-		if (cmp != 0) return cmp < 0;
-		if (spec.column != SortColumn::Name)
-			return CompareNaturalCI(a.name, b.name) < 0;
-		return false;
-	});
+	std::stable_sort(
+		entries.begin(),
+		entries.end(),
+		[&](const FileEntry &a, const FileEntry &b)
+		{
+			if (a.isDirectory != b.isDirectory) return a.isDirectory;
+			int cmp = CompareColumnValue(a, b, spec.column);
+			if (!spec.ascending) cmp = -cmp;
+			if (cmp != 0) return cmp < 0;
+			if (spec.column != SortColumn::Name)
+				return CompareNaturalCI(a.name, b.name) < 0;
+			return false;
+		});
 }
 
 // Human byte sizes, 1024-based. Locked formatting rules (test-pinned):
@@ -138,9 +144,9 @@ export inline void SortFileEntries(std::vector<FileEntry>& entries, const SortSp
 //   GB and above       → two decimals ("1.25 GB")
 export inline std::wstring FormatFileSize(uint64_t bytes)
 {
-	static constexpr const wchar_t* kUnits[] = {L"B", L"KB", L"MB", L"GB", L"TB", L"PB"};
-	double value = static_cast<double>(bytes);
-	size_t unit = 0;
+	static constexpr const wchar_t *kUnits[] = {L"B", L"KB", L"MB", L"GB", L"TB", L"PB"};
+	double                          value    = static_cast<double>(bytes);
+	size_t                          unit     = 0;
 	while (value >= 1024.0 && unit + 1 < std::size(kUnits))
 	{
 		value /= 1024.0;
@@ -164,21 +170,39 @@ export inline std::wstring FormatFileSize(uint64_t bytes)
 //   same year     → "Nov 28 14:20"  (abbreviated English month, 24h)
 //   other year    → "YYYY-MM-DD"
 // Both arguments are LOCAL times; conversion happens once at the call site.
-export inline std::wstring FormatModifiedTime(const SYSTEMTIME& stampLocal, const SYSTEMTIME& nowLocal)
+export inline std::wstring FormatModifiedTime(
+	const SYSTEMTIME &stampLocal,
+	const SYSTEMTIME &nowLocal)
 {
-	static constexpr const wchar_t* kMonths[] = {
-		L"Jan", L"Feb", L"Mar", L"Apr", L"May", L"Jun",
-		L"Jul", L"Aug", L"Sep", L"Oct", L"Nov", L"Dec"};
+	static constexpr const wchar_t *kMonths[] = {
+		L"Jan",
+		L"Feb",
+		L"Mar",
+		L"Apr",
+		L"May",
+		L"Jun",
+		L"Jul",
+		L"Aug",
+		L"Sep",
+		L"Oct",
+		L"Nov",
+		L"Dec"
+	};
 
 	// Day serial good enough for equality and ±1 comparisons (proleptic
 	// Gregorian, March-based month ordering — the constant offset cancels).
-	auto dayNumber = [](const SYSTEMTIME& t) -> int {
+	auto dayNumber = [](const SYSTEMTIME &t) -> int
+	{
 		int y = t.wYear, m = t.wMonth, d = t.wDay;
-		if (m <= 2) { --y; m += 12; }
+		if (m <= 2)
+		{
+			--y;
+			m += 12;
+		}
 		return 365 * y + y / 4 - y / 100 + y / 400 + (153 * (m - 3) + 2) / 5 + d;
 	};
 
-	wchar_t buf[64]{};
+	wchar_t   buf[64]{};
 	const int stampDay = dayNumber(stampLocal);
 	const int nowDay   = dayNumber(nowLocal);
 	if (stampDay == nowDay)
@@ -191,13 +215,26 @@ export inline std::wstring FormatModifiedTime(const SYSTEMTIME& stampLocal, cons
 	}
 	else if (stampLocal.wYear == nowLocal.wYear)
 	{
-		const unsigned month = (std::clamp)(static_cast<unsigned>(stampLocal.wMonth), 1u, 12u);
-		swprintf_s(buf, L"%ls %u %02u:%02u", kMonths[month - 1], stampLocal.wDay,
-			stampLocal.wHour, stampLocal.wMinute);
+		const unsigned month = (std::clamp)(
+			static_cast<unsigned>(stampLocal.wMonth),
+			1u,
+			12u);
+		swprintf_s(
+			buf,
+			L"%ls %u %02u:%02u",
+			kMonths[month - 1],
+			stampLocal.wDay,
+			stampLocal.wHour,
+			stampLocal.wMinute);
 	}
 	else
 	{
-		swprintf_s(buf, L"%04u-%02u-%02u", stampLocal.wYear, stampLocal.wMonth, stampLocal.wDay);
+		swprintf_s(
+			buf,
+			L"%04u-%02u-%02u",
+			stampLocal.wYear,
+			stampLocal.wMonth,
+			stampLocal.wDay);
 	}
 	return buf;
 }
@@ -206,8 +243,8 @@ export inline std::wstring FormatModifiedTime(const SYSTEMTIME& stampLocal, cons
 
 export struct BreadcrumbSegment
 {
-	std::wstring label;     // display text ("D:", "src", "share")
-	std::wstring fullPath;  // cumulative path this segment navigates to
+	std::wstring label;    // display text ("D:", "src", "share")
+	std::wstring fullPath; // cumulative path this segment navigates to
 	bool         isRoot{false};
 };
 
@@ -215,7 +252,7 @@ inline std::wstring TrimTrailingSeparators(std::wstring_view path)
 {
 	std::wstring p(path);
 	while (p.size() > 1 && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
-	for (auto& ch : p)
+	for (auto &ch: p)
 		if (ch == L'/') ch = L'\\';
 	return p;
 }
@@ -228,7 +265,7 @@ inline std::wstring TrimTrailingSeparators(std::wstring_view path)
 export inline std::vector<BreadcrumbSegment> SplitPathBreadcrumbs(std::wstring_view path)
 {
 	std::vector<BreadcrumbSegment> out;
-	const std::wstring p = TrimTrailingSeparators(path);
+	const std::wstring             p = TrimTrailingSeparators(path);
 	if (p.empty()) return out;
 
 	if (p.size() >= 2 && p[0] == L'\\' && p[1] == L'\\')
@@ -240,11 +277,16 @@ export inline std::vector<BreadcrumbSegment> SplitPathBreadcrumbs(std::wstring_v
 			out.push_back({p, p, true});
 			return out;
 		}
-		const size_t shareEnd = p.find(L'\\', serverEnd + 1);
-		const std::wstring root = shareEnd == std::wstring::npos ? p : p.substr(0, shareEnd);
+		const size_t       shareEnd = p.find(L'\\', serverEnd + 1);
+		const std::wstring root     = shareEnd == std::wstring::npos
+			                              ? p
+			                              : p.substr(0, shareEnd);
 		const std::wstring server = p.substr(2, serverEnd - 2);
-		const std::wstring share = shareEnd == std::wstring::npos
-			? p.substr(serverEnd + 1) : p.substr(serverEnd + 1, shareEnd - serverEnd - 1);
+		const std::wstring share  = shareEnd == std::wstring::npos
+			                            ? p.substr(serverEnd + 1)
+			                            : p.substr(
+				                            serverEnd + 1,
+				                            shareEnd - serverEnd - 1);
 		const std::wstring label = share.empty() ? server : share;
 		out.push_back({label, root, true});
 		if (shareEnd != std::wstring::npos)
@@ -252,9 +294,9 @@ export inline std::vector<BreadcrumbSegment> SplitPathBreadcrumbs(std::wstring_v
 			size_t pos = shareEnd + 1;
 			while (pos < p.size())
 			{
-				const size_t next = p.find(L'\\', pos);
-				const size_t segEnd = next == std::wstring::npos ? p.size() : next;
-				const std::wstring part = p.substr(pos, segEnd - pos);
+				const size_t       next   = p.find(L'\\', pos);
+				const size_t       segEnd = next == std::wstring::npos ? p.size() : next;
+				const std::wstring part   = p.substr(pos, segEnd - pos);
 				if (!part.empty())
 					out.push_back({part, p.substr(0, segEnd), false});
 				if (next == std::wstring::npos) break;
@@ -268,13 +310,18 @@ export inline std::vector<BreadcrumbSegment> SplitPathBreadcrumbs(std::wstring_v
 	if (p.size() >= 2 && std::iswalpha(p[0]) && p[1] == L':')
 	{
 		const bool hasRootSlash = p.size() > 2 && p[2] == L'\\';
-		out.push_back({p.substr(0, 2), hasRootSlash ? p.substr(0, 3) : p.substr(0, 2) + L"\\", true});
+		out.push_back(
+			{
+				p.substr(0, 2),
+				hasRootSlash ? p.substr(0, 3) : p.substr(0, 2) + L"\\",
+				true
+			});
 		size_t pos = hasRootSlash ? 3 : 2;
 		while (pos < p.size())
 		{
-			const size_t next = p.find(L'\\', pos);
-			const size_t segEnd = next == std::wstring::npos ? p.size() : next;
-			const std::wstring part = p.substr(pos, segEnd - pos);
+			const size_t       next   = p.find(L'\\', pos);
+			const size_t       segEnd = next == std::wstring::npos ? p.size() : next;
+			const std::wstring part   = p.substr(pos, segEnd - pos);
 			if (!part.empty())
 				out.push_back({part, p.substr(0, segEnd), false});
 			if (next == std::wstring::npos) break;
@@ -294,7 +341,7 @@ export inline std::vector<BreadcrumbSegment> SplitPathBreadcrumbs(std::wstring_v
 export inline std::wstring ParentDirectoryPath(std::wstring_view path)
 {
 	const std::wstring p = TrimTrailingSeparators(path);
-	if (p.size() <= 2) return {};  // "D:" or shorter
+	if (p.size() <= 2) return {}; // "D:" or shorter
 	if (p.size() >= 2 && p[0] == L'\\' && p[1] == L'\\')
 	{
 		// UNC share root (\\server\share) has no navigable parent.
@@ -311,21 +358,28 @@ export inline std::wstring ParentDirectoryPath(std::wstring_view path)
 
 // Whitespace-tokenised filter match: every token must be a case-insensitive
 // substring of `name` (multi-keyword AND). An empty query always matches.
-export inline bool MatchesFilterTokensCI(std::wstring_view name, std::wstring_view filterQuery)
+export inline bool MatchesFilterTokensCI(
+	std::wstring_view name,
+	std::wstring_view filterQuery)
 {
-	auto containsCI = [](std::wstring_view haystack, std::wstring_view needle) {
+	auto containsCI = [](std::wstring_view haystack, std::wstring_view needle)
+	{
 		if (needle.size() > haystack.size()) return false;
 		for (size_t i = 0; i + needle.size() <= haystack.size(); ++i)
 		{
 			bool match = true;
 			for (size_t j = 0; j < needle.size(); ++j)
-				if (std::towlower(haystack[i + j]) != std::towlower(needle[j])) { match = false; break; }
+				if (std::towlower(haystack[i + j]) != std::towlower(needle[j]))
+				{
+					match = false;
+					break;
+				}
 			if (match) return true;
 		}
 		return false;
 	};
-	size_t pos = 0;
-	bool sawToken = false;
+	size_t pos      = 0;
+	bool   sawToken = false;
 	while (pos < filterQuery.size())
 	{
 		while (pos < filterQuery.size() && std::iswspace(filterQuery[pos])) ++pos;
@@ -336,7 +390,7 @@ export inline bool MatchesFilterTokensCI(std::wstring_view name, std::wstring_vi
 		if (!containsCI(name, filterQuery.substr(pos, end - pos))) return false;
 		pos = end;
 	}
-	(void)sawToken;  // no tokens at all = empty query = universal match
+	(void) sawToken; // no tokens at all = empty query = universal match
 	return true;
 }
 
@@ -344,7 +398,9 @@ export inline bool MatchesFilterTokensCI(std::wstring_view name, std::wstring_vi
 // (case-insensitive prefix comparison, trailing separators stripped first).
 // A direct child of the root yields an empty string; deeper nesting yields
 // e.g. L"src\\files". Empty when the item does not live under the root.
-export inline std::wstring RelativeSubpathDisplay(std::wstring_view rootDir, std::wstring_view itemFullPath)
+export inline std::wstring RelativeSubpathDisplay(
+	std::wstring_view rootDir,
+	std::wstring_view itemFullPath)
 {
 	std::wstring root = TrimTrailingSeparators(rootDir);
 	std::wstring full = TrimTrailingSeparators(itemFullPath);
@@ -354,20 +410,22 @@ export inline std::wstring RelativeSubpathDisplay(std::wstring_view rootDir, std
 	if (sep == std::wstring_view::npos) return {};
 	std::wstring parent = full.substr(0, sep);
 
-	auto equalsCI = [](std::wstring_view a, std::wstring_view b) {
+	auto equalsCI = [](std::wstring_view a, std::wstring_view b)
+	{
 		if (a.size() != b.size()) return false;
 		for (size_t i = 0; i < a.size(); ++i)
 			if (std::towlower(a[i]) != std::towlower(b[i])) return false;
 		return true;
 	};
-	auto startsWithCI = [](std::wstring_view text, std::wstring_view prefix) {
+	auto startsWithCI = [](std::wstring_view text, std::wstring_view prefix)
+	{
 		if (prefix.size() > text.size()) return false;
 		for (size_t i = 0; i < prefix.size(); ++i)
 			if (std::towlower(text[i]) != std::towlower(prefix[i])) return false;
 		return true;
 	};
 
-	if (equalsCI(parent, root)) return {};  // direct child: nothing to annotate
+	if (equalsCI(parent, root)) return {}; // direct child: nothing to annotate
 	if (!startsWithCI(parent, root)) return {};
 	if (parent.size() <= root.size() || parent[root.size()] != L'\\') return {};
 	return parent.substr(root.size() + 1);
@@ -389,27 +447,27 @@ export inline std::wstring TabTitleForPath(std::wstring_view path)
 
 export struct TabState
 {
-	int          id{0};
-	uint64_t     generation{0};
+	int                       id{0};
+	uint64_t                  generation{0};
 	std::vector<std::wstring> history;
-	size_t       historyCursor{0};
-	std::wstring currentPath;
-	std::vector<FileEntry> entries;      // raw listing, unfiltered
-	std::vector<FileEntry> view;         // hidden-filtered + sorted projection
-	SortSpec     sort{};
-	ViewMode     viewMode{ViewMode::List};
-	float        scrollDip{0.f};
-	float        scrollTarget{0.f};
-	float        scrollVel{0.f};
-	int          selectedIndex{-1};
+	size_t                    historyCursor{0};
+	std::wstring              currentPath;
+	std::vector<FileEntry>    entries; // raw listing, unfiltered
+	std::vector<FileEntry>    view;    // hidden-filtered + sorted projection
+	SortSpec                  sort{};
+	ViewMode                  viewMode{ViewMode::List};
+	float                     scrollDip{0.f};
+	float                     scrollTarget{0.f};
+	float                     scrollVel{0.f};
+	int                       selectedIndex{-1};
 	// M2 multi-selection: parallel to `view` — entry i is selected when the
 	// mask bit is set. The mask migrates across view rebuilds by fullPath so
 	// a re-sort or a reload never silently drops the user's selection; an
 	// empty mask means "legacy single-selection" (selectedIndex alone).
-	std::vector<bool> selectedMask;
-	int          selectionAnchor{-1};  // fixed end of a shift-range selection
-	bool         loading{false};
-	std::wstring errorText;
+	std::vector<bool>         selectedMask;
+	int                       selectionAnchor{-1}; // fixed end of a shift-range selection
+	bool                      loading{false};
+	std::wstring              errorText;
 
 	// M3: per-tab type-to-filter & scoped recursive search.
 	std::wstring           filterText;
@@ -421,8 +479,8 @@ export struct TabState
 	bool                   filterEditing{false};
 	bool                   searchActive{false};
 	std::wstring           searchQuery;
-	std::wstring           searchRoot;     // currentPath snapshot when search began
-	uint64_t               searchGen{0};   // generation paired with DirectorySearchWorker
+	std::wstring           searchRoot;   // currentPath snapshot when search began
+	uint64_t               searchGen{0}; // generation paired with DirectorySearchWorker
 	bool                   searching{false};
 	std::vector<FileEntry> searchResults;
 };
@@ -472,14 +530,15 @@ export struct TabManager
 	{
 		if (tabs.empty()) return;
 		const int count = static_cast<int>(tabs.size());
-		activeIndex = (activeIndex + direction + count) % count;
+		activeIndex     = (activeIndex + direction + count) % count;
 	}
 
-	TabState* Active()
+	TabState *Active()
 	{
 		return tabs.empty() ? nullptr : &tabs[static_cast<size_t>(activeIndex)];
 	}
-	const TabState* Active() const
+
+	const TabState *Active() const
 	{
 		return tabs.empty() ? nullptr : &tabs[static_cast<size_t>(activeIndex)];
 	}
@@ -489,7 +548,7 @@ export struct TabManager
 	// (generation bump) instead of growing duplicate history.
 	void Navigate(std::wstring path)
 	{
-		TabState* tab = Active();
+		TabState *tab = Active();
 		if (!tab) return;
 		if (!tab->history.empty() && tab->history[tab->historyCursor] == path)
 		{
@@ -498,36 +557,40 @@ export struct TabManager
 			return;
 		}
 		if (tab->historyCursor + 1 < tab->history.size())
-			tab->history.erase(tab->history.begin() + static_cast<long long>(tab->historyCursor) + 1, tab->history.end());
+			tab->history.erase(
+				tab->history.begin() + static_cast<long long>(tab->historyCursor) + 1,
+				tab->history.end());
 		tab->history.push_back(path);
 		tab->historyCursor = tab->history.size() - 1;
-		tab->currentPath = std::move(path);
+		tab->currentPath   = std::move(path);
 		++tab->generation;
 	}
 
 	bool CanGoBack() const
 	{
-		const TabState* tab = Active();
+		const TabState *tab = Active();
 		return tab && !tab->history.empty() && tab->historyCursor > 0;
 	}
+
 	bool CanGoForward() const
 	{
-		const TabState* tab = Active();
+		const TabState *tab = Active();
 		return tab && tab->historyCursor + 1 < tab->history.size();
 	}
 
 	bool GoBack()
 	{
-		TabState* tab = Active();
+		TabState *tab = Active();
 		if (!tab || !CanGoBack()) return false;
 		--tab->historyCursor;
 		tab->currentPath = tab->history[tab->historyCursor];
 		++tab->generation;
 		return true;
 	}
+
 	bool GoForward()
 	{
-		TabState* tab = Active();
+		TabState *tab = Active();
 		if (!tab || !CanGoForward()) return false;
 		++tab->historyCursor;
 		tab->currentPath = tab->history[tab->historyCursor];
@@ -535,8 +598,11 @@ export struct TabManager
 		return true;
 	}
 
-		// The compact 32 DIP strip appears only with 2+ tabs (design doc §3).
-	bool ShouldShowTabBar() const { return tabs.size() > 1; }
+	// The compact 32 DIP strip appears only with 2+ tabs (design doc §3).
+	bool ShouldShowTabBar() const
+	{
+		return tabs.size() > 1;
+	}
 };
 
 // --- dual-pane workspace (M3) ---------------------------------------------------
@@ -551,19 +617,34 @@ export struct PaneWorkspace
 	bool       splitEnabled{false};
 	int        activePane{0};
 	float      splitRatio{0.5f};
-	int        nextTabId{1};   // globally unique across panes
+	int        nextTabId{1}; // globally unique across panes
 
-	TabManager&       ActiveTabs()       { return panes[splitEnabled ? activePane : 0]; }
-	const TabManager& ActiveTabs() const { return panes[splitEnabled ? activePane : 0]; }
-	TabState*         ActiveTab()        { return ActiveTabs().Active(); }
-	const TabState*   ActiveTab() const  { return ActiveTabs().Active(); }
+	TabManager &ActiveTabs()
+	{
+		return panes[splitEnabled ? activePane : 0];
+	}
+
+	const TabManager &ActiveTabs() const
+	{
+		return panes[splitEnabled ? activePane : 0];
+	}
+
+	TabState *ActiveTab()
+	{
+		return ActiveTabs().Active();
+	}
+
+	const TabState *ActiveTab() const
+	{
+		return ActiveTabs().Active();
+	}
 
 	// Opens a tab in `pane`, re-writing its id from the GLOBAL sequence so
 	// no two tabs across the panes ever share an id. TabManager::nextId is
 	// not used under PaneWorkspace.
 	int NewTabIn(int pane, std::wstring path = {})
 	{
-		const int index = panes[pane].NewTab(std::move(path));
+		const int index            = panes[pane].NewTab(std::move(path));
 		panes[pane].tabs.back().id = nextTabId++;
 		return index;
 	}
@@ -582,20 +663,20 @@ export struct PaneWorkspace
 			if (panes[1].tabs.empty())
 			{
 				std::wstring clonePath;
-				if (TabState* cur = panes[0].Active())
+				if (TabState *cur = panes[0].Active())
 					clonePath = cur->currentPath;
 				NewTabIn(1, clonePath);
-				return true;   // fresh tab needs its initial load
+				return true; // fresh tab needs its initial load
 			}
 			return false;
 		}
 		const int keep = (std::clamp)(activePane, 0, 1);
 		if (keep == 1)
 			panes[0] = std::move(panes[1]);
-		panes[1] = TabManager{};
+		panes[1]        = TabManager{};
 		panes[1].nextId = nextTabId;
-		splitEnabled = false;
-		activePane   = 0;
+		splitEnabled    = false;
+		activePane      = 0;
 		return false;
 	}
 
@@ -603,6 +684,7 @@ export struct PaneWorkspace
 	{
 		if (splitEnabled && pane >= 0 && pane <= 1) activePane = pane;
 	}
+
 	void SwapFocus()
 	{
 		if (splitEnabled) activePane = 1 - activePane;
@@ -615,15 +697,15 @@ export struct PaneWorkspace
 	{
 		const bool empty = panes[pane].CloseTab(index);
 		if (!empty) return false;
-		if (!splitEnabled) return true;   // last tab of the only pane: close window
+		if (!splitEnabled) return true; // last tab of the only pane: close window
 
 		const int survivor = 1 - pane;
 		if (survivor == 1)
 			panes[0] = std::move(panes[1]);
-		panes[1] = TabManager{};
+		panes[1]        = TabManager{};
 		panes[1].nextId = nextTabId;
-		splitEnabled = false;
-		activePane   = 0;
+		splitEnabled    = false;
+		activePane      = 0;
 		return false;
 	}
 };
@@ -648,13 +730,15 @@ export struct BookmarkLine
 export inline std::vector<BookmarkLine> ParseBookmarksConfig(std::wstring_view text)
 {
 	std::vector<BookmarkLine> out;
-	size_t pos = 0;
+	size_t                    pos = 0;
 	// pos < size: a trailing newline terminates the last record instead of
 	// spawning a phantom empty line — serialize/parse stays a fixpoint.
 	while (pos < text.size())
 	{
-		const size_t eol = text.find(L'\n', pos);
-		std::wstring_view line = text.substr(pos, (eol == std::wstring_view::npos ? text.size() : eol) - pos);
+		const size_t      eol  = text.find(L'\n', pos);
+		std::wstring_view line = text.substr(
+			pos,
+			(eol == std::wstring_view::npos ? text.size() : eol) - pos);
 		if (!line.empty() && line.back() == L'\r') line.remove_suffix(1);
 
 		BookmarkLine entry{};
@@ -685,10 +769,11 @@ export inline std::vector<BookmarkLine> ParseBookmarksConfig(std::wstring_view t
 	return out;
 }
 
-export inline std::wstring SerializeBookmarksConfig(const std::vector<BookmarkLine>& lines)
+export inline std::wstring SerializeBookmarksConfig(
+	const std::vector<BookmarkLine> &lines)
 {
 	std::wstring out;
-	for (const auto& entry : lines)
+	for (const auto &entry: lines)
 	{
 		if (entry.isBookmark)
 		{
@@ -713,18 +798,23 @@ inline bool EqualsPathNoCaseCI(std::wstring_view a, std::wstring_view b)
 	return true;
 }
 
-export inline bool BookmarkContains(const std::vector<BookmarkLine>& lines, std::wstring_view path)
+export inline bool BookmarkContains(
+	const std::vector<BookmarkLine> &lines,
+	std::wstring_view                path)
 {
-	for (const auto& entry : lines)
+	for (const auto &entry: lines)
 		if (entry.isBookmark && EqualsPathNoCaseCI(entry.record.path, path)) return true;
 	return false;
 }
 
 // Appends (or refreshes the label of) a bookmark, de-duplicated against
 // existing paths case-insensitively. True when the set actually changed.
-export inline bool BookmarkAdd(std::vector<BookmarkLine>& lines, std::wstring label, std::wstring path)
+export inline bool BookmarkAdd(
+	std::vector<BookmarkLine> &lines,
+	std::wstring               label,
+	std::wstring               path)
 {
-	for (auto& entry : lines)
+	for (auto &entry: lines)
 	{
 		if (entry.isBookmark && EqualsPathNoCaseCI(entry.record.path, path))
 		{
@@ -741,7 +831,9 @@ export inline bool BookmarkAdd(std::vector<BookmarkLine>& lines, std::wstring la
 	return true;
 }
 
-export inline bool BookmarkRemove(std::vector<BookmarkLine>& lines, std::wstring_view path)
+export inline bool BookmarkRemove(
+	std::vector<BookmarkLine> &lines,
+	std::wstring_view          path)
 {
 	for (size_t i = 0; i < lines.size(); ++i)
 	{
@@ -758,21 +850,26 @@ export inline bool BookmarkRemove(std::vector<BookmarkLine>& lines, std::wstring
 
 export struct DriveInfo
 {
-	std::wstring rootPath;   // "C:\\"
-	std::wstring label;      // volume label (may be empty)
+	std::wstring rootPath; // "C:\\"
+	std::wstring label;    // volume label (may be empty)
 	uint64_t     totalBytes{0};
 	uint64_t     freeBytes{0};
 };
 
-export inline float DriveUsageRatio(const DriveInfo& drive)
+export inline float DriveUsageRatio(const DriveInfo &drive)
 {
 	if (drive.totalBytes == 0) return 0.f;
-	const double used = static_cast<double>(drive.totalBytes - (std::min)(drive.totalBytes, drive.freeBytes));
+	const double used = static_cast<double>(drive.totalBytes - (std::min)(
+		drive.totalBytes,
+		drive.freeBytes));
 	return static_cast<float>(used / static_cast<double>(drive.totalBytes));
 }
 
 // Amber capacity bar cutoff (design doc §3 warning colour).
-export inline bool IsDriveNearFull(float ratio) { return ratio >= 0.85f; }
+export inline bool IsDriveNearFull(float ratio)
+{
+	return ratio >= 0.85f;
+}
 
 // --- virtual scrolling -----------------------------------------------------------
 
@@ -783,21 +880,30 @@ export struct VisibleRowRange
 };
 
 // Visible rows plus one row of scroll buffer above and below, in row indices.
-export inline VisibleRowRange ComputeVisibleRowRange(float scrollDip, float viewportH, float rowH, size_t count)
+export inline VisibleRowRange ComputeVisibleRowRange(
+	float  scrollDip,
+	float  viewportH,
+	float  rowH,
+	size_t count)
 {
 	if (rowH <= 0.f || count == 0) return {};
-	const long long n = static_cast<long long>(count);
+	const long long n     = static_cast<long long>(count);
 	const long long first = static_cast<long long>(scrollDip / rowH) - 1;
 	// ceil(): a bottom edge exactly ON a row boundary does not touch the row
 	// below it, but a fractional cut does — ceil covers both, plus one row
 	// of scroll buffer as the exclusive end.
-	const long long last  = static_cast<long long>(std::ceil((scrollDip + viewportH) / rowH)) + 1;
+	const long long last  = static_cast<long long>(std::ceil(
+		(scrollDip + viewportH) / rowH)) + 1;
 	const long long begin = (std::clamp)(first, 0ll, n);
 	const long long end   = (std::clamp)(last, 0ll, n);
 	return {static_cast<size_t>(begin), static_cast<size_t>(end)};
 }
 
-export inline float ClampScrollOffset(float scrollDip, float viewportH, float rowH, size_t count)
+export inline float ClampScrollOffset(
+	float  scrollDip,
+	float  viewportH,
+	float  rowH,
+	size_t count)
 {
 	const float contentH  = rowH * static_cast<float>(count);
 	const float maxScroll = (std::max)(0.f, contentH - viewportH);
@@ -805,7 +911,11 @@ export inline float ClampScrollOffset(float scrollDip, float viewportH, float ro
 }
 
 // Minimal scroll adjustment that brings `rowIndex` fully into view.
-export inline float EnsureRowVisibleScroll(float scrollDip, size_t rowIndex, float viewportH, float rowH)
+export inline float EnsureRowVisibleScroll(
+	float  scrollDip,
+	size_t rowIndex,
+	float  viewportH,
+	float  rowH)
 {
 	const float top    = static_cast<float>(rowIndex) * rowH;
 	const float bottom = top + rowH;
@@ -816,7 +926,10 @@ export inline float EnsureRowVisibleScroll(float scrollDip, size_t rowIndex, flo
 
 // Generic scroll clamp against a precomputed content height — the grid
 // canvas knows its total height from GridMetrics, no row pitch involved.
-export inline float ClampScrollExtent(float scrollDip, float viewportH, float contentHeight)
+export inline float ClampScrollExtent(
+	float scrollDip,
+	float viewportH,
+	float contentHeight)
 {
 	const float maxScroll = (std::max)(0.f, contentHeight - viewportH);
 	return (std::clamp)(scrollDip, 0.f, maxScroll);
@@ -830,7 +943,12 @@ export inline float ClampScrollExtent(float scrollDip, float viewportH, float co
 // so the focus cell always tracks the spatial direction honestly; a PageUp
 // near the top lands on row 0 of the same column, not on a wrapped tail.
 // An invalid current index (-1) starts every key at the first item.
-export inline int ComputeGridNextFocusIndex(int current, int columns, int itemCount, int vkKey, int visibleGridRows)
+export inline int ComputeGridNextFocusIndex(
+	int current,
+	int columns,
+	int itemCount,
+	int vkKey,
+	int visibleGridRows)
 {
 	if (columns <= 0 || itemCount <= 0) return -1;
 	const int last = itemCount - 1;
@@ -838,15 +956,24 @@ export inline int ComputeGridNextFocusIndex(int current, int columns, int itemCo
 	const int pageStep = (std::max)(1, visibleGridRows) * columns;
 	switch (vkKey)
 	{
-		case VK_LEFT:  return (std::max)(0, current - 1);
-		case VK_RIGHT: return (std::min)(last, current + 1);
-		case VK_UP:    return (std::max)(0, current - columns);
-		case VK_DOWN:  return (std::min)(last, current + columns);
-		case VK_PRIOR: return (std::max)(0, current - pageStep);
-		case VK_NEXT:  return (std::min)(last, current + pageStep);
-		case VK_HOME:  return 0;
-		case VK_END:   return last;
-		default:       return current;
+		case VK_LEFT:
+			return (std::max)(0, current - 1);
+		case VK_RIGHT:
+			return (std::min)(last, current + 1);
+		case VK_UP:
+			return (std::max)(0, current - columns);
+		case VK_DOWN:
+			return (std::min)(last, current + columns);
+		case VK_PRIOR:
+			return (std::max)(0, current - pageStep);
+		case VK_NEXT:
+			return (std::min)(last, current + pageStep);
+		case VK_HOME:
+			return 0;
+		case VK_END:
+			return last;
+		default:
+			return current;
 	}
 }
 
@@ -861,16 +988,17 @@ export enum class DropOpKind { None, Copy, Move };
 // which DEFAULT effect a drag advertises.
 inline bool PathsShareVolumeRoot(std::wstring_view a, std::wstring_view b)
 {
-	const std::wstring na = TrimTrailingSeparators(a);
-	const std::wstring nb = TrimTrailingSeparators(b);
-	const bool aDrive = na.size() >= 2 && std::iswalpha(na[0]) && na[1] == L':';
-	const bool bDrive = nb.size() >= 2 && std::iswalpha(nb[0]) && nb[1] == L':';
+	const std::wstring na     = TrimTrailingSeparators(a);
+	const std::wstring nb     = TrimTrailingSeparators(b);
+	const bool         aDrive = na.size() >= 2 && std::iswalpha(na[0]) && na[1] == L':';
+	const bool         bDrive = nb.size() >= 2 && std::iswalpha(nb[0]) && nb[1] == L':';
 	if (aDrive && bDrive)
 		return std::towlower(na[0]) == std::towlower(nb[0]);
 	if (!aDrive && !bDrive && na.size() >= 2 && na[0] == L'\\' && na[1] == L'\\' &&
 		nb.size() >= 2 && nb[0] == L'\\' && nb[1] == L'\\')
 	{
-		auto uncRoot = [](const std::wstring& p) -> std::wstring {
+		auto uncRoot = [](const std::wstring &p) -> std::wstring
+		{
 			const size_t serverEnd = p.find(L'\\', 2);
 			if (serverEnd == std::wstring::npos) return p;
 			const size_t shareEnd = p.find(L'\\', serverEnd + 1);
@@ -890,16 +1018,23 @@ inline bool PathsShareVolumeRoot(std::wstring_view a, std::wstring_view b)
 // hasAllowedCopy/hasAllowedMove are the capability bits the drop source
 // advertised; a forced or default op the source never offered degrades to
 // the other allowed op, and None when neither is possible.
-export inline DropOpKind ComputeDefaultDropOp(std::wstring_view firstSourcePath, std::wstring_view targetDir,
-	bool ctrlHeld, bool shiftHeld, bool hasAllowedCopy, bool hasAllowedMove)
+export inline DropOpKind ComputeDefaultDropOp(
+	std::wstring_view firstSourcePath,
+	std::wstring_view targetDir,
+	bool              ctrlHeld,
+	bool              shiftHeld,
+	bool              hasAllowedCopy,
+	bool              hasAllowedMove)
 {
 	DropOpKind wanted{DropOpKind::None};
 	if (ctrlHeld && shiftHeld)
 		return DropOpKind::None;
-	if (ctrlHeld)       wanted = DropOpKind::Copy;
+	if (ctrlHeld) wanted = DropOpKind::Copy;
 	else if (shiftHeld) wanted = DropOpKind::Move;
-	else                wanted = PathsShareVolumeRoot(firstSourcePath, targetDir)
-		? DropOpKind::Move : DropOpKind::Copy;
+	else
+		wanted = PathsShareVolumeRoot(firstSourcePath, targetDir)
+			         ? DropOpKind::Move
+			         : DropOpKind::Copy;
 
 	if (wanted == DropOpKind::Copy && hasAllowedCopy) return DropOpKind::Copy;
 	if (wanted == DropOpKind::Move && hasAllowedMove) return DropOpKind::Move;
@@ -913,14 +1048,16 @@ export inline DropOpKind ComputeDefaultDropOp(std::wstring_view firstSourcePath,
 // Case-insensitive "candidate IS ancestor or lives inside it" test with a
 // boundary-strict prefix: "D:\src" must never swallow "D:\src2". Trailing
 // separators are normalized away on both sides first.
-export inline bool IsDescendantOrSamePathCI(std::wstring_view ancestor, std::wstring_view candidate)
+export inline bool IsDescendantOrSamePathCI(
+	std::wstring_view ancestor,
+	std::wstring_view candidate)
 {
 	const std::wstring a = TrimTrailingSeparators(ancestor);
 	const std::wstring c = TrimTrailingSeparators(candidate);
 	if (a.empty() || c.empty()) return false;
 	if (EqualsPathNoCaseCI(a, c)) return true;
 	return c.size() > a.size() && c[a.size()] == L'\\' &&
-		EqualsPathNoCaseCI(c.substr(0, a.size()), a);
+			EqualsPathNoCaseCI(c.substr(0, a.size()), a);
 }
 
 // Drop-destination validation, all pure string math:
@@ -930,12 +1067,14 @@ export inline bool IsDescendantOrSamePathCI(std::wstring_view ancestor, std::wst
 //   - dropping into the SAME parent directory is rejected as a no-op
 //     unless the caller explicitly allows same-parent copies (Ctrl-drag
 //     duplicate-in-place).
-export inline bool IsValidDropDestination(const std::vector<std::wstring>& sourcePaths,
-	std::wstring_view destDir, bool allowSameParentCopy = false)
+export inline bool IsValidDropDestination(
+	const std::vector<std::wstring> &sourcePaths,
+	std::wstring_view                destDir,
+	bool                             allowSameParentCopy = false)
 {
 	if (destDir.empty() || sourcePaths.empty()) return false;
 	const std::wstring dest = TrimTrailingSeparators(destDir);
-	for (const auto& srcRaw : sourcePaths)
+	for (const auto &srcRaw: sourcePaths)
 	{
 		const std::wstring src = TrimTrailingSeparators(srcRaw);
 		if (src.empty()) return false;
@@ -957,7 +1096,9 @@ export inline bool IsValidDropDestination(const std::vector<std::wstring>& sourc
 // Recomputes the mask from a set of fullPaths the caller wants kept selected,
 // matching rows case-insensitively by path. Rows whose path vanished from the
 // view simply drop out of the selection — a reload is never an error.
-export inline void MigrateSelectionByPaths(TabState& tab, const std::vector<std::wstring>& keepPaths)
+export inline void MigrateSelectionByPaths(
+	TabState &                       tab,
+	const std::vector<std::wstring> &keepPaths)
 {
 	tab.selectedMask.assign(tab.view.size(), false);
 	if (keepPaths.empty())
@@ -966,7 +1107,7 @@ export inline void MigrateSelectionByPaths(TabState& tab, const std::vector<std:
 		return;
 	}
 	for (size_t i = 0; i < tab.view.size(); ++i)
-		for (const auto& keep : keepPaths)
+		for (const auto &keep: keepPaths)
 			if (EqualsPathNoCaseCI(tab.view[i].fullPath, keep))
 			{
 				tab.selectedMask[i] = true;
@@ -975,7 +1116,7 @@ export inline void MigrateSelectionByPaths(TabState& tab, const std::vector<std:
 }
 
 // Current selection as a set of paths (used to survive a view rebuild).
-export inline std::vector<std::wstring> SelectedPaths(const TabState& tab)
+export inline std::vector<std::wstring> SelectedPaths(const TabState &tab)
 {
 	std::vector<std::wstring> out;
 	if (!tab.selectedMask.empty())
@@ -991,7 +1132,7 @@ export inline std::vector<std::wstring> SelectedPaths(const TabState& tab)
 }
 
 // Materializes the mask (legacy single-select state becomes bit-selected).
-inline void EnsureMaskMaterialized(TabState& tab)
+inline void EnsureMaskMaterialized(TabState &tab)
 {
 	if (!tab.selectedMask.empty()) return;
 	tab.selectedMask.assign(tab.view.size(), false);
@@ -1000,7 +1141,7 @@ inline void EnsureMaskMaterialized(TabState& tab)
 }
 
 // Plain click / plain arrow key: exactly one row selected, anchor resets.
-export inline void SelectSingleRow(TabState& tab, int row)
+export inline void SelectSingleRow(TabState &tab, int row)
 {
 	tab.selectedMask.assign(tab.view.size(), false);
 	if (row >= 0 && row < static_cast<int>(tab.view.size()))
@@ -1010,11 +1151,12 @@ export inline void SelectSingleRow(TabState& tab, int row)
 }
 
 // Ctrl+click: flip one bit without disturbing the rest of the selection.
-export inline void ToggleSelectRow(TabState& tab, int row)
+export inline void ToggleSelectRow(TabState &tab, int row)
 {
 	if (row < 0 || row >= static_cast<int>(tab.view.size())) return;
 	EnsureMaskMaterialized(tab);
-	tab.selectedMask[static_cast<size_t>(row)] = !tab.selectedMask[static_cast<size_t>(row)];
+	tab.selectedMask[static_cast<size_t>(row)] = !tab.selectedMask[static_cast<size_t>(
+		row)];
 	tab.selectedIndex   = row;
 	tab.selectionAnchor = row;
 }
@@ -1022,7 +1164,7 @@ export inline void ToggleSelectRow(TabState& tab, int row)
 // Shift+click / shift+arrow: the range anchor..row becomes the whole
 // selection, the anchor itself never moves. Degenerate anchors fall back
 // through the focus row and finally to single selection.
-export inline void SelectRangeTo(TabState& tab, int row)
+export inline void SelectRangeTo(TabState &tab, int row)
 {
 	if (row < 0 || row >= static_cast<int>(tab.view.size())) return;
 	int anchor = tab.selectionAnchor;
@@ -1039,10 +1181,10 @@ export inline void SelectRangeTo(TabState& tab, int row)
 	const size_t hi = static_cast<size_t>((std::max)(anchor, row));
 	for (size_t i = lo; i <= hi; ++i)
 		tab.selectedMask[i] = true;
-	tab.selectedIndex = row;  // focus follows, anchor stays put
+	tab.selectedIndex = row; // focus follows, anchor stays put
 }
 
-export inline void SelectAllRows(TabState& tab)
+export inline void SelectAllRows(TabState &tab)
 {
 	tab.selectedMask.assign(tab.view.size(), true);
 	if (!tab.view.empty())
@@ -1052,7 +1194,7 @@ export inline void SelectAllRows(TabState& tab)
 	}
 }
 
-export inline void ClearRowSelection(TabState& tab)
+export inline void ClearRowSelection(TabState &tab)
 {
 	tab.selectedMask.clear();
 	tab.selectedIndex   = -1;
@@ -1071,17 +1213,21 @@ export inline void ClearRowSelection(TabState& tab)
 // selectedIndex follows the LAST hit row (the spatial end of the sweep) and
 // selectionAnchor the FIRST — shift-clicking afterwards extends from where
 // the band started, matching list-mode muscle memory.
-export inline void ApplyMarqueeSelection(TabState& tab, const std::vector<bool>& hitMask,
-	const std::vector<bool>& baselineMask, bool ctrlHeld, bool shiftHeld)
+export inline void ApplyMarqueeSelection(
+	TabState &               tab,
+	const std::vector<bool> &hitMask,
+	const std::vector<bool> &baselineMask,
+	bool                     ctrlHeld,
+	bool                     shiftHeld)
 {
 	const size_t rows = (std::min)(hitMask.size(), tab.view.size());
 	EnsureMaskMaterialized(tab);
 	for (size_t i = 0; i < rows; ++i)
 	{
-		const bool base     = i < baselineMask.size() ? baselineMask[i] : false;
-		const bool hit      = hitMask[i];
-		bool         result = hit;
-		if (ctrlHeld)       result = base != hit;
+		const bool base   = i < baselineMask.size() ? baselineMask[i] : false;
+		const bool hit    = hitMask[i];
+		bool       result = hit;
+		if (ctrlHeld) result = base != hit;
 		else if (shiftHeld) result = base || hit;
 		tab.selectedMask[i] = result;
 	}
@@ -1099,33 +1245,36 @@ export inline void ApplyMarqueeSelection(TabState& tab, const std::vector<bool>&
 // True when `row` currently belongs to the selection (mask-aware, legacy
 // fallback included). Right-click uses this to preserve a multi-selection
 // when the menu opens inside it.
-export inline bool IsRowSelected(const TabState& tab, int row)
+export inline bool IsRowSelected(const TabState &tab, int row)
 {
 	if (row < 0 || row >= static_cast<int>(tab.view.size())) return false;
 	if (!tab.selectedMask.empty())
 		return static_cast<size_t>(row) < tab.selectedMask.size() &&
-			tab.selectedMask[static_cast<size_t>(row)];
+				tab.selectedMask[static_cast<size_t>(row)];
 	return tab.selectedIndex == row;
 }
 
 // Number of selected rows. Empty mask falls back to the legacy single-row
 // interpretation so pre-M2 call sites keep meaning exactly what they meant.
-export inline int SelectedRowCount(const TabState& tab)
+export inline int SelectedRowCount(const TabState &tab)
 {
 	if (!tab.selectedMask.empty())
 	{
-		int count = 0;
-		const size_t rows = (std::min)(tab.selectedMask.size(), tab.view.size());
+		int          count = 0;
+		const size_t rows  = (std::min)(tab.selectedMask.size(), tab.view.size());
 		for (size_t i = 0; i < rows; ++i)
 			if (tab.selectedMask[i]) ++count;
 		return count;
 	}
-	return (tab.selectedIndex >= 0 && tab.selectedIndex < static_cast<int>(tab.view.size())) ? 1 : 0;
+	return (tab.selectedIndex >= 0 && tab.selectedIndex < static_cast<int>(tab.view.
+		       size()))
+		       ? 1
+		       : 0;
 }
 
 // Combined byte size of the selected FILES; directories contribute nothing
 // (their recursive cost is unknown without a scan — the pill never lies).
-export inline uint64_t SelectedTotalBytes(const TabState& tab)
+export inline uint64_t SelectedTotalBytes(const TabState &tab)
 {
 	uint64_t total = 0;
 	if (!tab.selectedMask.empty())
@@ -1138,7 +1287,7 @@ export inline uint64_t SelectedTotalBytes(const TabState& tab)
 	}
 	if (tab.selectedIndex >= 0 && tab.selectedIndex < static_cast<int>(tab.view.size()))
 	{
-		const auto& entry = tab.view[static_cast<size_t>(tab.selectedIndex)];
+		const auto &entry = tab.view[static_cast<size_t>(tab.selectedIndex)];
 		if (!entry.isDirectory) total = entry.size;
 	}
 	return total;
@@ -1185,7 +1334,7 @@ export struct FilesMenuItem
 	bool         separator{false};
 	bool         checked{false};
 	bool         checkable{false};
-	bool         danger{false};   // destructive rows render in the warning red
+	bool         danger{false}; // destructive rows render in the warning red
 };
 
 // M2 menu contract (docs/underway-files-design.md anti-patterns still hold:
@@ -1193,18 +1342,24 @@ export struct FilesMenuItem
 // carries files). Rows right-clicked INSIDE a multi-selection collapse to the
 // bulk-action menu: the user already said what they mean by selecting.
 export inline std::vector<FilesMenuItem> BuildFilesContextMenuItems(
-	FilesMenuTarget target, bool isBookmarked, bool showHidden,
-	bool hasClipboardFiles = false, int selectedCount = 0,
-	bool inSearchResult = false)
+	FilesMenuTarget target,
+	bool            isBookmarked,
+	bool            showHidden,
+	bool            hasClipboardFiles = false,
+	int             selectedCount     = 0,
+	bool            inSearchResult    = false)
 {
 	std::vector<FilesMenuItem> items;
-	auto sep = [&] { items.push_back({0, {}, true}); };
+	auto                       sep = [&]
+	{
+		items.push_back({0, {}, true});
+	};
 	const bool multi = selectedCount >= 2 &&
-		(target == FilesMenuTarget::FolderRow || target == FilesMenuTarget::FileRow);
+			(target == FilesMenuTarget::FolderRow || target == FilesMenuTarget::FileRow);
 	// M3: a single-target menu opened on a recursive-search hit offers to
 	// leave the search view and land on the hit inside its real folder.
 	const bool reveal = inSearchResult && !multi &&
-		(target == FilesMenuTarget::FolderRow || target == FilesMenuTarget::FileRow);
+			(target == FilesMenuTarget::FolderRow || target == FilesMenuTarget::FileRow);
 	switch (target)
 	{
 		case FilesMenuTarget::FolderRow:
@@ -1216,7 +1371,8 @@ export inline std::vector<FilesMenuItem> BuildFilesContextMenuItems(
 				items.push_back({kFilesCopy, L"Copy"});
 				items.push_back({kFilesCopyPath, L"Copy Path"});
 				sep();
-				items.push_back({kFilesMoveTrash, L"Move to Trash", false, false, false, true});
+				items.push_back(
+					{kFilesMoveTrash, L"Move to Trash", false, false, false, true});
 				sep();
 				items.push_back({kFilesProperties, L"Properties"});
 				break;
@@ -1241,7 +1397,8 @@ export inline std::vector<FilesMenuItem> BuildFilesContextMenuItems(
 				else
 					items.push_back({kFilesPinSidebar, L"Pin to Sidebar"});
 				sep();
-				items.push_back({kFilesMoveTrash, L"Move to Trash", false, false, false, true});
+				items.push_back(
+					{kFilesMoveTrash, L"Move to Trash", false, false, false, true});
 				sep();
 				items.push_back({kFilesProperties, L"Properties"});
 			}
@@ -1258,7 +1415,8 @@ export inline std::vector<FilesMenuItem> BuildFilesContextMenuItems(
 				items.push_back({kFilesCopyPath, L"Copy Path"});
 				items.push_back({kFilesRename, L"Rename…"});
 				sep();
-				items.push_back({kFilesMoveTrash, L"Move to Trash", false, false, false, true});
+				items.push_back(
+					{kFilesMoveTrash, L"Move to Trash", false, false, false, true});
 				sep();
 				items.push_back({kFilesProperties, L"Properties"});
 			}
@@ -1272,7 +1430,8 @@ export inline std::vector<FilesMenuItem> BuildFilesContextMenuItems(
 			items.push_back({kFilesCopyPath, L"Copy Path"});
 			items.push_back({kFilesRefresh, L"Refresh"});
 			sep();
-			items.push_back({kFilesToggleHidden, L"Show Hidden Files", false, showHidden, true});
+			items.push_back(
+				{kFilesToggleHidden, L"Show Hidden Files", false, showHidden, true});
 			sep();
 			items.push_back({kFilesProperties, L"Properties"});
 			break;

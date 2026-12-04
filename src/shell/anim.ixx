@@ -47,7 +47,8 @@ export struct FrameClock
 			primed = true;
 			return 0.f;
 		}
-		float dt = static_cast<float>(now.QuadPart - last) / static_cast<float>(frequency);
+		float dt = static_cast<float>(now.QuadPart - last) / static_cast<float>(
+			frequency);
 		last = now.QuadPart;
 		return (std::clamp)(dt, 0.f, 0.05f);
 	}
@@ -79,7 +80,10 @@ export struct Easing
 	{
 		Easing e;
 		e.kind = Kind::Bezier;
-		e.x1 = ax1; e.y1 = ay1; e.x2 = ax2; e.y2 = ay2;
+		e.x1   = ax1;
+		e.y1   = ay1;
+		e.x2   = ax2;
+		e.y2   = ay2;
 		return e;
 	}
 
@@ -88,15 +92,19 @@ export struct Easing
 		t = (std::clamp)(t, 0.f, 1.f);
 		switch (kind)
 		{
-			case Kind::Linear:     return t;
-			case Kind::OutQuad:   return 1.f - (1.f - t) * (1.f - t);
+			case Kind::Linear:
+				return t;
+			case Kind::OutQuad:
+				return 1.f - (1.f - t) * (1.f - t);
 			case Kind::OutCubic:
 			{
 				const float u = 1.f - t;
 				return 1.f - u * u * u;
 			}
 			case Kind::InOutCubic:
-				return t < 0.5f ? 4.f * t * t * t : 1.f - std::pow(-2.f * t + 2.f, 3.f) / 2.f;
+				return t < 0.5f
+					       ? 4.f * t * t * t
+					       : 1.f - std::pow(-2.f * t + 2.f, 3.f) / 2.f;
 			case Kind::OutQuint:
 			{
 				const float u = 1.f - t;
@@ -108,7 +116,7 @@ export struct Easing
 			{
 				constexpr float c1 = 1.70158f;
 				constexpr float c3 = c1 + 1.f;
-				const float u = t - 1.f;
+				const float     u  = t - 1.f;
 				return 1.f + c3 * u * u * u + c1 * u * u;
 			}
 			case Kind::Bezier:
@@ -123,15 +131,18 @@ private:
 		if (x <= 0.f) return 0.f;
 		if (x >= 1.f) return 1.f;
 
-		auto sampleX = [&](float u) {
+		auto sampleX = [&](float u)
+		{
 			const float v = 1.f - u;
 			return 3.f * v * v * u * x1 + 3.f * v * u * u * x2 + u * u * u;
 		};
-		auto sampleY = [&](float u) {
+		auto sampleY = [&](float u)
+		{
 			const float v = 1.f - u;
 			return 3.f * v * v * u * y1 + 3.f * v * u * u * y2 + u * u * u;
 		};
-		auto sampleDX = [&](float u) {
+		auto sampleDX = [&](float u)
+		{
 			const float v = 1.f - u;
 			return 3.f * v * v * x1 + 6.f * v * u * (x2 - x1) + 3.f * u * u * (1.f - x2);
 		};
@@ -148,12 +159,13 @@ private:
 			u = (std::clamp)(u, 0.f, 1.f);
 		}
 		float lo = 0.f, hi = 1.f;
-		u = x;
+		u        = x;
 		for (int i = 0; i < 24; ++i)
 		{
 			const float sx = sampleX(u);
 			if (std::fabs(sx - x) < 1e-5f) break;
-			if (sx < x) lo = u; else hi = u;
+			if (sx < x) lo = u;
+			else hi        = u;
 			u = (lo + hi) * 0.5f;
 		}
 		return sampleY(u);
@@ -162,15 +174,15 @@ private:
 
 export namespace ease
 {
-	inline constexpr Easing Linear     = {Easing::Kind::Linear, 0.f, 0.f, 0.f, 0.f};
-	inline constexpr Easing OutQuad    = {Easing::Kind::OutQuad, 0.f, 0.f, 0.f, 0.f};
-	inline constexpr Easing OutCubic   = {Easing::Kind::OutCubic, 0.f, 0.f, 0.f, 0.f};
+	inline constexpr Easing Linear = {Easing::Kind::Linear, 0.f, 0.f, 0.f, 0.f};
+	inline constexpr Easing OutQuad = {Easing::Kind::OutQuad, 0.f, 0.f, 0.f, 0.f};
+	inline constexpr Easing OutCubic = {Easing::Kind::OutCubic, 0.f, 0.f, 0.f, 0.f};
 	inline constexpr Easing InOutCubic = {Easing::Kind::InOutCubic, 0.f, 0.f, 0.f, 0.f};
-	inline constexpr Easing OutQuint   = {Easing::Kind::OutQuint, 0.f, 0.f, 0.f, 0.f};
-	inline constexpr Easing OutExpo    = {Easing::Kind::OutExpo, 0.f, 0.f, 0.f, 0.f};
-	inline constexpr Easing OutBack    = {Easing::Kind::OutBack, 0.f, 0.f, 0.f, 0.f};
+	inline constexpr Easing OutQuint = {Easing::Kind::OutQuint, 0.f, 0.f, 0.f, 0.f};
+	inline constexpr Easing OutExpo = {Easing::Kind::OutExpo, 0.f, 0.f, 0.f, 0.f};
+	inline constexpr Easing OutBack = {Easing::Kind::OutBack, 0.f, 0.f, 0.f, 0.f};
 	// GNOME / Libadwaita standard curve: cubic-bezier(0.2, 0.0, 0.0, 1.0)
-	inline const     Easing GnomeStandard = Easing::CubicBezier(0.2f, 0.0f, 0.0f, 1.0f);
+	inline const Easing     GnomeStandard = Easing::CubicBezier(0.2f, 0.0f, 0.0f, 1.0f);
 }
 
 // ---------------------------------------------------------------------------
@@ -186,9 +198,20 @@ export struct SpringParams
 	float restPosEps{0.001f};
 	float restVelEps{0.001f};
 
-	static constexpr SpringParams Snappy() { return {260.f, 26.f, 1.f, 0.001f, 0.001f}; }
-	static constexpr SpringParams Smooth() { return {170.f, 24.f, 1.f, 0.001f, 0.001f}; }
-	static constexpr SpringParams Gentle() { return {120.f, 16.f, 1.f, 0.001f, 0.001f}; }
+	static constexpr SpringParams Snappy()
+	{
+		return {260.f, 26.f, 1.f, 0.001f, 0.001f};
+	}
+
+	static constexpr SpringParams Smooth()
+	{
+		return {170.f, 24.f, 1.f, 0.001f, 0.001f};
+	}
+
+	static constexpr SpringParams Gentle()
+	{
+		return {120.f, 16.f, 1.f, 0.001f, 0.001f};
+	}
 };
 
 // Kinetic scrolling preset, shared by the files main window and the
@@ -198,18 +221,23 @@ export struct SpringParams
 export inline constexpr SpringParams kScrollSpring{260.f, 30.f, 1.f, 0.5f, 2.f};
 
 // Advance a scalar spring one frame; substepped at 1/240 s maximum.
-export inline void SpringStep(float& value, float& velocity, float target, const SpringParams& p, float dt)
+export inline void SpringStep(
+	float &             value,
+	float &             velocity,
+	float               target,
+	const SpringParams &p,
+	float               dt)
 {
-	dt = (std::clamp)(dt, 0.f, 0.05f);
-	constexpr float kMaxStep = 1.f / 240.f;
-	float remaining = dt;
+	dt                        = (std::clamp)(dt, 0.f, 0.05f);
+	constexpr float kMaxStep  = 1.f / 240.f;
+	float           remaining = dt;
 	while (remaining > 0.f)
 	{
-		const float h = (std::min)(remaining, kMaxStep);
-		remaining -= h;
+		const float h     = (std::min)(remaining, kMaxStep);
+		remaining         -= h;
 		const float force = -p.stiffness * (value - target) - p.damping * velocity;
-		velocity += (force / p.mass) * h;
-		value    += velocity * h;
+		velocity          += (force / p.mass) * h;
+		value             += velocity * h;
 	}
 	if (std::fabs(value - target) < p.restPosEps && std::fabs(velocity) < p.restVelEps)
 	{
@@ -229,7 +257,7 @@ export struct AnimId
 	static constexpr uint64_t Hash(std::string_view label)
 	{
 		uint64_t h = 14695981039346656037ull;
-		for (char c : label)
+		for (char c: label)
 		{
 			h ^= static_cast<uint8_t>(c);
 			h *= 1099511628211ull;
@@ -240,15 +268,15 @@ export struct AnimId
 	static constexpr AnimId Make(std::string_view label, int index = 0)
 	{
 		uint64_t h = Hash(label);
-		h ^= static_cast<uint64_t>(index) + 0x9e3779b97f4a7c15ull;
-		h *= 1099511628211ull;
+		h          ^= static_cast<uint64_t>(index) + 0x9e3779b97f4a7c15ull;
+		h          *= 1099511628211ull;
 		return {h};
 	}
 
 	static constexpr uint64_t HashWide(std::wstring_view text)
 	{
 		uint64_t h = 14695981039346656037ull;
-		for (wchar_t c : text)
+		for (wchar_t c: text)
 		{
 			h ^= static_cast<uint16_t>(c);
 			h *= 1099511628211ull;
@@ -259,8 +287,8 @@ export struct AnimId
 	static constexpr AnimId MakeKey(std::string_view label, uint64_t key)
 	{
 		uint64_t h = Hash(label);
-		h ^= key + 0x9e3779b97f4a7c15ull;
-		h *= 1099511628211ull;
+		h          ^= key + 0x9e3779b97f4a7c15ull;
+		h          *= 1099511628211ull;
 		return {h};
 	}
 };
@@ -277,7 +305,7 @@ public:
 	{
 		++frameEpoch;
 		lastDt = (std::clamp)(dt, 0.f, 0.05f);
-		for (auto& [key, track] : tracks)
+		for (auto &[key, track]: tracks)
 			Advance(track, lastDt);
 	}
 
@@ -287,7 +315,7 @@ public:
 	{
 		for (auto it = tracks.begin(); it != tracks.end();)
 		{
-			const Track& t = it->second;
+			const Track &t = it->second;
 			if (t.atRest && frameEpoch >= t.lastTouched + 2)
 				it = tracks.erase(it);
 			else
@@ -298,20 +326,38 @@ public:
 	[[nodiscard]] bool HasActiveAnimations() const
 	{
 		if (!animationsEnabled) return false;
-		for (const auto& [key, track] : tracks)
+		for (const auto &[key, track]: tracks)
 			if (!track.atRest) return true;
 		return false;
 	}
 
-	void SetAnimationsEnabled(bool enabled) { animationsEnabled = enabled; }
-	[[nodiscard]] bool AnimationsEnabled() const { return animationsEnabled; }
+	void SetAnimationsEnabled(bool enabled)
+	{
+		animationsEnabled = enabled;
+	}
+
+	[[nodiscard]] bool AnimationsEnabled() const
+	{
+		return animationsEnabled;
+	}
 
 	// Force the initial value a track takes when it is next created.
 	// Seeds persist until consumed (erased on use), so calling Seed during
 	// message processing before the next render frame is safe.
-	void Seed(AnimId id, float v)   { if (!tracks.count(id.value)) seeds[id.value] = {v, 0.f, 0.f, 0.f, 1}; }
-	void Seed(AnimId id, const Color& c) { if (!tracks.count(id.value)) seeds[id.value] = {c.r, c.g, c.b, c.a, 4}; }
-	void Seed(AnimId id, const Rect& r)  { if (!tracks.count(id.value)) seeds[id.value] = {r.x, r.y, r.w, r.h, 4}; }
+	void Seed(AnimId id, float v)
+	{
+		if (!tracks.count(id.value)) seeds[id.value] = {v, 0.f, 0.f, 0.f, 1};
+	}
+
+	void Seed(AnimId id, const Color &c)
+	{
+		if (!tracks.count(id.value)) seeds[id.value] = {c.r, c.g, c.b, c.a, 4};
+	}
+
+	void Seed(AnimId id, const Rect &r)
+	{
+		if (!tracks.count(id.value)) seeds[id.value] = {r.x, r.y, r.w, r.h, 4};
+	}
 
 	// Force a spring track to its target with zero velocity. If the track does
 	// not exist yet, the value is seeded so first access materializes at target.
@@ -319,11 +365,11 @@ public:
 	{
 		if (auto it = tracks.find(id.value); it != tracks.end())
 		{
-			Track& t = it->second;
-			t.current[0] = target;
-			t.target[0]  = target;
+			Track &t      = it->second;
+			t.current[0]  = target;
+			t.target[0]   = target;
 			t.velocity[0] = 0.f;
-			t.atRest = true;
+			t.atRest      = true;
 			return;
 		}
 		Seed(id, target);
@@ -336,7 +382,7 @@ public:
 	{
 		if (auto it = tracks.find(id.value); it != tracks.end())
 		{
-			Track& t = it->second;
+			Track &t     = it->second;
 			t.current[0] = startValue;
 			t.start[0]   = startValue;
 			t.elapsed    = 0.f;
@@ -350,11 +396,11 @@ public:
 	// Quick Look uses this when a fresh open must morph from a NEW anchor row
 	// even though the previous close-fade track still exists (Seed is a no-op
 	// for live tracks).
-	void RestartTween(AnimId id, const Rect& startRect)
+	void RestartTween(AnimId id, const Rect &startRect)
 	{
 		if (auto it = tracks.find(id.value); it != tracks.end())
 		{
-			Track& t = it->second;
+			Track &     t    = it->second;
 			const float v[4] = {startRect.x, startRect.y, startRect.w, startRect.h};
 			for (int i = 0; i < 4; ++i)
 			{
@@ -370,40 +416,40 @@ public:
 
 	// --- tweens --------------------------------------------------------------
 
-	float TweenFloat(AnimId id, float target, float duration, const Easing& curve)
+	float TweenFloat(AnimId id, float target, float duration, const Easing &curve)
 	{
-		Track& t = Access(id, Channels::Scalar, Kind::Tween, &target, 1);
+		Track &t = Access(id, Channels::Scalar, Kind::Tween, &target, 1);
 		return TweenDrive(t, target, duration, curve);
 	}
 
-	Color TweenColor(AnimId id, Color target, float duration, const Easing& curve)
+	Color TweenColor(AnimId id, Color target, float duration, const Easing &curve)
 	{
-		Track& t = Access(id, Channels::Color, Kind::Tween, &target.r, 4);
-		float tv[4] = {target.r, target.g, target.b, target.a};
+		Track &t     = Access(id, Channels::Color, Kind::Tween, &target.r, 4);
+		float  tv[4] = {target.r, target.g, target.b, target.a};
 		TweenDrive4(t, tv, duration, curve);
 		return Color{t.current[0], t.current[1], t.current[2], t.current[3]};
 	}
 
-	Rect TweenRect(AnimId id, Rect target, float duration, const Easing& curve)
+	Rect TweenRect(AnimId id, Rect target, float duration, const Easing &curve)
 	{
-		Track& t = Access(id, Channels::Rect, Kind::Tween, &target.x, 4);
-		float tv[4] = {target.x, target.y, target.w, target.h};
+		Track &t     = Access(id, Channels::Rect, Kind::Tween, &target.x, 4);
+		float  tv[4] = {target.x, target.y, target.w, target.h};
 		TweenDrive4(t, tv, duration, curve);
 		return Rect{t.current[0], t.current[1], t.current[2], t.current[3]};
 	}
 
 	// --- springs -------------------------------------------------------------
 
-	float SpringFloat(AnimId id, float target, const SpringParams& params)
+	float SpringFloat(AnimId id, float target, const SpringParams &params)
 	{
-		Track& t = Access(id, Channels::Scalar, Kind::Spring, &target, 1);
+		Track &t = Access(id, Channels::Scalar, Kind::Spring, &target, 1);
 		t.spring = params;
 		if (!animationsEnabled)
 		{
-			t.current[0] = target;
+			t.current[0]  = target;
 			t.velocity[0] = 0.f;
-			t.target[0] = target;
-			t.atRest = true;
+			t.target[0]   = target;
+			t.atRest      = true;
 			return target;
 		}
 		if (t.target[0] != target)
@@ -412,14 +458,19 @@ public:
 		return t.current[0];
 	}
 
-	Rect SpringRect(AnimId id, Rect target, const SpringParams& params)
+	Rect SpringRect(AnimId id, Rect target, const SpringParams &params)
 	{
-		Track& t = Access(id, Channels::Rect, Kind::Spring, &target.x, 4);
-		t.spring = params;
+		Track &t    = Access(id, Channels::Rect, Kind::Spring, &target.x, 4);
+		t.spring    = params;
 		float tv[4] = {target.x, target.y, target.w, target.h};
 		if (!animationsEnabled)
 		{
-			for (int i = 0; i < 4; ++i) { t.current[i] = tv[i]; t.velocity[i] = 0.f; t.target[i] = tv[i]; }
+			for (int i = 0; i < 4; ++i)
+			{
+				t.current[i]  = tv[i];
+				t.velocity[i] = 0.f;
+				t.target[i]   = tv[i];
+			}
 			t.atRest = true;
 			return target;
 		}
@@ -433,44 +484,53 @@ public:
 		return Rect{t.current[0], t.current[1], t.current[2], t.current[3]};
 	}
 
-	[[nodiscard]] size_t TrackCount() const { return tracks.size(); }
+	[[nodiscard]] size_t TrackCount() const
+	{
+		return tracks.size();
+	}
 
 private:
 	enum class Kind : uint8_t { Tween, Spring };
+
 	enum class Channels : uint8_t { Scalar = 1, Rect = 4, Color = 4 };
 
 	struct SeedValue
 	{
-		float    v[4]{};
-		uint8_t  count{0};
+		float   v[4]{};
+		uint8_t count{0};
 	};
 
 	struct Track
 	{
-		Kind      kind{Kind::Tween};
-		uint8_t   channels{1};
-		bool      isColor{false};
-		bool      atRest{true};
-		float     current[4]{};
-		float     target[4]{};
-		float     velocity[4]{};
+		Kind         kind{Kind::Tween};
+		uint8_t      channels{1};
+		bool         isColor{false};
+		bool         atRest{true};
+		float        current[4]{};
+		float        target[4]{};
+		float        velocity[4]{};
 		// tween state
-		float     start[4]{};
-		float     elapsed{0.f};
-		float     duration{0.15f};
-		Easing    curve{};
+		float        start[4]{};
+		float        elapsed{0.f};
+		float        duration{0.15f};
+		Easing       curve{};
 		// spring state
 		SpringParams spring{};
-		uint64_t  lastTouched{0};
+		uint64_t     lastTouched{0};
 	};
 
 	std::unordered_map<uint64_t, Track>     tracks;
 	std::unordered_map<uint64_t, SeedValue> seeds;
-	uint64_t frameEpoch{0};
-	float    lastDt{0.f};
-	bool     animationsEnabled{true};
+	uint64_t                                frameEpoch{0};
+	float                                   lastDt{0.f};
+	bool                                    animationsEnabled{true};
 
-	Track& Access(AnimId id, Channels channels, Kind kind, const float* initial, int count)
+	Track &Access(
+		AnimId       id,
+		Channels     channels,
+		Kind         kind,
+		const float *initial,
+		int          count)
 	{
 		auto it = tracks.find(id.value);
 		if (it == tracks.end())
@@ -500,7 +560,7 @@ private:
 				seeds.erase(seedIt);
 			}
 			t.lastTouched = frameEpoch;
-			it = tracks.emplace(id.value, t).first;
+			it            = tracks.emplace(id.value, t).first;
 		}
 		it->second.lastTouched = frameEpoch;
 		return it->second;
@@ -508,7 +568,7 @@ private:
 
 	// Advance every track by dt. Called once per frame inside BeginFrame so
 	// multiple same-frame queries observe one consistent value.
-	void Advance(Track& t, float dt)
+	void Advance(Track &t, float dt)
 	{
 		if (t.atRest) return;
 		if (!animationsEnabled)
@@ -520,9 +580,11 @@ private:
 
 		if (t.kind == Kind::Tween)
 		{
-			t.elapsed += dt;
-			const float raw = t.duration > 0.f ? (std::min)(t.elapsed / t.duration, 1.f) : 1.f;
-			const float k   = t.curve.Evaluate(raw);
+			t.elapsed       += dt;
+			const float raw = t.duration > 0.f
+				                  ? (std::min)(t.elapsed / t.duration, 1.f)
+				                  : 1.f;
+			const float k = t.curve.Evaluate(raw);
 			for (int i = 0; i < t.channels; ++i)
 			{
 				if (t.isColor && i < 3)
@@ -550,19 +612,25 @@ private:
 
 	static float LerpLinearChannel(float a, float b, float t)
 	{
-		auto linearize   = [](float v) { return std::pow((std::max)(v, 0.f), 2.2f); };
-		auto delinearize = [](float v) { return std::pow((std::max)(v, 0.f), 1.f / 2.2f); };
+		auto linearize = [](float v)
+		{
+			return std::pow((std::max)(v, 0.f), 2.2f);
+		};
+		auto delinearize = [](float v)
+		{
+			return std::pow((std::max)(v, 0.f), 1.f / 2.2f);
+		};
 		return delinearize(linearize(a) + (linearize(b) - linearize(a)) * t);
 	}
 
 	// Drive a scalar tween: handles retargeting, snaps when motion is disabled.
-	float TweenDrive(Track& t, float tv, float duration, const Easing& curve)
+	float TweenDrive(Track &t, float tv, float duration, const Easing &curve)
 	{
 		if (!animationsEnabled)
 		{
 			t.current[0] = tv;
-			t.target[0] = tv;
-			t.atRest = true;
+			t.target[0]  = tv;
+			t.atRest     = true;
 			return tv;
 		}
 		if (t.target[0] != tv)
@@ -580,11 +648,15 @@ private:
 		return t.current[0];
 	}
 
-	void TweenDrive4(Track& t, const float* tv, float duration, const Easing& curve)
+	void TweenDrive4(Track &t, const float *tv, float duration, const Easing &curve)
 	{
 		if (!animationsEnabled)
 		{
-			for (int i = 0; i < 4; ++i) { t.current[i] = tv[i]; t.target[i] = tv[i]; }
+			for (int i = 0; i < 4; ++i)
+			{
+				t.current[i] = tv[i];
+				t.target[i]  = tv[i];
+			}
 			t.atRest = true;
 			return;
 		}
@@ -598,8 +670,8 @@ private:
 				t.start[i]  = t.current[i];
 				t.target[i] = tv[i];
 			}
-			t.elapsed  = 0.f;
-			t.atRest   = false;
+			t.elapsed = 0.f;
+			t.atRest  = false;
 		}
 		t.duration = duration;
 		t.curve    = curve;
@@ -620,8 +692,13 @@ export struct CrossfadeResult
 // Drive an index crossfade. Call every frame with the desired index; the
 // returned pair + eased progress is all the renderer needs. Retargeting mid-
 // fade picks the currently dominant side as the new source, avoiding pops.
-export inline CrossfadeResult DriveCrossfade(Animator& anim, AnimId id, int currentFrom, int desiredTo,
-	float duration = 0.32f, const Easing& curve = ease::InOutCubic)
+export inline CrossfadeResult DriveCrossfade(
+	Animator &    anim,
+	AnimId        id,
+	int           currentFrom,
+	int           desiredTo,
+	float         duration = 0.32f,
+	const Easing &curve    = ease::InOutCubic)
 {
 	// One query per frame: the tween either rests at 1 (fully `desiredTo`)
 	// or is mid-flight after a RestartTween(…, 0.f) on index change.

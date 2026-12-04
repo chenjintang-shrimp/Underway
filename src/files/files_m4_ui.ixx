@@ -29,11 +29,11 @@ import files.model;
 export struct GridTileStyle
 {
 	bool  selected{false};
-	bool  dropHover{false};   // this folder tile is the current drop destination
-	float hoverT{0.f};        // animated hover intensity [0,1]
-	float pressT{0.f};        // pressed-in intensity [0,1]
-	bool  cutDim{false};      // clipboard-cut half-alpha ghosting
-	bool  paneDim{false};     // inactive split pane mutes the accent
+	bool  dropHover{false}; // this folder tile is the current drop destination
+	float hoverT{0.f};      // animated hover intensity [0,1]
+	float pressT{0.f};      // pressed-in intensity [0,1]
+	bool  cutDim{false};    // clipboard-cut half-alpha ghosting
+	bool  paneDim{false};   // inactive split pane mutes the accent
 };
 
 namespace m4ui_detail
@@ -42,15 +42,21 @@ namespace m4ui_detail
 	// centered, character-level trimming ellipsis — DirectWrite applies the
 	// trimming to the last visible line when the layout height caps the box
 	// at two lines. Device-independent, so a static instance is safe.
-	inline IDWriteTextFormat* TileLabelFormat(D2DContext& d2d)
+	inline IDWriteTextFormat *TileLabelFormat(D2DContext &d2d)
 	{
 		static Microsoft::WRL::ComPtr<IDWriteTextFormat> format;
 		if (!format && d2d.dwFactory)
 		{
-			if (FAILED(d2d.dwFactory->CreateTextFormat(
-					L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-					DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-					12.f, L"", &format)))
+			if (FAILED(
+				d2d.dwFactory->CreateTextFormat(
+					L"Segoe UI",
+					nullptr,
+					DWRITE_FONT_WEIGHT_NORMAL,
+					DWRITE_FONT_STYLE_NORMAL,
+					DWRITE_FONT_STRETCH_NORMAL,
+					12.f,
+					L"",
+					&format)))
 				return nullptr;
 			format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
 			format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
@@ -58,7 +64,8 @@ namespace m4ui_detail
 			// The trimming sign is a plain IDWriteInlineObject produced by the
 			// base factory — there is no IDWriteTrimming interface at all.
 			Microsoft::WRL::ComPtr<IDWriteInlineObject> trimmingSign;
-			if (SUCCEEDED(d2d.dwFactory->CreateEllipsisTrimmingSign(format.Get(), &trimmingSign)))
+			if (SUCCEEDED(
+				d2d.dwFactory->CreateEllipsisTrimmingSign(format.Get(), &trimmingSign)))
 			{
 				DWRITE_TRIMMING options{};
 				options.granularity = DWRITE_TRIMMING_GRANULARITY_CHARACTER;
@@ -73,10 +80,14 @@ namespace m4ui_detail
 // thumbnail stage (real bitmap aspect-fit inside, or the big shell icon on
 // a faint tray), and the centered filename band. `bitmap` may be null — the
 // icon path covers it, the decode never blocks the frame.
-export inline void RenderGridTile(UiContext& ui, Rect tile, const FileEntry& entry,
-	ID2D1Bitmap* bitmap, const GridTileStyle& style)
+export inline void RenderGridTile(
+	UiContext &          ui,
+	Rect                 tile,
+	const FileEntry &    entry,
+	ID2D1Bitmap *        bitmap,
+	const GridTileStyle &style)
 {
-	auto& d2d = ui.d2d;
+	auto &      d2d          = ui.d2d;
 	const float contentAlpha = style.cutDim ? 0.5f : 1.f;
 
 	// --- card state layers (all rounded 10, all additive) ---
@@ -103,8 +114,8 @@ export inline void RenderGridTile(UiContext& ui, Rect tile, const FileEntry& ent
 	const Rect stage = GridItemThumbRect(tile);
 	if (bitmap)
 	{
-		const D2D1_SIZE_F px = bitmap->GetSize();
-		const Rect fit = ComputeAspectFitRect(stage, px.width, px.height);
+		const D2D1_SIZE_F px  = bitmap->GetSize();
+		const Rect        fit = ComputeAspectFitRect(stage, px.width, px.height);
 		{
 			// Rounded 8 DIP clip keeps the pixels inside the card geometry.
 			auto clip = d2d.PushRoundedClip({fit.x, fit.y, fit.w, fit.h}, 8.f);
@@ -123,20 +134,29 @@ export inline void RenderGridTile(UiContext& ui, Rect tile, const FileEntry& ent
 
 	// --- filename band: max two lines, centered, character-ellipsis ---
 	const Rect labelRect = GridItemLabelRect(tile);
-	if (IDWriteTextFormat* format = m4ui_detail::TileLabelFormat(d2d))
+	if (IDWriteTextFormat *format = m4ui_detail::TileLabelFormat(d2d))
 	{
 		Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
-		if (SUCCEEDED(d2d.dwFactory->CreateTextLayout(
-				entry.name.data(), static_cast<UINT32>(entry.name.size()),
-				format, labelRect.w, labelRect.h, &layout)))
+		if (SUCCEEDED(
+			d2d.dwFactory->CreateTextLayout(
+				entry.name.data(),
+				static_cast<UINT32>(entry.name.size()),
+				format,
+				labelRect.w,
+				labelRect.h,
+				&layout)))
 		{
 			Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush;
-			const float textAlpha = 0.92f * contentAlpha;
-			if (SUCCEEDED(d2d.renderTarget->CreateSolidColorBrush(
-					D2D1::ColorF(1.f, 1.f, 1.f, textAlpha), &brush)))
+			const float                                  textAlpha = 0.92f * contentAlpha;
+			if (SUCCEEDED(
+				d2d.renderTarget->CreateSolidColorBrush(
+					D2D1::ColorF(1.f, 1.f, 1.f, textAlpha),
+					&brush)))
 			{
 				d2d.renderTarget->DrawTextLayout(
-					{labelRect.x, labelRect.y}, layout.Get(), brush.Get(),
+					{labelRect.x, labelRect.y},
+					layout.Get(),
+					brush.Get(),
 					D2D1_DRAW_TEXT_OPTIONS_CLIP);
 			}
 		}
@@ -146,10 +166,10 @@ export inline void RenderGridTile(UiContext& ui, Rect tile, const FileEntry& ent
 // Rubber-band marquee: clipped to the pane viewport, the band is a 16%
 // accent fill with a 65% accent hairline inset half a pixel for crisp
 // edges. The rectangle arrives in window coordinates already.
-export inline void RenderMarqueeBox(UiContext& ui, Rect viewport, Rect band)
+export inline void RenderMarqueeBox(UiContext &ui, Rect viewport, Rect band)
 {
-	auto& d2d = ui.d2d;
-	auto clip = d2d.PushClip(viewport);
+	auto &d2d  = ui.d2d;
+	auto  clip = d2d.PushClip(viewport);
 	d2d.FillRect(band, Gnome::kAccent, 0.16f);
 	d2d.DrawRoundRect(band.Inset(0.5f), 0.f, Gnome::kAccent, 0.65f, 1.f);
 }
@@ -157,9 +177,12 @@ export inline void RenderMarqueeBox(UiContext& ui, Rect viewport, Rect band)
 // The restrained drop-target frame: 5% accent mist + 55% accent 1.5px
 // stroke over a sidebar row, a folder row or a whole pane. Nothing else —
 // the system drag cursor already says copy or move.
-export inline void RenderDropTargetHighlight(UiContext& ui, Rect target, float radius = 8.f)
+export inline void RenderDropTargetHighlight(
+	UiContext &ui,
+	Rect       target,
+	float      radius = 8.f)
 {
-	auto& d2d = ui.d2d;
+	auto &d2d = ui.d2d;
 	d2d.FillRoundRect(target, radius, Gnome::kAccent, 0.05f);
 	d2d.DrawRoundRect(target, radius, Gnome::kAccent, 0.55f, 1.5f);
 }

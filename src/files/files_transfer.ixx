@@ -52,32 +52,35 @@ export inline bool ClipboardHasFiles()
 // Writes a file list as CF_HDROP (double-null-terminated UTF-16 inside one
 // contiguous DROPFILES allocation) plus the Preferred DropEffect hint that
 // tells paste targets whether this is a copy or a cut.
-export inline bool WriteFilesToClipboard(HWND hwnd, const std::vector<std::wstring>& paths, bool isCut)
+export inline bool WriteFilesToClipboard(
+	HWND                             hwnd,
+	const std::vector<std::wstring> &paths,
+	bool                             isCut)
 {
 	if (paths.empty()) return false;
 	if (!OpenClipboard(hwnd)) return false;
 	bool ok = false;
 	if (EmptyClipboard())
 	{
-		size_t chars = 1;  // final double-null terminator
-		for (const auto& path : paths)
+		size_t chars = 1; // final double-null terminator
+		for (const auto &path: paths)
 			chars += path.size() + 1;
 		const size_t bytes = sizeof(DROPFILES) + chars * sizeof(wchar_t);
 		if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes))
 		{
-			if (void* raw = GlobalLock(mem))
+			if (void *raw = GlobalLock(mem))
 			{
-				auto* drop = static_cast<DROPFILES*>(raw);
-				drop->pFiles = sizeof(DROPFILES);
-				drop->pt     = POINT{0, 0};
-				drop->fNC    = FALSE;
-				drop->fWide  = TRUE;
-				wchar_t* cursor = reinterpret_cast<wchar_t*>(
-					reinterpret_cast<char*>(raw) + sizeof(DROPFILES));
-				for (const auto& path : paths)
+				auto *drop      = static_cast<DROPFILES *>(raw);
+				drop->pFiles    = sizeof(DROPFILES);
+				drop->pt        = POINT{0, 0};
+				drop->fNC       = FALSE;
+				drop->fWide     = TRUE;
+				wchar_t *cursor = reinterpret_cast<wchar_t *>(
+					reinterpret_cast<char *>(raw) + sizeof(DROPFILES));
+				for (const auto &path: paths)
 				{
 					memcpy(cursor, path.data(), path.size() * sizeof(wchar_t));
-					cursor += path.size();
+					cursor    += path.size();
 					*cursor++ = L'\0';
 				}
 				*cursor = L'\0';
@@ -93,9 +96,9 @@ export inline bool WriteFilesToClipboard(HWND hwnd, const std::vector<std::wstri
 			const UINT fmt = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
 			if (HGLOBAL effect = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD)))
 			{
-				if (void* ptr = GlobalLock(effect))
+				if (void *ptr = GlobalLock(effect))
 				{
-					*static_cast<DWORD*>(ptr) = DROPEFFECT_MOVE;
+					*static_cast<DWORD *>(ptr) = DROPEFFECT_MOVE;
 					GlobalUnlock(ptr);
 					if (!SetClipboardData(fmt, effect))
 						GlobalFree(effect);
@@ -113,7 +116,10 @@ export inline bool WriteFilesToClipboard(HWND hwnd, const std::vector<std::wstri
 
 // Reads CF_HDROP back into paths; outIsCut reflects the Preferred DropEffect
 // hint (absent hint = copy). False when the clipboard holds no file list.
-export inline bool ReadFilesFromClipboard(HWND hwnd, std::vector<std::wstring>& outPaths, bool& outIsCut)
+export inline bool ReadFilesFromClipboard(
+	HWND                       hwnd,
+	std::vector<std::wstring> &outPaths,
+	bool &                     outIsCut)
 {
 	outPaths.clear();
 	outIsCut = false;
@@ -127,7 +133,7 @@ export inline bool ReadFilesFromClipboard(HWND hwnd, std::vector<std::wstring>& 
 			const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
 			for (UINT i = 0; i < count; ++i)
 			{
-				const UINT len = DragQueryFileW(drop, i, nullptr, 0);
+				const UINT   len = DragQueryFileW(drop, i, nullptr, 0);
 				std::wstring path(len, L'\0');
 				DragQueryFileW(drop, i, path.data(), len + 1);
 				if (!path.empty()) outPaths.push_back(std::move(path));
@@ -141,9 +147,9 @@ export inline bool ReadFilesFromClipboard(HWND hwnd, std::vector<std::wstring>& 
 		const UINT fmt = RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
 		if (HGLOBAL effect = GetClipboardData(fmt))
 		{
-			if (void* ptr = GlobalLock(effect))
+			if (void *ptr = GlobalLock(effect))
 			{
-				outIsCut = (*static_cast<DWORD*>(ptr) & DROPEFFECT_MOVE) != 0;
+				outIsCut = (*static_cast<DWORD *>(ptr) & DROPEFFECT_MOVE) != 0;
 				GlobalUnlock(effect);
 			}
 		}
@@ -156,17 +162,23 @@ export inline bool ReadFilesFromClipboard(HWND hwnd, std::vector<std::wstring>& 
 
 inline std::wstring Win32ErrorText(DWORD error)
 {
-	wchar_t* buffer = nullptr;
-	const DWORD len = FormatMessageW(
-		FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-		nullptr, error, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
-		reinterpret_cast<LPWSTR>(&buffer), 0, nullptr);
+	wchar_t *   buffer = nullptr;
+	const DWORD len    = FormatMessageW(
+		FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+		FORMAT_MESSAGE_IGNORE_INSERTS,
+		nullptr,
+		error,
+		MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+		reinterpret_cast<LPWSTR>(&buffer),
+		0,
+		nullptr);
 	std::wstring text;
 	if (len && buffer)
 	{
 		text.assign(buffer, len);
 		LocalFree(buffer);
-		while (!text.empty() && (text.back() == L'\r' || text.back() == L'\n' || text.back() == L' '))
+		while (!text.empty() && (text.back() == L'\r' || text.back() == L'\n' || text.
+			back() == L' '))
 			text.pop_back();
 	}
 	if (text.empty()) text = L"Operation failed";
@@ -193,7 +205,7 @@ inline std::wstring_view LeafName(std::wstring_view path)
 inline std::wstring TransferParentDirRef(std::wstring_view path)
 {
 	std::wstring p(path);
-	for (auto& ch : p)
+	for (auto &ch: p)
 		if (ch == L'/') ch = L'\\';
 	while (p.size() > 1 && p.back() == L'\\') p.pop_back();
 	if (p.size() <= 2) return {};
@@ -211,8 +223,11 @@ inline std::wstring TransferParentDirRef(std::wstring_view path)
 
 // Same-folder rename through MoveFileExW. outNewPath receives the full path
 // of the renamed item on success.
-export inline bool RenameItemOnDisk(std::wstring_view oldFullPath, std::wstring_view newName,
-	std::wstring& outNewPath, std::wstring& outError)
+export inline bool RenameItemOnDisk(
+	std::wstring_view oldFullPath,
+	std::wstring_view newName,
+	std::wstring &    outNewPath,
+	std::wstring &    outError)
 {
 	outError.clear();
 	outNewPath.clear();
@@ -233,17 +248,20 @@ export inline bool RenameItemOnDisk(std::wstring_view oldFullPath, std::wstring_
 }
 
 // Creates "New Folder" (or the first free "New Folder (n)") inside parentDir.
-export inline bool CreateNewFolderOnDisk(std::wstring_view parentDir,
-	std::wstring& outNewPath, std::wstring& outError)
+export inline bool CreateNewFolderOnDisk(
+	std::wstring_view parentDir,
+	std::wstring &    outNewPath,
+	std::wstring &    outError)
 {
 	outError.clear();
 	outNewPath.clear();
 	const std::wstring parent(parentDir);
-	auto exists = [&](std::wstring_view name) {
+	auto               exists = [&](std::wstring_view name)
+	{
 		const std::wstring probe = JoinPath(parent, name);
 		return GetFileAttributesW(probe.c_str()) != INVALID_FILE_ATTRIBUTES;
 	};
-	const std::wstring name = GenerateUniqueName(L"New Folder", true, exists);
+	const std::wstring name   = GenerateUniqueName(L"New Folder", true, exists);
 	const std::wstring target = JoinPath(parent, name);
 	if (!CreateDirectoryW(target.c_str(), nullptr))
 	{
@@ -265,21 +283,31 @@ namespace transfer_detail
 	// GUID literals verified against the 10.0.26100 SDK (shobjidl.h /
 	// shlguid.h). Anonymous-namespace constexpr because INITGUID breaks
 	// under clang modules (the file_search.ixx precedent).
-	constexpr GUID kClsIdFileOperation = {0x3ad05575, 0x8857, 0x4850, {0x92, 0x77, 0x11, 0xb8, 0x5b, 0xdb, 0x8e, 0x09}};
-	constexpr GUID kIidIFileOperation  = {0x947aab5f, 0x0a5c, 0x4c13, {0xb4, 0xd6, 0x4b, 0xf7, 0x83, 0x6f, 0xc9, 0xf8}};
+	constexpr GUID kClsIdFileOperation = {
+		0x3ad05575,
+		0x8857,
+		0x4850,
+		{0x92, 0x77, 0x11, 0xb8, 0x5b, 0xdb, 0x8e, 0x09}
+	};
+	constexpr GUID kIidIFileOperation = {
+		0x947aab5f,
+		0x0a5c,
+		0x4c13,
+		{0xb4, 0xd6, 0x4b, 0xf7, 0x83, 0x6f, 0xc9, 0xf8}
+	};
 
 	struct ScanEntry
 	{
-		std::wstring relPath;    // path relative to the top-level source root
+		std::wstring relPath; // path relative to the top-level source root
 		uint64_t     size{0};
 		bool         isDirectory{false};
 	};
 
 	struct ScanRoot
 	{
-		std::wstring sourcePath;  // the top-level item the user selected
-		std::wstring destLeaf;    // destination leaf name (after conflict resolution)
-		std::vector<ScanEntry> entries;  // recursive contents (dirs included)
+		std::wstring sourcePath; // the top-level item the user selected
+		std::wstring destLeaf; // destination leaf name (after conflict resolution)
+		std::vector<ScanEntry> entries; // recursive contents (dirs included)
 	};
 
 	struct CopyJob
@@ -293,25 +321,25 @@ namespace transfer_detail
 	{
 		std::mutex              mutex;
 		std::condition_variable cv;
-		bool           waiting{false};
-		bool           pending{false};    // the engine is parked awaiting an answer
-		ConflictChoice answer{ConflictChoice::Ask};
-		std::wstring   targetLeaf;      // the conflicting destination leaf name
+		bool                    waiting{false};
+		bool                    pending{false}; // the engine is parked awaiting an answer
+		ConflictChoice          answer{ConflictChoice::Ask};
+		std::wstring            targetLeaf; // the conflicting destination leaf name
 	};
 
 	struct Task
 	{
-		uint64_t     id{0};
-		TransferKind kind{TransferKind::Copy};
+		uint64_t                  id{0};
+		TransferKind              kind{TransferKind::Copy};
 		std::vector<std::wstring> sources;
-		std::wstring destDir;
+		std::wstring              destDir;
 
 		// UI-written control surface. Atomic so the scheduler never waits on
 		// the snapshot mutex while the UI pokes control flags.
-		std::atomic<int> ctrlState{static_cast<int>(TransferStatus::Queued)};
-		std::atomic<bool> cancelRequested{false};
-		std::atomic<bool> pauseRequested{false};
-		std::atomic<ConflictChoice> policy{ConflictChoice::Ask};  // apply-to-all memory
+		std::atomic<int>            ctrlState{static_cast<int>(TransferStatus::Queued)};
+		std::atomic<bool>           cancelRequested{false};
+		std::atomic<bool>           pauseRequested{false};
+		std::atomic<ConflictChoice> policy{ConflictChoice::Ask}; // apply-to-all memory
 
 		// Engine-written live counters (atomic — read by SnapshotTasks).
 		std::atomic<uint64_t> totalBytes{0};
@@ -324,39 +352,47 @@ namespace transfer_detail
 		// Mutex-guarded text state: headline cached at enqueue, terminal
 		// error string. Never hot — copying never touches it.
 		mutable std::mutex textMutex;
-		std::wstring     headline;
-		std::wstring     errorText;
-		bool             failedItems{false};
+		std::wstring       headline;
+		std::wstring       errorText;
+		bool               failedItems{false};
 
 		// Rate estimation. Workers race the scheduler for samples, so the
 		// tracker only runs inside textMutex and the 50 ms throttle is an
 		// atomic CAS — exactly one thread owns each sample window.
-		SpeedTracker speed;
-		double       bytesPerSec{0.0};
+		SpeedTracker         speed;
+		double               bytesPerSec{0.0};
 		std::atomic<int64_t> lastSampleNanos{0};
 	};
+
 	// --- the delete progress sink ------------------------------------------------
 	// COM object identity must not leak into the module interface. The callback
 	// thread is NOT guaranteed to be the scheduler thread, so the sink only
 	// touches atomics and the pause/cancel control surface — never text state.
 	struct DeleteSink : public IFileOperationProgressSink
 	{
-		explicit DeleteSink(Task& task, HWND notifyHwnd) : task_(task), notifyHwnd_(notifyHwnd) {}
+		explicit DeleteSink(Task &task, HWND notifyHwnd) : task_(task)
+		                                                 , notifyHwnd_(notifyHwnd)
+		{}
 
-		STDMETHODIMP QueryInterface(REFIID riid, void** out) override
+		STDMETHODIMP QueryInterface(REFIID riid, void **out) override
 		{
 			if (!out) return E_POINTER;
 			if (riid == IID_IUnknown || riid == IID_IFileOperationProgressSink)
 			{
-				*out = static_cast<IFileOperationProgressSink*>(this);
+				*out = static_cast<IFileOperationProgressSink *>(this);
 				AddRef();
 				return S_OK;
 			}
 			*out = nullptr;
 			return E_NOINTERFACE;
 		}
-		STDMETHODIMP_(ULONG) AddRef() override { return ++refcount_; }
-		STDMETHODIMP_(ULONG) Release() override
+
+		STDMETHODIMP_ (ULONG) AddRef() override
+		{
+			return ++refcount_;
+		}
+
+		STDMETHODIMP_ (ULONG) Release() override
 		{
 			const ULONG remaining = --refcount_;
 			if (remaining == 0) delete this;
@@ -364,18 +400,81 @@ namespace transfer_detail
 		}
 
 		// IFileOperationProgressSink — the no-op majority.
-		STDMETHODIMP StartOperations() override { return S_OK; }
-		STDMETHODIMP FinishOperations(HRESULT) override { return S_OK; }
-		STDMETHODIMP PreRenameItem(DWORD, IShellItem*, LPCWSTR) override { return S_OK; }
-		STDMETHODIMP PostRenameItem(DWORD, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override { return S_OK; }
-		STDMETHODIMP PreMoveItem(DWORD, IShellItem*, IShellItem*, LPCWSTR) override { return S_OK; }
-		STDMETHODIMP PostMoveItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override { return S_OK; }
-		STDMETHODIMP PreCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR) override { return S_OK; }
-		STDMETHODIMP PostCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override { return S_OK; }
-		STDMETHODIMP PreNewItem(DWORD, IShellItem*, LPCWSTR) override { return S_OK; }
-		STDMETHODIMP PostNewItem(DWORD, IShellItem*, LPCWSTR, LPCWSTR, DWORD, HRESULT, IShellItem*) override { return S_OK; }
+		STDMETHODIMP StartOperations() override
+		{
+			return S_OK;
+		}
 
-		STDMETHODIMP PreDeleteItem(DWORD, IShellItem*) override
+		STDMETHODIMP FinishOperations(HRESULT) override
+		{
+			return S_OK;
+		}
+
+		STDMETHODIMP PreRenameItem(DWORD, IShellItem *, LPCWSTR) override
+		{
+			return S_OK;
+		}
+
+		STDMETHODIMP PostRenameItem(
+			DWORD,
+			IShellItem *,
+			LPCWSTR,
+			HRESULT,
+			IShellItem *) override
+		{
+			return S_OK;
+		}
+
+		STDMETHODIMP PreMoveItem(DWORD, IShellItem *, IShellItem *, LPCWSTR) override
+		{
+			return S_OK;
+		}
+
+		STDMETHODIMP PostMoveItem(
+			DWORD,
+			IShellItem *,
+			IShellItem *,
+			LPCWSTR,
+			HRESULT,
+			IShellItem *) override
+		{
+			return S_OK;
+		}
+
+		STDMETHODIMP PreCopyItem(DWORD, IShellItem *, IShellItem *, LPCWSTR) override
+		{
+			return S_OK;
+		}
+
+		STDMETHODIMP PostCopyItem(
+			DWORD,
+			IShellItem *,
+			IShellItem *,
+			LPCWSTR,
+			HRESULT,
+			IShellItem *) override
+		{
+			return S_OK;
+		}
+
+		STDMETHODIMP PreNewItem(DWORD, IShellItem *, LPCWSTR) override
+		{
+			return S_OK;
+		}
+
+		STDMETHODIMP PostNewItem(
+			DWORD,
+			IShellItem *,
+			LPCWSTR,
+			LPCWSTR,
+			DWORD,
+			HRESULT,
+			IShellItem *) override
+		{
+			return S_OK;
+		}
+
+		STDMETHODIMP PreDeleteItem(DWORD, IShellItem *) override
 		{
 			// Pause is a boundary wait: the engine holds inside the callback
 			// (never burning CPU) until the user resumes or cancels.
@@ -384,7 +483,7 @@ namespace transfer_detail
 			return task_.cancelRequested.load() ? E_ABORT : S_OK;
 		}
 
-		STDMETHODIMP PostDeleteItem(DWORD, IShellItem*, HRESULT, IShellItem*) override
+		STDMETHODIMP PostDeleteItem(DWORD, IShellItem *, HRESULT, IShellItem *) override
 		{
 			task_.doneItems.fetch_add(1);
 			return S_OK;
@@ -396,9 +495,11 @@ namespace transfer_detail
 			// the fraction onto the scanned byte total for a believable bar.
 			if (workTotal > 0)
 			{
-				const double fraction = static_cast<double>(workSoFar) / static_cast<double>(workTotal);
+				const double fraction = static_cast<double>(workSoFar) / static_cast<
+					double>(workTotal);
 				const uint64_t total = task_.totalBytes.load();
-				task_.doneBytes.store(static_cast<uint64_t>(fraction * static_cast<double>(total)));
+				task_.doneBytes.store(
+					static_cast<uint64_t>(fraction * static_cast<double>(total)));
 			}
 			while (task_.pauseRequested.load() && !task_.cancelRequested.load())
 				Sleep(1);
@@ -413,11 +514,16 @@ namespace transfer_detail
 				std::chrono::steady_clock::now().time_since_epoch()).count();
 			int64_t prev = task_.lastSampleNanos.load(std::memory_order_relaxed);
 			if (now - prev >= 50000000 &&
-				task_.lastSampleNanos.compare_exchange_strong(prev, now, std::memory_order_relaxed))
+				task_.lastSampleNanos.compare_exchange_strong(
+					prev,
+					now,
+					std::memory_order_relaxed))
 			{
 				{
 					std::lock_guard textLock(task_.textMutex);
-					task_.speed.AddSample(task_.doneBytes.load(), static_cast<double>(now) * 1e-9);
+					task_.speed.AddSample(
+						task_.doneBytes.load(),
+						static_cast<double>(now) * 1e-9);
 					task_.bytesPerSec = task_.speed.SmoothedBytesPerSec();
 				}
 				if (notifyHwnd_)
@@ -426,17 +532,31 @@ namespace transfer_detail
 			return S_OK;
 		}
 
-		STDMETHODIMP ResetTimer() override { return S_OK; }
-		STDMETHODIMP PauseTimer() override { return S_OK; }
-		STDMETHODIMP ResumeTimer() override { return S_OK; }
+		STDMETHODIMP ResetTimer() override
+		{
+			return S_OK;
+		}
 
-		bool Aborted() const { return aborted_; }
+		STDMETHODIMP PauseTimer() override
+		{
+			return S_OK;
+		}
+
+		STDMETHODIMP ResumeTimer() override
+		{
+			return S_OK;
+		}
+
+		bool Aborted() const
+		{
+			return aborted_;
+		}
 
 	private:
-		Task& task_;
-		HWND  notifyHwnd_{nullptr};
+		Task &             task_;
+		HWND               notifyHwnd_{nullptr};
 		std::atomic<ULONG> refcount_{1};
-		bool aborted_{false};
+		bool               aborted_{false};
 	};
 }
 
@@ -444,9 +564,15 @@ export class TransferManager
 {
 public:
 	TransferManager() = default;
-	TransferManager(const TransferManager&) = delete;
-	TransferManager& operator=(const TransferManager&) = delete;
-	~TransferManager() { CancelAllAndStop(); }
+
+	TransferManager(const TransferManager &) = delete;
+
+	TransferManager &operator=(const TransferManager &) = delete;
+
+	~TransferManager()
+	{
+		CancelAllAndStop();
+	}
 
 	void Start(HWND notifyHwnd)
 	{
@@ -454,7 +580,7 @@ public:
 		notifyHwnd_ = notifyHwnd;
 		if (!scheduler_.joinable())
 		{
-			stopping_ = false;
+			stopping_  = false;
 			scheduler_ = std::thread(&TransferManager::SchedulerMain, this);
 		}
 	}
@@ -465,7 +591,7 @@ public:
 		{
 			std::lock_guard lock(mutex_);
 			stopping_ = true;
-			for (auto& task : tasks_)
+			for (auto &task: tasks_)
 			{
 				task->cancelRequested.store(true);
 				task->pauseRequested.store(false);
@@ -486,14 +612,17 @@ public:
 	{
 		return Enqueue(TransferKind::Copy, std::move(sources), std::move(destDir));
 	}
+
 	uint64_t EnqueueMove(std::vector<std::wstring> sources, std::wstring destDir)
 	{
 		return Enqueue(TransferKind::Move, std::move(sources), std::move(destDir));
 	}
+
 	uint64_t EnqueueTrash(std::vector<std::wstring> sources)
 	{
 		return Enqueue(TransferKind::Trash, std::move(sources), {});
 	}
+
 	uint64_t EnqueuePermanentDelete(std::vector<std::wstring> sources)
 	{
 		return Enqueue(TransferKind::PermanentDelete, std::move(sources), {});
@@ -502,7 +631,7 @@ public:
 	void TogglePause(uint64_t taskId)
 	{
 		std::lock_guard lock(mutex_);
-		if (Task* task = FindLocked(taskId))
+		if (Task *task = FindLocked(taskId))
 		{
 			const int state = task->ctrlState.load();
 			if (state == static_cast<int>(TransferStatus::Running) ||
@@ -523,7 +652,7 @@ public:
 	void CancelTask(uint64_t taskId)
 	{
 		std::lock_guard lock(mutex_);
-		if (Task* task = FindLocked(taskId))
+		if (Task *task = FindLocked(taskId))
 		{
 			task->cancelRequested.store(true);
 			task->pauseRequested.store(false);
@@ -535,14 +664,14 @@ public:
 				task->conflict.cv.notify_all();
 			}
 		}
-		cv_.notify_all();  // a Queued head-of-line task must re-evaluate
+		cv_.notify_all(); // a Queued head-of-line task must re-evaluate
 		NotifyUpdate();
 	}
 
 	void ResolveConflict(uint64_t taskId, ConflictChoice choice, bool applyToAll)
 	{
 		std::lock_guard lock(mutex_);
-		if (Task* task = FindLocked(taskId))
+		if (Task *task = FindLocked(taskId))
 		{
 			if (applyToAll) task->policy.store(choice);
 			std::lock_guard conflictLock(task->conflict.mutex);
@@ -573,20 +702,20 @@ public:
 
 	std::vector<TransferTaskSnapshot> SnapshotTasks() const
 	{
-		std::lock_guard lock(mutex_);
+		std::lock_guard                   lock(mutex_);
 		std::vector<TransferTaskSnapshot> out;
 		out.reserve(tasks_.size());
-		for (const auto& task : tasks_)
+		for (const auto &task: tasks_)
 		{
 			TransferTaskSnapshot snap{};
-			snap.id     = task->id;
-			snap.kind   = task->kind;
-			snap.status = static_cast<TransferStatus>(task->ctrlState.load());
+			snap.id             = task->id;
+			snap.kind           = task->kind;
+			snap.status         = static_cast<TransferStatus>(task->ctrlState.load());
 			snap.destinationDir = task->destDir;
-			snap.totalBytes = task->totalBytes.load();
-			snap.doneBytes  = task->doneBytes.load();
-			snap.totalItems = task->totalItems.load();
-			snap.doneItems  = task->doneItems.load();
+			snap.totalBytes     = task->totalBytes.load();
+			snap.doneBytes      = task->doneBytes.load();
+			snap.totalItems     = task->totalItems.load();
+			snap.doneItems      = task->doneItems.load();
 			{
 				std::lock_guard textLock(task->textMutex);
 				snap.headline    = task->headline;
@@ -596,7 +725,7 @@ public:
 			if (snap.status == TransferStatus::WaitingConflict)
 			{
 				std::lock_guard conflictLock(task->conflict.mutex);
-				snap.hasConflict = true;
+				snap.hasConflict        = true;
 				snap.conflictTargetName = task->conflict.targetLeaf;
 			}
 			out.push_back(std::move(snap));
@@ -608,7 +737,7 @@ public:
 	// (destination dirs, source parents, deletion parents).
 	std::vector<std::wstring> TakeMutatedDirectories()
 	{
-		std::lock_guard lock(mutatedMutex_);
+		std::lock_guard           lock(mutatedMutex_);
 		std::vector<std::wstring> out(mutated_.begin(), mutated_.end());
 		mutated_.clear();
 		return out;
@@ -617,7 +746,7 @@ public:
 	bool HasActiveWork() const
 	{
 		std::lock_guard lock(mutex_);
-		for (const auto& task : tasks_)
+		for (const auto &task: tasks_)
 		{
 			switch (static_cast<TransferStatus>(task->ctrlState.load()))
 			{
@@ -635,10 +764,10 @@ public:
 	}
 
 private:
-	using Task = transfer_detail::Task;
-	using ScanRoot = transfer_detail::ScanRoot;
+	using Task      = transfer_detail::Task;
+	using ScanRoot  = transfer_detail::ScanRoot;
 	using ScanEntry = transfer_detail::ScanEntry;
-	using CopyJob = transfer_detail::CopyJob;
+	using CopyJob   = transfer_detail::CopyJob;
 
 	static constexpr uint64_t kSmallFileBytes = transfer_detail::kSmallFileBytes;
 	static constexpr size_t   kCopyBufferSize = transfer_detail::kCopyBufferSize;
@@ -649,35 +778,40 @@ private:
 	// Drops sources that are already inside the destination (self-paste no-ops
 	// for move) or that ARE the destination/an ancestor of it (copying a
 	// directory into itself would recurse without end).
-	static std::vector<std::wstring> FilterSources(TransferKind kind,
-		const std::vector<std::wstring>& sources, const std::wstring& destDir)
+	static std::vector<std::wstring> FilterSources(
+		TransferKind                     kind,
+		const std::vector<std::wstring> &sources,
+		const std::wstring &             destDir)
 	{
 		std::vector<std::wstring> out;
-		for (const auto& src : sources)
+		for (const auto &src: sources)
 		{
 			if (kind == TransferKind::Copy || kind == TransferKind::Move)
 			{
 				if (IsSameOrDescendantPath(src, destDir))
-					continue;  // into itself — always refuse
+					continue; // into itself — always refuse
 				if (IsSameParentDirectory(src, destDir) && kind == TransferKind::Move)
-					continue;  // moving onto its own folder: a true no-op
+					continue; // moving onto its own folder: a true no-op
 			}
 			out.push_back(src);
 		}
 		return out;
 	}
 
-	uint64_t Enqueue(TransferKind kind, std::vector<std::wstring> sources, std::wstring destDir)
+	uint64_t Enqueue(
+		TransferKind              kind,
+		std::vector<std::wstring> sources,
+		std::wstring              destDir)
 	{
 		sources = FilterSources(kind, sources, destDir);
 		if (sources.empty()) return 0;
 
-		auto task = std::make_shared<Task>();
+		auto task     = std::make_shared<Task>();
 		task->kind    = kind;
 		task->sources = std::move(sources);
 		task->destDir = std::move(destDir);
 		{
-			std::wstring leafName(LeafName(task->sources.front()));
+			std::wstring    leafName(LeafName(task->sources.front()));
 			std::lock_guard textLock(task->textMutex);
 			task->headline = FormatTransferHeadline(kind, task->sources.size(), leafName);
 		}
@@ -690,9 +824,9 @@ private:
 		return task->id;
 	}
 
-	Task* FindLocked(uint64_t id)
+	Task *FindLocked(uint64_t id)
 	{
-		for (auto& task : tasks_)
+		for (auto &task: tasks_)
 			if (task->id == id) return task.get();
 		return nullptr;
 	}
@@ -710,7 +844,7 @@ private:
 			PostMessageW(notifyHwnd_, WM_APP_FILES_MUTATED, 0, 0);
 	}
 
-	void RecordMutation(const std::wstring& dir)
+	void RecordMutation(const std::wstring &dir)
 	{
 		if (dir.empty()) return;
 		std::lock_guard lock(mutatedMutex_);
@@ -721,7 +855,7 @@ private:
 
 	// Block-at-a-copy-boundary pause: spin on a coarse sleep until the pause
 	// lifts or cancellation arrives. True means "abort the current operation".
-	static bool AbortIfNeeded(Task& task)
+	static bool AbortIfNeeded(Task &task)
 	{
 		while (task.pauseRequested.load() && !task.cancelRequested.load())
 			Sleep(1);
@@ -732,8 +866,12 @@ private:
 	// everything else parks the copying thread on the task-local condition
 	// variable while the UI decides. `applyToAll` memories bypass the wait.
 	// Returns the resolution AND rewrites dstLeaf when KeepBoth wins.
-	ConflictChoice ResolveCollision(Task& task, std::wstring_view parentDir,
-		std::wstring_view leafName, bool isDirectory, std::wstring& dstLeaf)
+	ConflictChoice ResolveCollision(
+		Task &            task,
+		std::wstring_view parentDir,
+		std::wstring_view leafName,
+		bool              isDirectory,
+		std::wstring &    dstLeaf)
 	{
 		const ConflictChoice memorized = task.policy.load();
 		if (memorized != ConflictChoice::Ask) return memorized;
@@ -749,9 +887,12 @@ private:
 		ConflictChoice answer = ConflictChoice::Skip;
 		{
 			std::unique_lock conflictLock(task.conflict.mutex);
-			task.conflict.cv.wait(conflictLock, [&] {
-				return !task.conflict.pending;
-			});
+			task.conflict.cv.wait(
+				conflictLock,
+				[&]
+				{
+					return !task.conflict.pending;
+				});
 			answer = task.conflict.answer;
 		}
 
@@ -763,8 +904,10 @@ private:
 		if (answer == ConflictChoice::KeepBoth)
 		{
 			const std::wstring parent(parentDir);
-			auto exists = [&](std::wstring_view candidate) {
-				return GetFileAttributesW(JoinPath(parent, candidate).c_str()) != INVALID_FILE_ATTRIBUTES;
+			auto               exists = [&](std::wstring_view candidate)
+			{
+				return GetFileAttributesW(JoinPath(parent, candidate).c_str()) !=
+						INVALID_FILE_ATTRIBUTES;
 			};
 			dstLeaf = GenerateUniqueName(leafName, isDirectory, exists);
 		}
@@ -775,25 +918,41 @@ private:
 
 	// Recursive enumeration of one top-level source into flat relative entries.
 	// Directories emit their own row so empty trees survive the copy.
-	void ScanTree(const std::wstring& root, const std::wstring& relBase,
-		std::vector<ScanEntry>& out, Task& task)
+	void ScanTree(
+		const std::wstring &    root,
+		const std::wstring &    relBase,
+		std::vector<ScanEntry> &out,
+		Task &                  task)
 	{
 		std::wstring pattern = root;
 		if (!pattern.empty() && pattern.back() != L'\\') pattern += L'\\';
 		pattern += L'*';
 
 		WIN32_FIND_DATAW data{};
-		HANDLE h = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &data,
-			FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+		HANDLE           h = FindFirstFileExW(
+			pattern.c_str(),
+			FindExInfoBasic,
+			&data,
+			FindExSearchNameMatch,
+			nullptr,
+			FIND_FIRST_EX_LARGE_FETCH);
 		if (h == INVALID_HANDLE_VALUE) return;
 		do
 		{
-			if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) continue;
-			if (AbortIfNeeded(task)) { FindClose(h); return; }
+			if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0)
+				continue;
+			if (AbortIfNeeded(task))
+			{
+				FindClose(h);
+				return;
+			}
 
 			ScanEntry entry{};
-			entry.relPath     = relBase.empty() ? data.cFileName : relBase + L"\\" + data.cFileName;
-			entry.size        = (static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+			entry.relPath = relBase.empty()
+				                ? data.cFileName
+				                : relBase + L"\\" + data.cFileName;
+			entry.size = (static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.
+					nFileSizeLow;
 			entry.isDirectory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
 			out.push_back(entry);
 			task.totalBytes.fetch_add(entry.isDirectory ? 0 : entry.size);
@@ -801,17 +960,16 @@ private:
 
 			if (entry.isDirectory)
 				ScanTree(root + L"\\" + data.cFileName, entry.relPath, out, task);
-		}
-		while (FindNextFileW(h, &data));
+		} while (FindNextFileW(h, &data));
 		FindClose(h);
 	}
 
 	// Scanning phase for copy/move: expands every top-level source, resolves
 	// the TOP-LEVEL destination leaf (same-parent silent rename or conflict),
 	// and accumulates totals. False = the task died during the scan.
-	bool ScanCopyTask(Task& task, std::vector<ScanRoot>& roots)
+	bool ScanCopyTask(Task &task, std::vector<ScanRoot> &roots)
 	{
-		for (const auto& src : task.sources)
+		for (const auto &src: task.sources)
 		{
 			if (AbortIfNeeded(task)) return false;
 
@@ -824,7 +982,7 @@ private:
 			}
 			const bool isDir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
 
-			std::wstring dstLeaf(LeafName(src));
+			std::wstring       dstLeaf(LeafName(src));
 			const std::wstring desiredTarget = JoinPath(task.destDir, dstLeaf);
 			if (GetFileAttributesW(desiredTarget.c_str()) != INVALID_FILE_ATTRIBUTES)
 			{
@@ -832,14 +990,21 @@ private:
 				{
 					// Same-folder self-paste: silent "foo (1).txt", no UI.
 					const std::wstring parent(task.destDir);
-					auto exists = [&](std::wstring_view candidate) {
-						return GetFileAttributesW(JoinPath(parent, candidate).c_str()) != INVALID_FILE_ATTRIBUTES;
+					auto               exists = [&](std::wstring_view candidate)
+					{
+						return GetFileAttributesW(JoinPath(parent, candidate).c_str()) !=
+								INVALID_FILE_ATTRIBUTES;
 					};
 					dstLeaf = GenerateUniqueName(dstLeaf, isDir, exists);
 				}
 				else
 				{
-					const ConflictChoice choice = ResolveCollision(task, task.destDir, dstLeaf, isDir, dstLeaf);
+					const ConflictChoice choice = ResolveCollision(
+						task,
+						task.destDir,
+						dstLeaf,
+						isDir,
+						dstLeaf);
 					if (choice == ConflictChoice::Skip)
 					{
 						if (task.cancelRequested.load()) return false;
@@ -866,13 +1031,24 @@ private:
 			}
 			else
 			{
-				root.entries.push_back({{}, attrs & FILE_ATTRIBUTE_DIRECTORY ? 0 :
-					(static_cast<uint64_t>([&] {
-						WIN32_FILE_ATTRIBUTE_DATA info{};
-						if (GetFileAttributesExW(src.c_str(), GetFileExInfoStandard, &info))
-							return (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
-						return uint64_t{0};
-					}())), false});
+				root.entries.push_back(
+					{
+						{},
+						attrs & FILE_ATTRIBUTE_DIRECTORY
+							? 0
+							: (static_cast<uint64_t>([&]
+							{
+								WIN32_FILE_ATTRIBUTE_DATA info{};
+								if (GetFileAttributesExW(
+									src.c_str(),
+									GetFileExInfoStandard,
+									&info))
+									return (static_cast<uint64_t>(info.nFileSizeHigh) <<
+										32) | info.nFileSizeLow;
+								return uint64_t{0};
+							}())),
+						false
+					});
 				task.totalBytes.fetch_add(root.entries.back().size);
 				task.totalItems.fetch_add(1);
 			}
@@ -883,7 +1059,7 @@ private:
 
 	// Deletes a file or a whole tree without the shell — used only for the
 	// overwrite-collision pre-clean, never user-visible deletion.
-	static void DeleteTreeRecursive(const std::wstring& path)
+	static void DeleteTreeRecursive(const std::wstring &path)
 	{
 		const DWORD attrs = GetFileAttributesW(path.c_str());
 		if (attrs == INVALID_FILE_ATTRIBUTES) return;
@@ -892,16 +1068,16 @@ private:
 			DeleteFileW(path.c_str());
 			return;
 		}
-		std::wstring pattern = path + L"\\*";
+		std::wstring     pattern = path + L"\\*";
 		WIN32_FIND_DATAW data{};
 		if (HANDLE h = FindFirstFileW(pattern.c_str(), &data); h != INVALID_HANDLE_VALUE)
 		{
 			do
 			{
-				if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) continue;
+				if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") ==
+					0) continue;
 				DeleteTreeRecursive(path + L"\\" + data.cFileName);
-			}
-			while (FindNextFileW(h, &data));
+			} while (FindNextFileW(h, &data));
 			FindClose(h);
 		}
 		RemoveDirectoryW(path.c_str());
@@ -912,8 +1088,12 @@ private:
 	// One file, streamed through the shared 4 MiB buffer with block-level
 	// pause/cancel checks. Returns false on cancellation; write failures mark
 	// the task as partially failed and also return false-ish via `hardError`.
-	bool CopyOneFile(Task& task, const std::wstring& src, const std::wstring& dst,
-		char* buffer, bool& hardError)
+	bool CopyOneFile(
+		Task &              task,
+		const std::wstring &src,
+		const std::wstring &dst,
+		char *              buffer,
+		bool &              hardError)
 	{
 		hardError = false;
 		if (AbortIfNeeded(task)) return false;
@@ -923,10 +1103,15 @@ private:
 		std::wstring finalDst = dst;
 		if (GetFileAttributesW(dst.c_str()) != INVALID_FILE_ATTRIBUTES)
 		{
-			const std::wstring parent = TransferParentDirRef(dst);
-			std::wstring leaf(LeafName(dst));
-			std::wstring rewritten = leaf;
-			const ConflictChoice choice = ResolveCollision(task, parent, leaf, false, rewritten);
+			const std::wstring   parent = TransferParentDirRef(dst);
+			std::wstring         leaf(LeafName(dst));
+			std::wstring         rewritten = leaf;
+			const ConflictChoice choice    = ResolveCollision(
+				task,
+				parent,
+				leaf,
+				false,
+				rewritten);
 			if (choice == ConflictChoice::Skip)
 			{
 				task.doneItems.fetch_add(1);
@@ -938,8 +1123,14 @@ private:
 				DeleteFileW(dst.c_str());
 		}
 
-		HANDLE hSrc = CreateFileW(src.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-			nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+		HANDLE hSrc = CreateFileW(
+			src.c_str(),
+			GENERIC_READ,
+			FILE_SHARE_READ | FILE_SHARE_WRITE,
+			nullptr,
+			OPEN_EXISTING,
+			FILE_FLAG_SEQUENTIAL_SCAN,
+			nullptr);
 		if (hSrc == INVALID_HANDLE_VALUE)
 		{
 			hardError = true;
@@ -953,8 +1144,14 @@ private:
 			if (!parent.empty()) CreateDirectoryTree(parent);
 		}
 
-		HANDLE hDst = CreateFileW(finalDst.c_str(), GENERIC_WRITE, 0,
-			nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+		HANDLE hDst = CreateFileW(
+			finalDst.c_str(),
+			GENERIC_WRITE,
+			0,
+			nullptr,
+			CREATE_ALWAYS,
+			FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+			nullptr);
 		if (hDst == INVALID_HANDLE_VALUE)
 		{
 			CloseHandle(hSrc);
@@ -982,19 +1179,33 @@ private:
 		bool ioError  = false;
 		for (;;)
 		{
-			if (AbortIfNeeded(task)) { canceled = true; break; }
+			if (AbortIfNeeded(task))
+			{
+				canceled = true;
+				break;
+			}
 			DWORD bytesRead = 0;
-			if (!ReadFile(hSrc, buffer, static_cast<DWORD>(kCopyBufferSize), &bytesRead, nullptr))
+			if (!ReadFile(
+				hSrc,
+				buffer,
+				static_cast<DWORD>(kCopyBufferSize),
+				&bytesRead,
+				nullptr))
 			{
 				ioError = true;
 				break;
 			}
-			if (bytesRead == 0) break;  // EOF
+			if (bytesRead == 0) break; // EOF
 			DWORD written = 0;
-			DWORD offset = 0;
+			DWORD offset  = 0;
 			while (offset < bytesRead)
 			{
-				if (!WriteFile(hDst, buffer + offset, bytesRead - offset, &written, nullptr))
+				if (!WriteFile(
+					hDst,
+					buffer + offset,
+					bytesRead - offset,
+					&written,
+					nullptr))
 				{
 					ioError = true;
 					break;
@@ -1004,7 +1215,11 @@ private:
 				// Rate sampling doubles as the progress-post throttle: the UI
 				// hears about movement at ~20 Hz, never per-write.
 				SampleSpeedAndPost(task);
-				if (AbortIfNeeded(task)) { canceled = true; break; }
+				if (AbortIfNeeded(task))
+				{
+					canceled = true;
+					break;
+				}
 			}
 			if (canceled || ioError) break;
 		}
@@ -1034,10 +1249,10 @@ private:
 		return true;
 	}
 
-	static void CreateDirectoryTree(const std::wstring& dir)
+	static void CreateDirectoryTree(const std::wstring &dir)
 	{
 		// Iterative ancestor walk: create the shallowest missing parent first.
-		std::wstring probe = dir;
+		std::wstring              probe = dir;
 		std::vector<std::wstring> missing;
 		while (!probe.empty())
 		{
@@ -1054,16 +1269,17 @@ private:
 
 	// Directory skeleton pass: creates every destination directory BEFORE any
 	// file copies so empty trees survive and nested parents always exist.
-	void BuildDestinationSkeleton(Task& task, const std::vector<ScanRoot>& roots)
+	void BuildDestinationSkeleton(Task &task, const std::vector<ScanRoot> &roots)
 	{
 		CreateDirectoryTree(task.destDir);
-		for (const auto& root : roots)
+		for (const auto &root: roots)
 		{
-			for (const auto& entry : root.entries)
+			for (const auto &entry: root.entries)
 			{
 				if (!entry.isDirectory) continue;
 				const std::wstring rel = entry.relPath.empty()
-					? root.destLeaf : root.destLeaf + L"\\" + entry.relPath;
+					                         ? root.destLeaf
+					                         : root.destLeaf + L"\\" + entry.relPath;
 				CreateDirectoryTree(JoinPath(task.destDir, rel));
 				task.doneItems.fetch_add(1);
 			}
@@ -1071,19 +1287,26 @@ private:
 	}
 
 	// Expands roots into flat copy jobs partitioned by the 4 MiB threshold.
-	void CollectCopyJobs(const std::vector<ScanRoot>& roots, const std::wstring& destDir,
-		std::vector<CopyJob>& smallJobs, std::vector<CopyJob>& largeJobs)
+	void CollectCopyJobs(
+		const std::vector<ScanRoot> &roots,
+		const std::wstring &         destDir,
+		std::vector<CopyJob> &       smallJobs,
+		std::vector<CopyJob> &       largeJobs)
 	{
-		for (const auto& root : roots)
+		for (const auto &root: roots)
 		{
-			for (const auto& entry : root.entries)
+			for (const auto &entry: root.entries)
 			{
 				if (entry.isDirectory) continue;
 				CopyJob job{};
-				job.src  = entry.relPath.empty() ? root.sourcePath
-					: root.sourcePath + L"\\" + entry.relPath;
-				job.dst  = JoinPath(destDir, entry.relPath.empty()
-					? root.destLeaf : root.destLeaf + L"\\" + entry.relPath);
+				job.src = entry.relPath.empty()
+					          ? root.sourcePath
+					          : root.sourcePath + L"\\" + entry.relPath;
+				job.dst = JoinPath(
+					destDir,
+					entry.relPath.empty()
+						? root.destLeaf
+						: root.destLeaf + L"\\" + entry.relPath);
 				job.size = entry.size;
 				if (entry.size >= kSmallFileBytes) largeJobs.push_back(std::move(job));
 				else smallJobs.push_back(std::move(job));
@@ -1094,7 +1317,7 @@ private:
 	// The copy/move engine: scan → skeleton → parallel small-file pool →
 	// serial large-file stream → move-source cleanup. Runs entirely on the
 	// scheduler thread; workers are per-task transients joined before return.
-	void RunCopyMoveTask(Task& task)
+	void RunCopyMoveTask(Task &task)
 	{
 		std::vector<ScanRoot> roots;
 		task.ctrlState.store(static_cast<int>(TransferStatus::Scanning));
@@ -1103,7 +1326,11 @@ private:
 
 		if (!scanOk || roots.empty())
 		{
-			FinishTask(task, scanOk && roots.empty() ? TransferStatus::Completed : TransferStatus::Canceled);
+			FinishTask(
+				task,
+				scanOk && roots.empty()
+					? TransferStatus::Completed
+					: TransferStatus::Canceled);
 			return;
 		}
 
@@ -1118,9 +1345,10 @@ private:
 		// Small-file pool: four workers steal indices off one atomic counter.
 		std::atomic<size_t> next{0};
 		std::atomic<bool>   poolError{false};
-		auto copyBuffer = std::make_unique<char[]>(kCopyBufferSize);
+		auto                copyBuffer = std::make_unique<char[]>(kCopyBufferSize);
 
-		auto workerBody = [&] {
+		auto workerBody = [&]
+		{
 			auto buffer = std::make_unique<char[]>(kCopyBufferSize);
 			for (;;)
 			{
@@ -1128,7 +1356,12 @@ private:
 				const size_t index = next.fetch_add(1);
 				if (index >= smallJobs.size()) return;
 				bool hardError = false;
-				CopyOneFile(task, smallJobs[index].src, smallJobs[index].dst, buffer.get(), hardError);
+				CopyOneFile(
+					task,
+					smallJobs[index].src,
+					smallJobs[index].dst,
+					buffer.get(),
+					hardError);
 				if (hardError) poolError.store(true);
 			}
 		};
@@ -1137,13 +1370,13 @@ private:
 		pool.reserve(kWorkerCount);
 		for (int i = 0; i < kWorkerCount; ++i)
 			pool.emplace_back(workerBody);
-		for (auto& worker : pool)
+		for (auto &worker: pool)
 			worker.join();
 
 		// Large files stream serially through the scheduler's own buffer.
 		if (!task.cancelRequested.load())
 		{
-			for (const auto& job : largeJobs)
+			for (const auto &job: largeJobs)
 			{
 				if (task.cancelRequested.load()) break;
 				bool hardError = false;
@@ -1161,11 +1394,12 @@ private:
 		// Move semantics: sources only disappear once their copy is complete.
 		if (task.kind == TransferKind::Move)
 		{
-			for (const auto& src : task.sources)
+			for (const auto &src: task.sources)
 				DeleteTreeRecursive(src);
 		}
 
-		const bool partial = poolError.load() || [&] {
+		const bool partial = poolError.load() || [&]
+		{
 			std::lock_guard textLock(task.textMutex);
 			return task.failedItems;
 		}();
@@ -1181,21 +1415,27 @@ private:
 	// Same-volume move fast path: one rename per top-level item, O(1) each.
 	// Returns false when the volume check fails and the caller must fall back
 	// to copy+delete. Cross-volume moves never reach this path.
-	bool TryFastMove(Task& task)
+	bool TryFastMove(Task &task)
 	{
-		for (const auto& src : task.sources)
+		for (const auto &src: task.sources)
 		{
 			if (AbortIfNeeded(task)) return false;
 
 			std::wstring leaf(LeafName(src));
-			const DWORD attrs = GetFileAttributesW(src.c_str());
-			const bool isDir = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+			const DWORD  attrs = GetFileAttributesW(src.c_str());
+			const bool   isDir = attrs != INVALID_FILE_ATTRIBUTES && (attrs &
+				FILE_ATTRIBUTE_DIRECTORY) != 0;
 			std::wstring dstLeaf = leaf;
-			std::wstring target = JoinPath(task.destDir, dstLeaf);
+			std::wstring target  = JoinPath(task.destDir, dstLeaf);
 
 			if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES)
 			{
-				const ConflictChoice choice = ResolveCollision(task, task.destDir, dstLeaf, isDir, dstLeaf);
+				const ConflictChoice choice = ResolveCollision(
+					task,
+					task.destDir,
+					dstLeaf,
+					isDir,
+					dstLeaf);
 				if (choice == ConflictChoice::Skip)
 				{
 					if (task.cancelRequested.load()) return false;
@@ -1221,9 +1461,13 @@ private:
 			// Fast moves are effectively instant; count the item and its full
 			// size in one shot so the progress ring flashes straight to done.
 			WIN32_FILE_ATTRIBUTE_DATA info{};
-			uint64_t size = 0;
-			if (!isDir && GetFileAttributesExW(target.c_str(), GetFileExInfoStandard, &info))
-				size = (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+			uint64_t                  size = 0;
+			if (!isDir && GetFileAttributesExW(
+				target.c_str(),
+				GetFileExInfoStandard,
+				&info))
+				size = (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.
+						nFileSizeLow;
 			task.totalBytes.fetch_add(size);
 			task.doneBytes.fetch_add(size);
 			task.totalItems.fetch_add(1);
@@ -1232,7 +1476,7 @@ private:
 		return !task.cancelRequested.load();
 	}
 
-	static bool SameVolumeVerified(const std::wstring& a, const std::wstring& b)
+	static bool SameVolumeVerified(const std::wstring &a, const std::wstring &b)
 	{
 		// String-level heuristic first (cheap), then the real volume root via
 		// GetVolumePathNameW — junctions and mount points can lie about the
@@ -1249,13 +1493,13 @@ private:
 
 	// --- delete engine (IFileOperation, fully silent) ------------------------------
 
-	void RunDeleteTask(Task& task)
+	void RunDeleteTask(Task &task)
 	{
 		task.ctrlState.store(static_cast<int>(TransferStatus::Scanning));
 		NotifyUpdate();
 
 		// Totals up-front: the sink's percentage stream multiplies into them.
-		for (const auto& src : task.sources)
+		for (const auto &src: task.sources)
 		{
 			const DWORD attrs = GetFileAttributesW(src.c_str());
 			if (attrs == INVALID_FILE_ATTRIBUTES) continue;
@@ -1269,7 +1513,8 @@ private:
 				WIN32_FILE_ATTRIBUTE_DATA info{};
 				if (GetFileAttributesExW(src.c_str(), GetFileExInfoStandard, &info))
 					task.totalBytes.fetch_add(
-						(static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow);
+						(static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.
+						nFileSizeLow);
 				task.totalItems.fetch_add(1);
 			}
 		}
@@ -1283,9 +1528,12 @@ private:
 		NotifyUpdate();
 
 		Microsoft::WRL::ComPtr<IFileOperation> operation;
-		HRESULT hr = CoCreateInstance(transfer_detail::kClsIdFileOperation, nullptr,
-			CLSCTX_INPROC_SERVER, transfer_detail::kIidIFileOperation,
-			reinterpret_cast<void**>(operation.GetAddressOf()));
+		HRESULT                                hr = CoCreateInstance(
+			transfer_detail::kClsIdFileOperation,
+			nullptr,
+			CLSCTX_INPROC_SERVER,
+			transfer_detail::kIidIFileOperation,
+			reinterpret_cast<void **>(operation.GetAddressOf()));
 		if (FAILED(hr) || !operation)
 		{
 			std::lock_guard textLock(task.textMutex);
@@ -1294,21 +1542,25 @@ private:
 			return;
 		}
 
-		DWORD flags = FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_NOCONFIRMMKDIR;
+		DWORD flags = FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI |
+				FOF_NOCONFIRMMKDIR;
 		if (task.kind == TransferKind::Trash)
 			flags |= FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE;
 		operation->SetOperationFlags(flags);
 
 		// Progress sink: item counts and the abort/pause plumbing live here.
-		auto* sink = new transfer_detail::DeleteSink(task, notifyHwnd_);
+		auto *sink       = new transfer_detail::DeleteSink(task, notifyHwnd_);
 		DWORD sinkCookie = 0;
 		operation->Advise(sink, &sinkCookie);
 
 		int staged = 0;
-		for (const auto& src : task.sources)
+		for (const auto &src: task.sources)
 		{
 			Microsoft::WRL::ComPtr<IShellItem> item;
-			if (SUCCEEDED(SHCreateItemFromParsingName(src.c_str(), nullptr,
+			if (SUCCEEDED(
+				SHCreateItemFromParsingName(
+					src.c_str(),
+					nullptr,
 					IID_PPV_ARGS(item.GetAddressOf()))) && item)
 			{
 				operation->DeleteItem(item.Get(), nullptr);
@@ -1347,12 +1599,12 @@ private:
 	// --- shared task lifecycle ------------------------------------------------
 
 	// Terminal transition: state store, mutated-directory harvest, UI nudge.
-	void FinishTask(Task& task, TransferStatus terminal)
+	void FinishTask(Task &task, TransferStatus terminal)
 	{
 		task.ctrlState.store(static_cast<int>(terminal));
 
 		if (!task.destDir.empty()) RecordMutation(task.destDir);
-		for (const auto& src : task.sources)
+		for (const auto &src: task.sources)
 			RecordMutation(TransferParentDirRef(src));
 		NotifyMutated();
 		NotifyUpdate();
@@ -1361,14 +1613,17 @@ private:
 	// Progress-rate sampling with a built-in ~20 Hz post throttle. Any engine
 	// thread may call this after bumping doneBytes; the CAS guarantees a
 	// single sampler per window and textMutex serializes the EMA math.
-	void SampleSpeedAndPost(Task& task)
+	void SampleSpeedAndPost(Task &task)
 	{
 		using namespace std::chrono;
 		const int64_t now = duration_cast<nanoseconds>(
 			steady_clock::now().time_since_epoch()).count();
 		int64_t prev = task.lastSampleNanos.load(std::memory_order_relaxed);
 		if (now - prev < 50000000) return;
-		if (!task.lastSampleNanos.compare_exchange_strong(prev, now, std::memory_order_relaxed))
+		if (!task.lastSampleNanos.compare_exchange_strong(
+			prev,
+			now,
+			std::memory_order_relaxed))
 			return;
 		{
 			std::lock_guard textLock(task.textMutex);
@@ -1389,17 +1644,22 @@ private:
 			std::shared_ptr<Task> active;
 			{
 				std::unique_lock lock(mutex_);
-				cv_.wait(lock, [&] {
-					if (stopping_) return true;
-					for (const auto& task : tasks_)
-						if (task->ctrlState.load() == static_cast<int>(TransferStatus::Queued))
-							return true;
-					return false;
-				});
+				cv_.wait(
+					lock,
+					[&]
+					{
+						if (stopping_) return true;
+						for (const auto &task: tasks_)
+							if (task->ctrlState.load() == static_cast<int>(
+								TransferStatus::Queued))
+								return true;
+						return false;
+					});
 				if (stopping_) break;
-				for (auto& task : tasks_)
+				for (auto &task: tasks_)
 				{
-					if (task->ctrlState.load() == static_cast<int>(TransferStatus::Queued))
+					if (task->ctrlState.load() == static_cast<int>(
+						TransferStatus::Queued))
 					{
 						if (task->cancelRequested.load())
 						{
@@ -1417,7 +1677,7 @@ private:
 			}
 			if (!active) continue;
 
-			Task& task = *active;
+			Task &task = *active;
 			{
 				std::lock_guard textLock(task.textMutex);
 				task.speed.Reset();
@@ -1425,11 +1685,14 @@ private:
 			}
 			task.lastSampleNanos.store(0, std::memory_order_relaxed);
 
-			if (task.kind == TransferKind::Trash || task.kind == TransferKind::PermanentDelete)
+			if (task.kind == TransferKind::Trash || task.kind ==
+				TransferKind::PermanentDelete)
 			{
 				RunDeleteTask(task);
 			}
-			else if (task.kind == TransferKind::Move && SameVolumeVerified(task.sources.front(), task.destDir))
+			else if (task.kind == TransferKind::Move && SameVolumeVerified(
+				task.sources.front(),
+				task.destDir))
 			{
 				task.ctrlState.store(static_cast<int>(TransferStatus::Running));
 				NotifyUpdate();
@@ -1445,7 +1708,9 @@ private:
 						std::lock_guard textLock(task.textMutex);
 						partial = task.failedItems;
 					}
-					FinishTask(task, partial ? TransferStatus::Failed : TransferStatus::Completed);
+					FinishTask(
+						task,
+						partial ? TransferStatus::Failed : TransferStatus::Completed);
 				}
 			}
 			else
@@ -1457,16 +1722,16 @@ private:
 		CoUninitialize();
 	}
 
-	mutable std::mutex       mutex_;
-	std::condition_variable  cv_;
-	std::vector<std::shared_ptr<Task>> tasks_;
-	std::thread              scheduler_;
-	HWND                     notifyHwnd_{nullptr};
-	uint64_t                 nextId_{1};
-	bool                     stopping_{false};
+	mutable std::mutex                  mutex_;
+	std::condition_variable             cv_;
+	std::vector<std::shared_ptr<Task> > tasks_;
+	std::thread                         scheduler_;
+	HWND                                notifyHwnd_{nullptr};
+	uint64_t                            nextId_{1};
+	bool                                stopping_{false};
 
-	std::mutex               mutatedMutex_;
-	std::set<std::wstring>   mutated_;
+	std::mutex             mutatedMutex_;
+	std::set<std::wstring> mutated_;
 };
 
 // (the sink now lives inside transfer_detail, next to the task struct)

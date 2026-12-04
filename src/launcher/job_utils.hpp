@@ -10,7 +10,11 @@ inline HANDLE CreateKillOnCloseJob()
 
 	JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
 	jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-	if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli)))
+	if (!SetInformationJobObject(
+		job,
+		JobObjectExtendedLimitInformation,
+		&jeli,
+		sizeof(jeli)))
 	{
 		CloseHandle(job);
 		return nullptr;
@@ -19,7 +23,7 @@ inline HANDLE CreateKillOnCloseJob()
 }
 
 /// Terminate every active process in the job tree, wait briefly for kernel teardown, and close the handle.
-inline void CloseAndDrainJob(HANDLE& job, DWORD waitMs = 2000)
+inline void CloseAndDrainJob(HANDLE &job, DWORD waitMs = 2000)
 {
 	if (!job)
 		return;
@@ -29,7 +33,12 @@ inline void CloseAndDrainJob(HANDLE& job, DWORD waitMs = 2000)
 	for (;;)
 	{
 		JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info{};
-		if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &info, sizeof(info), nullptr)
+		if (!QueryInformationJobObject(
+				job,
+				JobObjectBasicAccountingInformation,
+				&info,
+				sizeof(info),
+				nullptr)
 			|| info.ActiveProcesses == 0
 			|| GetTickCount64() >= deadline)
 		{

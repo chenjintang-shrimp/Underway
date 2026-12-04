@@ -37,8 +37,8 @@ import files.props_model;
 //               for DOMAIN\user queries.
 // ---------------------------------------------------------------------------
 
-export inline constexpr UINT WM_APP_FILES_PROPS_ACL         = WM_APP + 47;
-export inline constexpr UINT WM_APP_FILES_PROPS_PRINCIPALS  = WM_APP + 48;
+export inline constexpr UINT WM_APP_FILES_PROPS_ACL        = WM_APP + 47;
+export inline constexpr UINT WM_APP_FILES_PROPS_PRINCIPALS = WM_APP + 48;
 
 // --- ACE model ------------------------------------------------------------------
 
@@ -48,21 +48,21 @@ export struct AceEntry
 	uint32_t     mask{0};
 	bool         isDeny{false};
 	bool         inherited{false};
-	uint8_t      aceFlags{0};       // inheritance/propagation byte
+	uint8_t      aceFlags{0}; // inheritance/propagation byte
 };
 
 export struct SecuritySnapshot
 {
-	bool         ok{false};
-	uint32_t     errorCode{0};
+	bool ok{false};
+	uint32_t errorCode{0};
 	std::wstring errorText;
 	std::wstring ownerSid;
 	std::wstring ownerName;
-	bool         inheritFromParent{true};   // SE_DACL_PROTECTED cleared
-	std::vector<AceEntry> aces;             // canonical parse order preserved
-	std::vector<PrincipalAccessRow> rows;   // merged per-SID tri-state surface
-	std::vector<uint8_t> selfRelativeBlob;  // exact pre-image for the undo stack
-	std::wstring selfSid;                   // current token user
+	bool inheritFromParent{true}; // SE_DACL_PROTECTED cleared
+	std::vector<AceEntry> aces; // canonical parse order preserved
+	std::vector<PrincipalAccessRow> rows; // merged per-SID tri-state surface
+	std::vector<uint8_t> selfRelativeBlob; // exact pre-image for the undo stack
+	std::wstring selfSid; // current token user
 	std::vector<std::wstring> selfGroupSids;
 };
 
@@ -72,12 +72,17 @@ export inline uint8_t ScopeToAceFlags(AclScope scope)
 {
 	switch (scope)
 	{
-	case AclScope::ThisAndSubfoldersAndFiles: return CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE;
-	case AclScope::ThisAndSubfolders:         return CONTAINER_INHERIT_ACE;
-	case AclScope::ThisAndFiles:              return OBJECT_INHERIT_ACE;
-	case AclScope::SubfoldersAndFilesOnly:    return CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE | INHERIT_ONLY_ACE;
-	case AclScope::ThisOnly:
-	default:                                  return 0;
+		case AclScope::ThisAndSubfoldersAndFiles:
+			return CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE;
+		case AclScope::ThisAndSubfolders:
+			return CONTAINER_INHERIT_ACE;
+		case AclScope::ThisAndFiles:
+			return OBJECT_INHERIT_ACE;
+		case AclScope::SubfoldersAndFilesOnly:
+			return CONTAINER_INHERIT_ACE | OBJECT_INHERIT_ACE | INHERIT_ONLY_ACE;
+		case AclScope::ThisOnly:
+		default:
+			return 0;
 	}
 }
 
@@ -86,39 +91,41 @@ export inline AclScope AceFlagsToScope(uint8_t flags)
 	const bool ci = (flags & CONTAINER_INHERIT_ACE) != 0;
 	const bool oi = (flags & OBJECT_INHERIT_ACE) != 0;
 	const bool io = (flags & INHERIT_ONLY_ACE) != 0;
-	if (ci && oi) return io ? AclScope::SubfoldersAndFilesOnly : AclScope::ThisAndSubfoldersAndFiles;
-	if (ci)       return AclScope::ThisAndSubfolders;
-	if (oi)       return AclScope::ThisAndFiles;
+	if (ci && oi) return io
+		                     ? AclScope::SubfoldersAndFilesOnly
+		                     : AclScope::ThisAndSubfoldersAndFiles;
+	if (ci) return AclScope::ThisAndSubfolders;
+	if (oi) return AclScope::ThisAndFiles;
 	return AclScope::ThisOnly;
 }
 
 // Canonical Windows ordering: explicit deny, explicit allow, inherited deny,
 // inherited allow — stable within each class. Non-canonical DACLs evaluate
 // incorrectly in the kernel (order-dependent), so every rebuild sorts.
-export inline std::vector<AceEntry> CanonicalAceSort(const std::vector<AceEntry>& in)
+export inline std::vector<AceEntry> CanonicalAceSort(const std::vector<AceEntry> &in)
 {
 	std::vector<AceEntry> out;
 	out.reserve(in.size());
-	auto cls = [](const AceEntry& e)
+	auto cls = [](const AceEntry &e)
 	{
-		if (!e.inherited && e.isDeny)  return 0;
+		if (!e.inherited && e.isDeny) return 0;
 		if (!e.inherited && !e.isDeny) return 1;
-		if (e.inherited  && e.isDeny)  return 2;
+		if (e.inherited && e.isDeny) return 2;
 		return 3;
 	};
 	for (int c = 0; c < 4; ++c)
-		for (const auto& e : in)
+		for (const auto &e: in)
 			if (cls(e) == c) out.push_back(e);
 	return out;
 }
 
 // Hex codec for binary job payloads (self-relative SD blobs).
-export inline std::wstring BytesToHex(const std::vector<uint8_t>& bytes)
+export inline std::wstring BytesToHex(const std::vector<uint8_t> &bytes)
 {
 	static constexpr wchar_t kHex[] = L"0123456789abcdef";
-	std::wstring out;
+	std::wstring             out;
 	out.reserve(bytes.size() * 2);
-	for (uint8_t b : bytes)
+	for (uint8_t b: bytes)
 	{
 		out += kHex[b >> 4];
 		out += kHex[b & 0xF];
@@ -151,43 +158,57 @@ export inline std::vector<uint8_t> HexToBytes(std::wstring_view hex)
 
 export enum class AclJobOp : int
 {
-	TakeOwner     = 1,   // seize ownership with the current user
-	SetOwner      = 2,   // set owner to `sid`
-	SetDacl       = 3,   // write blob DACL + protection state
-	RestoreSd     = 4,   // undo: blob owner+DACL, exact restoration
-	SetAttributes = 5,   // batch read-only/hidden write across `paths`
+	TakeOwner     = 1, // seize ownership with the current user
+	SetOwner      = 2, // set owner to `sid`
+	SetDacl       = 3, // write blob DACL + protection state
+	RestoreSd     = 4, // undo: blob owner+DACL, exact restoration
+	SetAttributes = 5, // batch read-only/hidden write across `paths`
 };
 
 export struct AclJob
 {
-	AclJobOp     op{AclJobOp::SetDacl};
-	std::vector<std::wstring> paths;        // op 1-4 use paths[0]; op 5 uses all
-	std::wstring sid;                       // SetOwner target
-	std::vector<uint8_t> blob;              // SetDacl / RestoreSd payload
-	bool         recursive{false};          // SetOwner/TakeOwner: subcontainers
-	bool         daclProtected{false};      // protection bit to apply
-	bool         includeOwner{false};       // RestoreSd: restore owner too
-	bool         readOnly{false}, hidden{false};
-	bool         setReadOnly{false}, setHidden{false};  // which bits op 5 writes
+	AclJobOp op{AclJobOp::SetDacl};
+	std::vector<std::wstring> paths; // op 1-4 use paths[0]; op 5 uses all
+	std::wstring sid; // SetOwner target
+	std::vector<uint8_t> blob; // SetDacl / RestoreSd payload
+	bool recursive{false}; // SetOwner/TakeOwner: subcontainers
+	bool daclProtected{false}; // protection bit to apply
+	bool includeOwner{false}; // RestoreSd: restore owner too
+	bool readOnly{false}, hidden{false};
+	bool setReadOnly{false}, setHidden{false}; // which bits op 5 writes
 };
 
 // Line-based serialization — values never contain newlines (paths) or are
 // hex (blob). UTF-8 on disk, one key per line, repeatable `path=`.
-export inline std::string SerializeAclJob(const AclJob& job)
+export inline std::string SerializeAclJob(const AclJob &job)
 {
 	auto utf8 = [](std::wstring_view w)
 	{
 		if (w.empty()) return std::string{};
-		const int need = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
-			nullptr, 0, nullptr, nullptr);
+		const int need = WideCharToMultiByte(
+			CP_UTF8,
+			0,
+			w.data(),
+			static_cast<int>(w.size()),
+			nullptr,
+			0,
+			nullptr,
+			nullptr);
 		std::string out(static_cast<size_t>(need), '\0');
-		WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
-			out.data(), need, nullptr, nullptr);
+		WideCharToMultiByte(
+			CP_UTF8,
+			0,
+			w.data(),
+			static_cast<int>(w.size()),
+			out.data(),
+			need,
+			nullptr,
+			nullptr);
 		return out;
 	};
 	std::string out;
 	out += "op=" + std::to_string(static_cast<int>(job.op)) + "\n";
-	for (const auto& p : job.paths)
+	for (const auto &p: job.paths)
 	{
 		out += "path=";
 		out += utf8(p);
@@ -220,41 +241,56 @@ export inline std::optional<AclJob> ParseAclJob(std::string_view text)
 	auto wide = [](std::string_view s)
 	{
 		if (s.empty()) return std::wstring{};
-		const int need = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()),
-			nullptr, 0);
+		const int need = MultiByteToWideChar(
+			CP_UTF8,
+			0,
+			s.data(),
+			static_cast<int>(s.size()),
+			nullptr,
+			0);
 		std::wstring out(static_cast<size_t>(need), L'\0');
-		MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()),
-			out.data(), need);
+		MultiByteToWideChar(
+			CP_UTF8,
+			0,
+			s.data(),
+			static_cast<int>(s.size()),
+			out.data(),
+			need);
 		return out;
 	};
 	AclJob job;
-	bool sawOp = false;
-	size_t pos = 0;
+	bool   sawOp = false;
+	size_t pos   = 0;
 	while (pos < text.size())
 	{
-		const size_t end = text.find('\n', pos);
-		const std::string_view line = text.substr(pos, end == std::string_view::npos ? end : end - pos);
-		pos = end == std::string_view::npos ? text.size() : end + 1;
+		const size_t           end  = text.find('\n', pos);
+		const std::string_view line = text.substr(
+			pos,
+			end == std::string_view::npos ? end : end - pos);
+		pos             = end == std::string_view::npos ? text.size() : end + 1;
 		const size_t eq = line.find('=');
 		if (eq == std::string_view::npos) continue;
-		const std::string_view key = line.substr(0, eq);
-		const std::string_view val = line.substr(eq + 1);
-		auto truthy = [&] { return val == "1"; };
+		const std::string_view key    = line.substr(0, eq);
+		const std::string_view val    = line.substr(eq + 1);
+		auto                   truthy = [&]
+		{
+			return val == "1";
+		};
 		if (key == "op")
 		{
 			job.op = static_cast<AclJobOp>(atoi(std::string(val).c_str()));
-			sawOp = true;
+			sawOp  = true;
 		}
-		else if (key == "path")          job.paths.push_back(wide(val));
-		else if (key == "sid")           job.sid = wide(val);
-		else if (key == "blob")          job.blob = HexToBytes(wide(val));
-		else if (key == "recursive")     job.recursive = truthy();
-		else if (key == "protected")     job.daclProtected = truthy();
-		else if (key == "includeowner")  job.includeOwner = truthy();
-		else if (key == "readonly")      job.readOnly = truthy();
-		else if (key == "hidden")        job.hidden = truthy();
-		else if (key == "setreadonly")   job.setReadOnly = truthy();
-		else if (key == "sethidden")     job.setHidden = truthy();
+		else if (key == "path") job.paths.push_back(wide(val));
+		else if (key == "sid") job.sid = wide(val);
+		else if (key == "blob") job.blob = HexToBytes(wide(val));
+		else if (key == "recursive") job.recursive = truthy();
+		else if (key == "protected") job.daclProtected = truthy();
+		else if (key == "includeowner") job.includeOwner = truthy();
+		else if (key == "readonly") job.readOnly = truthy();
+		else if (key == "hidden") job.hidden = truthy();
+		else if (key == "setreadonly") job.setReadOnly = truthy();
+		else if (key == "sethidden") job.setHidden = truthy();
 	}
 	if (!sawOp || job.paths.empty()) return std::nullopt;
 	return job;
@@ -266,18 +302,18 @@ namespace acl_detail
 {
 	inline std::wstring SidToString(PSID sid)
 	{
-		wchar_t* str = nullptr;
+		wchar_t *str = nullptr;
 		if (!ConvertSidToStringSidW(sid, &str)) return {};
 		std::wstring out(str);
 		LocalFree(str);
 		return out;
 	}
 
-	inline std::vector<uint8_t> SidBytesFromString(const std::wstring& sidString)
+	inline std::vector<uint8_t> SidBytesFromString(const std::wstring &sidString)
 	{
 		PSID sid = nullptr;
 		if (!ConvertStringSidToSidW(sidString.c_str(), &sid)) return {};
-		const DWORD len = GetLengthSid(sid);
+		const DWORD          len = GetLengthSid(sid);
 		std::vector<uint8_t> out(len);
 		memcpy(out.data(), sid, len);
 		LocalFree(sid);
@@ -286,17 +322,22 @@ namespace acl_detail
 
 	// Resolve one SID to "DOMAIN\name" parts. Unknown SIDs surface as their
 	// string form — the row must never go blank.
-	inline void ResolveSid(PSID sid, std::wstring& outName, std::wstring& outDomain, bool& outIsGroup)
+	inline void ResolveSid(
+		PSID          sid,
+		std::wstring &outName,
+		std::wstring &outDomain,
+		bool &        outIsGroup)
 	{
-		wchar_t name[256]{}, domain[256]{};
-		DWORD nameLen = static_cast<DWORD>(std::size(name));
-		DWORD domLen  = static_cast<DWORD>(std::size(domain));
+		wchar_t      name[256]{}, domain[256]{};
+		DWORD        nameLen = static_cast<DWORD>(std::size(name));
+		DWORD        domLen  = static_cast<DWORD>(std::size(domain));
 		SID_NAME_USE use{};
 		if (LookupAccountSidW(nullptr, sid, name, &nameLen, domain, &domLen, &use))
 		{
-			outName   = name;
-			outDomain = domain;
-			outIsGroup = use == SidTypeGroup || use == SidTypeWellKnownGroup || use == SidTypeAlias;
+			outName    = name;
+			outDomain  = domain;
+			outIsGroup = use == SidTypeGroup || use == SidTypeWellKnownGroup || use ==
+					SidTypeAlias;
 		}
 		else
 		{
@@ -306,21 +347,30 @@ namespace acl_detail
 		}
 	}
 
-	inline bool EnablePrivilege(const wchar_t* name)
+	inline bool EnablePrivilege(const wchar_t *name)
 	{
 		HANDLE token = nullptr;
-		if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token))
+		if (!OpenProcessToken(
+			GetCurrentProcess(),
+			TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+			&token))
 			return false;
 		LUID luid{};
 		bool ok = LookupPrivilegeValueW(nullptr, name, &luid) != FALSE;
 		if (ok)
 		{
 			TOKEN_PRIVILEGES tp{};
-			tp.PrivilegeCount = 1;
-			tp.Privileges[0].Luid = luid;
+			tp.PrivilegeCount           = 1;
+			tp.Privileges[0].Luid       = luid;
 			tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-			ok = AdjustTokenPrivileges(token, FALSE, &tp, sizeof(tp), nullptr, nullptr) != FALSE &&
-				GetLastError() == ERROR_SUCCESS;
+			ok                          = AdjustTokenPrivileges(
+						token,
+						FALSE,
+						&tp,
+						sizeof(tp),
+						nullptr,
+						nullptr) != FALSE &&
+					GetLastError() == ERROR_SUCCESS;
 		}
 		CloseHandle(token);
 		return ok;
@@ -329,20 +379,31 @@ namespace acl_detail
 
 // Current token user SID + every group SID (incl. Everyone and the logon
 // SID). Feeds the self-lockout guard.
-export inline bool QueryCurrentUserSids(std::wstring& userSid, std::vector<std::wstring>& groupSids)
+export inline bool QueryCurrentUserSids(
+	std::wstring &             userSid,
+	std::vector<std::wstring> &groupSids)
 {
 	userSid.clear();
 	groupSids.clear();
 	HANDLE token = nullptr;
 	if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
-	struct TokenGuard { HANDLE h; ~TokenGuard() { CloseHandle(h); } } guard{token};
+	struct TokenGuard
+	{
+		HANDLE h;
+
+		~TokenGuard()
+		{
+			CloseHandle(h);
+		}
+	} guard{token};
 
 	DWORD need = 0;
 	GetTokenInformation(token, TokenUser, nullptr, 0, &need);
 	if (need == 0) return false;
 	std::vector<uint8_t> buf(need);
 	if (!GetTokenInformation(token, TokenUser, buf.data(), need, &need)) return false;
-	userSid = acl_detail::SidToString(reinterpret_cast<TOKEN_USER*>(buf.data())->User.Sid);
+	userSid = acl_detail::SidToString(
+		reinterpret_cast<TOKEN_USER *>(buf.data())->User.Sid);
 
 	need = 0;
 	GetTokenInformation(token, TokenGroups, nullptr, 0, &need);
@@ -351,7 +412,7 @@ export inline bool QueryCurrentUserSids(std::wstring& userSid, std::vector<std::
 		std::vector<uint8_t> gbuf(need);
 		if (GetTokenInformation(token, TokenGroups, gbuf.data(), need, &need))
 		{
-			const auto* groups = reinterpret_cast<TOKEN_GROUPS*>(gbuf.data());
+			const auto *groups = reinterpret_cast<TOKEN_GROUPS *>(gbuf.data());
 			for (DWORD i = 0; i < groups->GroupCount; ++i)
 			{
 				std::wstring sid = acl_detail::SidToString(groups->Groups[i].Sid);
@@ -364,23 +425,35 @@ export inline bool QueryCurrentUserSids(std::wstring& userSid, std::vector<std::
 
 // Read owner + DACL (+ control) of one file-system object into a snapshot.
 // Pure read — never prompts, never mutates.
-export inline SecuritySnapshot LoadSecuritySnapshot(const std::wstring& path)
+export inline SecuritySnapshot LoadSecuritySnapshot(const std::wstring &path)
 {
 	SecuritySnapshot snap{};
 	QueryCurrentUserSids(snap.selfSid, snap.selfGroupSids);
 
-	PSID ownerSid = nullptr;
-	PACL dacl     = nullptr;
-	PSECURITY_DESCRIPTOR sd = nullptr;
-	const DWORD rc = GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT,
+	PSID                 ownerSid = nullptr;
+	PACL                 dacl     = nullptr;
+	PSECURITY_DESCRIPTOR sd       = nullptr;
+	const DWORD          rc       = GetNamedSecurityInfoW(
+		path.c_str(),
+		SE_FILE_OBJECT,
 		OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-		&ownerSid, nullptr, &dacl, nullptr, &sd);
+		&ownerSid,
+		nullptr,
+		&dacl,
+		nullptr,
+		&sd);
 	if (rc != ERROR_SUCCESS || !sd)
 	{
 		snap.errorCode = rc;
-		wchar_t* msg = nullptr;
-		FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM,
-			nullptr, rc, 0, reinterpret_cast<LPWSTR>(&msg), 0, nullptr);
+		wchar_t *msg   = nullptr;
+		FormatMessageW(
+			FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM,
+			nullptr,
+			rc,
+			0,
+			reinterpret_cast<LPWSTR>(&msg),
+			0,
+			nullptr);
 		snap.errorText = msg ? msg : L"Unable to read security information";
 		if (msg) LocalFree(msg);
 		while (!snap.errorText.empty() &&
@@ -388,7 +461,15 @@ export inline SecuritySnapshot LoadSecuritySnapshot(const std::wstring& path)
 			snap.errorText.pop_back();
 		return snap;
 	}
-	struct SdGuard { void* p; ~SdGuard() { if (p) LocalFree(p); } } sdGuard{sd};
+	struct SdGuard
+	{
+		void *p;
+
+		~SdGuard()
+		{
+			if (p) LocalFree(p);
+		}
+	} sdGuard{sd};
 
 	// Exact self-relative pre-image for the undo stack. GetNamedSecurityInfo
 	// already hands back a SELF-RELATIVE descriptor (the member pointers
@@ -399,13 +480,13 @@ export inline SecuritySnapshot LoadSecuritySnapshot(const std::wstring& path)
 		const DWORD len = GetSecurityDescriptorLength(sd);
 		if (len)
 		{
-			const auto* bytes = reinterpret_cast<const uint8_t*>(sd);
+			const auto *bytes = reinterpret_cast<const uint8_t *>(sd);
 			snap.selfRelativeBlob.assign(bytes, bytes + len);
 		}
 	}
 
 	SECURITY_DESCRIPTOR_CONTROL control{};
-	DWORD revision = 0;
+	DWORD                       revision = 0;
 	GetSecurityDescriptorControl(sd, &control, &revision);
 	snap.inheritFromParent = (control & SE_DACL_PROTECTED) == 0;
 
@@ -413,7 +494,7 @@ export inline SecuritySnapshot LoadSecuritySnapshot(const std::wstring& path)
 	{
 		snap.ownerSid = acl_detail::SidToString(ownerSid);
 		std::wstring name, domain;
-		bool group = false;
+		bool         group = false;
 		acl_detail::ResolveSid(ownerSid, name, domain, group);
 		snap.ownerName = domain.empty() ? name : (name.empty() ? domain : name);
 		// The spec surfaces bare account names ("SYSTEM"); domain prefixes
@@ -428,17 +509,17 @@ export inline SecuritySnapshot LoadSecuritySnapshot(const std::wstring& path)
 		{
 			for (DWORD i = 0; i < sizeInfo.AceCount; ++i)
 			{
-				void* acePtr = nullptr;
+				void *acePtr = nullptr;
 				if (!GetAce(dacl, i, &acePtr)) continue;
-				const auto* header = static_cast<ACE_HEADER*>(acePtr);
+				const auto *header = static_cast<ACE_HEADER *>(acePtr);
 				if (header->AceType != ACCESS_ALLOWED_ACE_TYPE &&
 					header->AceType != ACCESS_DENIED_ACE_TYPE)
 					continue;
-				const bool deny = header->AceType == ACCESS_DENIED_ACE_TYPE;
-				const auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(acePtr);
-				AceEntry entry;
+				const bool  deny = header->AceType == ACCESS_DENIED_ACE_TYPE;
+				const auto *ace  = static_cast<ACCESS_ALLOWED_ACE *>(acePtr);
+				AceEntry    entry;
 				entry.sidString = acl_detail::SidToString(
-					const_cast<DWORD*>(&ace->SidStart));
+					const_cast<DWORD *>(&ace->SidStart));
 				entry.mask      = ace->Mask;
 				entry.isDeny    = deny;
 				entry.inherited = (header->AceFlags & INHERITED_ACE) != 0;
@@ -451,21 +532,25 @@ export inline SecuritySnapshot LoadSecuritySnapshot(const std::wstring& path)
 
 	// Merge ACEs into one effective row per SID.
 	const bool isDir = (GetFileAttributesW(path.c_str()) & FILE_ATTRIBUTE_DIRECTORY) != 0;
-	for (const auto& ace : snap.aces)
+	for (const auto &ace: snap.aces)
 	{
-		PrincipalAccessRow* row = nullptr;
-		for (auto& cand : snap.rows)
-			if (_wcsicmp(cand.sidString.c_str(), ace.sidString.c_str()) == 0) { row = &cand; break; }
+		PrincipalAccessRow *row = nullptr;
+		for (auto &cand: snap.rows)
+			if (_wcsicmp(cand.sidString.c_str(), ace.sidString.c_str()) == 0)
+			{
+				row = &cand;
+				break;
+			}
 		if (!row)
 		{
 			snap.rows.push_back({});
-			row = &snap.rows.back();
+			row            = &snap.rows.back();
 			row->sidString = ace.sidString;
-			PSID sid = nullptr;
+			PSID sid       = nullptr;
 			if (ConvertStringSidToSidW(ace.sidString.c_str(), &sid))
 			{
 				std::wstring name, domain;
-				bool group = false;
+				bool         group = false;
 				acl_detail::ResolveSid(sid, name, domain, group);
 				row->displayName = name;
 				row->domain      = domain;
@@ -480,20 +565,22 @@ export inline SecuritySnapshot LoadSecuritySnapshot(const std::wstring& path)
 	{
 		std::vector<uint32_t> allowAcc(snap.rows.size(), 0), denyAcc(snap.rows.size(), 0);
 		std::vector<uint32_t> inhAllowAcc(snap.rows.size(), 0);
-		for (const auto& ace : snap.aces)
+		for (const auto &ace: snap.aces)
 		{
 			for (size_t r = 0; r < snap.rows.size(); ++r)
 			{
-				if (_wcsicmp(snap.rows[r].sidString.c_str(), ace.sidString.c_str()) != 0) continue;
-				if (ace.isDeny) denyAcc[r]  |= ace.mask;
-				else            allowAcc[r] |= ace.mask;
+				if (_wcsicmp(
+					snap.rows[r].sidString.c_str(),
+					ace.sidString.c_str()) != 0) continue;
+				if (ace.isDeny) denyAcc[r] |= ace.mask;
+				else allowAcc[r]           |= ace.mask;
 				if (ace.inherited && !ace.isDeny) inhAllowAcc[r] |= ace.mask;
 				break;
 			}
 		}
 		for (size_t r = 0; r < snap.rows.size(); ++r)
 		{
-			snap.rows[r].rights = DecodeAccessMasks(allowAcc[r], denyAcc[r], isDir);
+			snap.rows[r].rights  = DecodeAccessMasks(allowAcc[r], denyAcc[r], isDir);
 			const auto inhRights = DecodeAccessMasks(inhAllowAcc[r], 0, isDir);
 			for (size_t i = 0; i < kAclRightCount; ++i)
 				snap.rows[r].inheritedAllow[i] = inhRights[i] == TriPerm::Allow;
@@ -513,18 +600,21 @@ export inline SecuritySnapshot LoadSecuritySnapshot(const std::wstring& path)
 // The returned blob carries the original owner/group so RestoreSd can also
 // undo ownership changes. Output is empty on any conversion failure.
 export inline std::vector<uint8_t> BuildUpdatedSdBlob(
-	const std::vector<uint8_t>& originalBlob,
-	const std::wstring& targetSid, uint32_t newAllow, uint32_t newDeny, AclScope scope,
-	bool protect)
+	const std::vector<uint8_t> &originalBlob,
+	const std::wstring &        targetSid,
+	uint32_t                    newAllow,
+	uint32_t                    newDeny,
+	AclScope                    scope,
+	bool                        protect)
 {
 	if (originalBlob.size() < sizeof(SECURITY_DESCRIPTOR)) return {};
-	auto* sd = reinterpret_cast<SECURITY_DESCRIPTOR*>(
-		const_cast<uint8_t*>(originalBlob.data()));
+	auto *sd = reinterpret_cast<SECURITY_DESCRIPTOR *>(
+		const_cast<uint8_t *>(originalBlob.data()));
 	if (!IsValidSecurityDescriptor(sd)) return {};
 
-	PSID owner = nullptr, group = nullptr;
-	BOOL present = FALSE, defaulted = FALSE;
-	PACL dacl = nullptr;
+	PSID owner   = nullptr, group     = nullptr;
+	BOOL present = FALSE,   defaulted = FALSE;
+	PACL dacl    = nullptr;
 	GetSecurityDescriptorOwner(sd, &owner, &defaulted);
 	GetSecurityDescriptorGroup(sd, &group, &defaulted);
 	GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted);
@@ -539,22 +629,22 @@ export inline std::vector<uint8_t> BuildUpdatedSdBlob(
 		{
 			for (DWORD i = 0; i < sizeInfo.AceCount; ++i)
 			{
-				void* acePtr = nullptr;
+				void *acePtr = nullptr;
 				if (!GetAce(dacl, i, &acePtr)) continue;
-				const auto* header = static_cast<ACE_HEADER*>(acePtr);
+				const auto *header = static_cast<ACE_HEADER *>(acePtr);
 				if (header->AceType != ACCESS_ALLOWED_ACE_TYPE &&
 					header->AceType != ACCESS_DENIED_ACE_TYPE)
 					continue;
-				const auto* ace = static_cast<ACCESS_ALLOWED_ACE*>(acePtr);
-				AceEntry entry;
+				const auto *ace = static_cast<ACCESS_ALLOWED_ACE *>(acePtr);
+				AceEntry    entry;
 				entry.sidString = acl_detail::SidToString(
-					const_cast<DWORD*>(&ace->SidStart));
+					const_cast<DWORD *>(&ace->SidStart));
 				entry.mask      = ace->Mask;
 				entry.isDeny    = header->AceType == ACCESS_DENIED_ACE_TYPE;
 				entry.inherited = (header->AceFlags & INHERITED_ACE) != 0;
 				entry.aceFlags  = static_cast<uint8_t>(header->AceFlags & 0x0F);
 				const bool drop = !entry.inherited && !targetSid.empty() &&
-					_wcsicmp(entry.sidString.c_str(), targetSid.c_str()) == 0;
+						_wcsicmp(entry.sidString.c_str(), targetSid.c_str()) == 0;
 				if (!drop && !entry.sidString.empty())
 					aces.push_back(std::move(entry));
 			}
@@ -590,23 +680,28 @@ export inline std::vector<uint8_t> BuildUpdatedSdBlob(
 
 	// Compose the new DACL in memory.
 	DWORD aclSize = sizeof(ACL);
-	for (const auto& e : aces)
+	for (const auto &e: aces)
 	{
 		const std::vector<uint8_t> sidBytes = acl_detail::SidBytesFromString(e.sidString);
 		if (sidBytes.empty()) return {};
 		aclSize += sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD) +
-			static_cast<DWORD>(sidBytes.size());
+				static_cast<DWORD>(sidBytes.size());
 		aclSize = (aclSize + 3) & ~3u;
 	}
 	std::vector<uint8_t> aclBuf(aclSize + 8, 0);
-	auto* newAcl = reinterpret_cast<ACL*>(aclBuf.data());
-	if (!InitializeAcl(newAcl, static_cast<DWORD>(aclBuf.size()), ACL_REVISION)) return {};
-	for (const auto& e : aces)
+	auto *               newAcl = reinterpret_cast<ACL *>(aclBuf.data());
+	if (!InitializeAcl(
+		newAcl,
+		static_cast<DWORD>(aclBuf.size()),
+		ACL_REVISION)) return {};
+	for (const auto &e: aces)
 	{
 		const std::vector<uint8_t> sidBytes = acl_detail::SidBytesFromString(e.sidString);
-		PSID sid = nullptr;
+		PSID                       sid      = nullptr;
 		if (!ConvertStringSidToSidW(e.sidString.c_str(), &sid)) return {};
-		const uint8_t flags = static_cast<uint8_t>(e.aceFlags | (e.inherited ? INHERITED_ACE : 0));
+		const uint8_t flags = static_cast<uint8_t>(e.aceFlags | (e.inherited
+			? INHERITED_ACE
+			: 0));
 		BOOL ok;
 		if (e.isDeny)
 			ok = AddAccessDeniedAceEx(newAcl, ACL_REVISION, flags, e.mask, sid);
@@ -618,7 +713,7 @@ export inline std::vector<uint8_t> BuildUpdatedSdBlob(
 
 	// Fresh absolute SD around the same owner/group + new DACL.
 	uint8_t absBuf[4096]{};
-	auto* absSd = reinterpret_cast<SECURITY_DESCRIPTOR*>(absBuf);
+	auto *  absSd = reinterpret_cast<SECURITY_DESCRIPTOR *>(absBuf);
 	if (!InitializeSecurityDescriptor(absSd, SECURITY_DESCRIPTOR_REVISION)) return {};
 	if (owner && !SetSecurityDescriptorOwner(absSd, owner, FALSE)) return {};
 	if (group && !SetSecurityDescriptorGroup(absSd, group, FALSE)) return {};
@@ -629,7 +724,7 @@ export inline std::vector<uint8_t> BuildUpdatedSdBlob(
 	if (!len || len > 1u << 20) return {};
 	std::vector<uint8_t> out(len);
 	if (!MakeSelfRelativeSD(absSd, out.data(), &len)) return {};
-	(void)protect;   // protection is applied through the write flags, not the blob
+	(void) protect; // protection is applied through the write flags, not the blob
 	return out;
 }
 
@@ -637,48 +732,75 @@ export inline std::vector<uint8_t> BuildUpdatedSdBlob(
 //   includeOwner  — also write the owner embedded in the blob (undo only)
 //   protect       — DACL protection state to establish
 // Returns the Win32 error code (ERROR_SUCCESS on success).
-export inline uint32_t WriteSdBlobDirect(const std::wstring& path,
-	std::vector<uint8_t>& blob, bool includeOwner, bool protect)
+export inline uint32_t WriteSdBlobDirect(
+	const std::wstring &  path,
+	std::vector<uint8_t> &blob,
+	bool                  includeOwner,
+	bool                  protect)
 {
 	if (blob.size() < sizeof(SECURITY_DESCRIPTOR)) return ERROR_INVALID_PARAMETER;
-	auto* sd = reinterpret_cast<SECURITY_DESCRIPTOR*>(blob.data());
+	auto *sd = reinterpret_cast<SECURITY_DESCRIPTOR *>(blob.data());
 	if (!IsValidSecurityDescriptor(sd)) return ERROR_INVALID_PARAMETER;
 
-	PSID owner = nullptr;
+	PSID owner   = nullptr;
 	BOOL present = FALSE, defaulted = FALSE;
-	PACL dacl = nullptr;
+	PACL dacl    = nullptr;
 	GetSecurityDescriptorOwner(sd, &owner, &defaulted);
 	GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted);
 
 	SECURITY_INFORMATION info = DACL_SECURITY_INFORMATION |
-		(protect ? PROTECTED_DACL_SECURITY_INFORMATION : UNPROTECTED_DACL_SECURITY_INFORMATION);
+	(protect
+		 ? PROTECTED_DACL_SECURITY_INFORMATION
+		 : UNPROTECTED_DACL_SECURITY_INFORMATION);
 	if (includeOwner) info |= OWNER_SECURITY_INFORMATION;
 	if (includeOwner)
 	{
 		acl_detail::EnablePrivilege(SE_RESTORE_NAME);
 		acl_detail::EnablePrivilege(SE_TAKE_OWNERSHIP_NAME);
 	}
-	return SetNamedSecurityInfoW(const_cast<wchar_t*>(path.c_str()), SE_FILE_OBJECT,
-		info, includeOwner ? owner : nullptr, nullptr, dacl, nullptr);
+	return SetNamedSecurityInfoW(
+		const_cast<wchar_t *>(path.c_str()),
+		SE_FILE_OBJECT,
+		info,
+		includeOwner ? owner : nullptr,
+		nullptr,
+		dacl,
+		nullptr);
 }
 
 // Direct owner write; `recursive` walks subcontainers skipping reparse
 // points. Returns the first failing Win32 error or ERROR_SUCCESS.
-export inline uint32_t SetOwnerOnPathDirect(const std::wstring& path,
-	const std::wstring& sidString, bool recursive)
+export inline uint32_t SetOwnerOnPathDirect(
+	const std::wstring &path,
+	const std::wstring &sidString,
+	bool                recursive)
 {
 	PSID sid = nullptr;
 	if (!ConvertStringSidToSidW(sidString.c_str(), &sid)) return ERROR_INVALID_SID;
-	struct SidGuard { PSID p; ~SidGuard() { if (p) LocalFree(p); } } guard{sid};
+	struct SidGuard
+	{
+		PSID p;
+
+		~SidGuard()
+		{
+			if (p) LocalFree(p);
+		}
+	} guard{sid};
 
 	acl_detail::EnablePrivilege(SE_TAKE_OWNERSHIP_NAME);
 	acl_detail::EnablePrivilege(SE_RESTORE_NAME);
 
 	uint32_t firstError = ERROR_SUCCESS;
-	auto applyOne = [&](const std::wstring& target) -> uint32_t
+	auto     applyOne   = [&](const std::wstring &target) -> uint32_t
 	{
-		return SetNamedSecurityInfoW(const_cast<wchar_t*>(target.c_str()), SE_FILE_OBJECT,
-			OWNER_SECURITY_INFORMATION, sid, nullptr, nullptr, nullptr);
+		return SetNamedSecurityInfoW(
+			const_cast<wchar_t *>(target.c_str()),
+			SE_FILE_OBJECT,
+			OWNER_SECURITY_INFORMATION,
+			sid,
+			nullptr,
+			nullptr,
+			nullptr);
 	};
 	firstError = applyOne(path);
 	if (firstError == ERROR_SUCCESS && recursive &&
@@ -691,9 +813,14 @@ export inline uint32_t SetOwnerOnPathDirect(const std::wstring& path,
 			std::wstring dir = std::move(stack.back());
 			stack.pop_back();
 			WIN32_FIND_DATAW fd{};
-			std::wstring pattern = dir + L"\\*";
-			HANDLE h = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &fd,
-				FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+			std::wstring     pattern = dir + L"\\*";
+			HANDLE           h       = FindFirstFileExW(
+				pattern.c_str(),
+				FindExInfoBasic,
+				&fd,
+				FindExSearchNameMatch,
+				nullptr,
+				FIND_FIRST_EX_LARGE_FETCH);
 			if (h == INVALID_HANDLE_VALUE) continue;
 			do
 			{
@@ -701,8 +828,8 @@ export inline uint32_t SetOwnerOnPathDirect(const std::wstring& path,
 					(fd.cFileName[1] == L'\0' ||
 						(fd.cFileName[1] == L'.' && fd.cFileName[2] == L'\0')))
 					continue;
-				std::wstring full = dir + L'\\' + fd.cFileName;
-				const uint32_t rc = applyOne(full);
+				std::wstring   full = dir + L'\\' + fd.cFileName;
+				const uint32_t rc   = applyOne(full);
 				if (rc != ERROR_SUCCESS && firstError == ERROR_SUCCESS)
 					firstError = rc;
 				if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
@@ -716,11 +843,15 @@ export inline uint32_t SetOwnerOnPathDirect(const std::wstring& path,
 }
 
 // Direct attribute write across a batch of paths. Returns the first error.
-export inline uint32_t SetAttributesDirect(const std::vector<std::wstring>& paths,
-	bool setReadOnly, bool readOnly, bool setHidden, bool hidden)
+export inline uint32_t SetAttributesDirect(
+	const std::vector<std::wstring> &paths,
+	bool                             setReadOnly,
+	bool                             readOnly,
+	bool                             setHidden,
+	bool                             hidden)
 {
 	uint32_t firstError = ERROR_SUCCESS;
-	for (const auto& path : paths)
+	for (const auto &path: paths)
 	{
 		DWORD attrs = GetFileAttributesW(path.c_str());
 		if (attrs == INVALID_FILE_ATTRIBUTES)
@@ -730,9 +861,13 @@ export inline uint32_t SetAttributesDirect(const std::vector<std::wstring>& path
 		}
 		DWORD next = attrs;
 		if (setReadOnly)
-			next = readOnly ? (next | FILE_ATTRIBUTE_READONLY) : (next & ~FILE_ATTRIBUTE_READONLY);
+			next = readOnly
+				       ? (next | FILE_ATTRIBUTE_READONLY)
+				       : (next & ~FILE_ATTRIBUTE_READONLY);
 		if (setHidden)
-			next = hidden ? (next | FILE_ATTRIBUTE_HIDDEN) : (next & ~FILE_ATTRIBUTE_HIDDEN);
+			next = hidden
+				       ? (next | FILE_ATTRIBUTE_HIDDEN)
+				       : (next & ~FILE_ATTRIBUTE_HIDDEN);
 		if (next == attrs) continue;
 		if (!SetFileAttributesW(path.c_str(), next) && firstError == ERROR_SUCCESS)
 			firstError = GetLastError();
@@ -744,28 +879,38 @@ export inline uint32_t SetAttributesDirect(const std::vector<std::wstring>& path
 
 export struct ElevationResult
 {
-	bool     launched{false};    // the elevated child ran to completion
-	bool     uacCancelled{false};// user pressed No on the consent prompt
+	bool     launched{false};     // the elevated child ran to completion
+	bool     uacCancelled{false}; // user pressed No on the consent prompt
 	uint32_t childExitCode{ERROR_SUCCESS};
-	uint32_t launchError{0};     // ShellExecuteExW failure detail
+	uint32_t launchError{0}; // ShellExecuteExW failure detail
 };
 
 // Write the job file with an owner-only DACL (the elevated child runs as a
 // different principal — the file must not be world-readable either way).
-inline bool WritePrivateJobFile(const std::wstring& path, const std::string& contents)
+inline bool WritePrivateJobFile(const std::wstring &path, const std::string &contents)
 {
-	HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-		FILE_ATTRIBUTE_NORMAL, nullptr);
+	HANDLE h = CreateFileW(
+		path.c_str(),
+		GENERIC_WRITE,
+		0,
+		nullptr,
+		CREATE_ALWAYS,
+		FILE_ATTRIBUTE_NORMAL,
+		nullptr);
 	if (h == INVALID_HANDLE_VALUE) return false;
-	DWORD written = 0;
-	const bool ok = WriteFile(h, contents.data(), static_cast<DWORD>(contents.size()),
-		&written, nullptr) && written == contents.size();
+	DWORD      written = 0;
+	const bool ok      = WriteFile(
+		h,
+		contents.data(),
+		static_cast<DWORD>(contents.size()),
+		&written,
+		nullptr) && written == contents.size();
 	CloseHandle(h);
 	if (!ok) return false;
 
 	// Lock the file down to the current user: fresh DACL with a single
 	// full-control ACE for the token user, protected against inheritance.
-	std::wstring userSid;
+	std::wstring              userSid;
 	std::vector<std::wstring> groups;
 	if (QueryCurrentUserSids(userSid, groups))
 	{
@@ -773,13 +918,18 @@ inline bool WritePrivateJobFile(const std::wstring& path, const std::string& con
 		if (ConvertStringSidToSidW(userSid.c_str(), &sid))
 		{
 			uint8_t aclBuf[1024]{};
-			auto* acl = reinterpret_cast<ACL*>(aclBuf);
+			auto *  acl = reinterpret_cast<ACL *>(aclBuf);
 			if (InitializeAcl(acl, sizeof(aclBuf), ACL_REVISION) &&
 				AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, sid))
 			{
-				SetNamedSecurityInfoW(const_cast<wchar_t*>(path.c_str()), SE_FILE_OBJECT,
+				SetNamedSecurityInfoW(
+					const_cast<wchar_t *>(path.c_str()),
+					SE_FILE_OBJECT,
 					DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-					nullptr, nullptr, acl, nullptr);
+					nullptr,
+					nullptr,
+					acl,
+					nullptr);
 			}
 			LocalFree(sid);
 		}
@@ -790,16 +940,23 @@ inline bool WritePrivateJobFile(const std::wstring& path, const std::string& con
 // Serialize the job and launch the elevated helper, anchoring the UAC prompt
 // to `anchorHwnd`. Waits for the child; the caller decides what a nonzero
 // exit code means.
-export inline ElevationResult RunElevatedAclJob(const AclJob& job, HWND anchorHwnd)
+export inline ElevationResult RunElevatedAclJob(const AclJob &job, HWND anchorHwnd)
 {
 	ElevationResult result{};
 
-	wchar_t tempDir[MAX_PATH + 2]{};
+	wchar_t     tempDir[MAX_PATH + 2]{};
 	const DWORD len = GetTempPathW(static_cast<DWORD>(std::size(tempDir)), tempDir);
-	if (!len) { result.launchError = GetLastError(); return result; }
+	if (!len)
+	{
+		result.launchError = GetLastError();
+		return result;
+	}
 	static std::atomic<uint32_t> seq{0};
-	wchar_t jobPath[MAX_PATH + 64]{};
-	swprintf_s(jobPath, L"%lsunderway_acl_%lu_%lu.job", tempDir,
+	wchar_t                      jobPath[MAX_PATH + 64]{};
+	swprintf_s(
+		jobPath,
+		L"%lsunderway_acl_%lu_%lu.job",
+		tempDir,
 		static_cast<unsigned long>(GetCurrentProcessId()),
 		static_cast<unsigned long>(seq.fetch_add(1)));
 
@@ -812,16 +969,16 @@ export inline ElevationResult RunElevatedAclJob(const AclJob& job, HWND anchorHw
 	wchar_t exePath[MAX_PATH + 2]{};
 	GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(std::size(exePath)));
 	std::wstring params = L"--acl-helper \"";
-	params += jobPath;
-	params += L'"';
+	params              += jobPath;
+	params              += L'"';
 
 	SHELLEXECUTEINFOW sei{sizeof(sei)};
-	sei.fMask  = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
-	sei.hwnd   = anchorHwnd;
-	sei.lpVerb = L"runas";
-	sei.lpFile = exePath;
+	sei.fMask        = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+	sei.hwnd         = anchorHwnd;
+	sei.lpVerb       = L"runas";
+	sei.lpFile       = exePath;
 	sei.lpParameters = params.c_str();
-	sei.nShow  = SW_HIDE;
+	sei.nShow        = SW_HIDE;
 	if (!ShellExecuteExW(&sei))
 	{
 		const DWORD err = GetLastError();
@@ -836,7 +993,7 @@ export inline ElevationResult RunElevatedAclJob(const AclJob& job, HWND anchorHw
 	DWORD exitCode = 0;
 	GetExitCodeProcess(sei.hProcess, &exitCode);
 	CloseHandle(sei.hProcess);
-	DeleteFileW(jobPath);   // idempotent — the helper also removes it
+	DeleteFileW(jobPath); // idempotent — the helper also removes it
 	result.launched      = true;
 	result.childExitCode = exitCode;
 	return result;
@@ -844,20 +1001,30 @@ export inline ElevationResult RunElevatedAclJob(const AclJob& job, HWND anchorHw
 
 // Elevated-child entry point: parse the job, enable privileges, execute.
 // Returns the Win32 error code (0 = success) — also the process exit code.
-export inline int RunAclHelperJob(const std::wstring& jobPath)
+export inline int RunAclHelperJob(const std::wstring &jobPath)
 {
-	HANDLE h = CreateFileW(jobPath.c_str(), GENERIC_READ, FILE_SHARE_READ,
-		nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	HANDLE h = CreateFileW(
+		jobPath.c_str(),
+		GENERIC_READ,
+		FILE_SHARE_READ,
+		nullptr,
+		OPEN_EXISTING,
+		FILE_ATTRIBUTE_NORMAL,
+		nullptr);
 	if (h == INVALID_HANDLE_VALUE) return static_cast<int>(GetLastError());
 	std::string text;
-	char buf[4096];
-	DWORD got = 0;
+	char        buf[4096];
+	DWORD       got = 0;
 	while (ReadFile(h, buf, sizeof(buf), &got, nullptr) && got)
 		text.append(buf, got);
 	CloseHandle(h);
 
 	const auto job = ParseAclJob(text);
-	if (!job) { DeleteFileW(jobPath.c_str()); return ERROR_INVALID_PARAMETER; }
+	if (!job)
+	{
+		DeleteFileW(jobPath.c_str());
+		return ERROR_INVALID_PARAMETER;
+	}
 
 	acl_detail::EnablePrivilege(SE_TAKE_OWNERSHIP_NAME);
 	acl_detail::EnablePrivilege(SE_RESTORE_NAME);
@@ -867,36 +1034,48 @@ export inline int RunAclHelperJob(const std::wstring& jobPath)
 	uint32_t rc = ERROR_SUCCESS;
 	switch (job->op)
 	{
-	case AclJobOp::TakeOwner:
-	{
-		std::wstring userSid;
-		std::vector<std::wstring> groups;
-		if (!QueryCurrentUserSids(userSid, groups)) { rc = ERROR_ACCESS_DENIED; break; }
-		rc = SetOwnerOnPathDirect(job->paths[0], userSid, job->recursive);
-		break;
-	}
-	case AclJobOp::SetOwner:
-		rc = SetOwnerOnPathDirect(job->paths[0], job->sid, job->recursive);
-		break;
-	case AclJobOp::SetDacl:
-	{
-		auto blob = job->blob;
-		rc = WriteSdBlobDirect(job->paths[0], blob, false, job->daclProtected);
-		break;
-	}
-	case AclJobOp::RestoreSd:
-	{
-		auto blob = job->blob;
-		rc = WriteSdBlobDirect(job->paths[0], blob, job->includeOwner, job->daclProtected);
-		break;
-	}
-	case AclJobOp::SetAttributes:
-		rc = SetAttributesDirect(job->paths, job->setReadOnly, job->readOnly,
-			job->setHidden, job->hidden);
-		break;
-	default:
-		rc = ERROR_INVALID_PARAMETER;
-		break;
+		case AclJobOp::TakeOwner:
+		{
+			std::wstring              userSid;
+			std::vector<std::wstring> groups;
+			if (!QueryCurrentUserSids(userSid, groups))
+			{
+				rc = ERROR_ACCESS_DENIED;
+				break;
+			}
+			rc = SetOwnerOnPathDirect(job->paths[0], userSid, job->recursive);
+			break;
+		}
+		case AclJobOp::SetOwner:
+			rc = SetOwnerOnPathDirect(job->paths[0], job->sid, job->recursive);
+			break;
+		case AclJobOp::SetDacl:
+		{
+			auto blob = job->blob;
+			rc        = WriteSdBlobDirect(job->paths[0], blob, false, job->daclProtected);
+			break;
+		}
+		case AclJobOp::RestoreSd:
+		{
+			auto blob = job->blob;
+			rc        = WriteSdBlobDirect(
+				job->paths[0],
+				blob,
+				job->includeOwner,
+				job->daclProtected);
+			break;
+		}
+		case AclJobOp::SetAttributes:
+			rc = SetAttributesDirect(
+				job->paths,
+				job->setReadOnly,
+				job->readOnly,
+				job->setHidden,
+				job->hidden);
+			break;
+		default:
+			rc = ERROR_INVALID_PARAMETER;
+			break;
 	}
 	DeleteFileW(jobPath.c_str());
 	return static_cast<int>(rc);
@@ -912,20 +1091,25 @@ export inline bool IsElevationError(uint32_t error)
 
 namespace acl_detail
 {
-	struct WellKnownSeed { WELL_KNOWN_SID_TYPE type; const wchar_t* fallbackSid; const wchar_t* subtitle; };
+	struct WellKnownSeed
+	{
+		WELL_KNOWN_SID_TYPE type;
+		const wchar_t *     fallbackSid;
+		const wchar_t *     subtitle;
+	};
 
-	inline void AppendCandidate(std::vector<PrincipalCandidate>& out, PSID sid)
+	inline void AppendCandidate(std::vector<PrincipalCandidate> &out, PSID sid)
 	{
 		PrincipalCandidate cand;
 		cand.sidString = SidToString(sid);
 		if (cand.sidString.empty()) return;
 		std::wstring name, domain;
-		bool group = false;
+		bool         group = false;
 		ResolveSid(sid, name, domain, group);
-		cand.name    = name;
-		cand.isGroup = group;
+		cand.name     = name;
+		cand.isGroup  = group;
 		cand.subtitle = domain.empty() ? name : (domain + L'\\' + name);
-		for (const auto& existing : out)
+		for (const auto &existing: out)
 			if (_wcsicmp(existing.sidString.c_str(), cand.sidString.c_str()) == 0) return;
 		out.push_back(std::move(cand));
 	}
@@ -941,19 +1125,33 @@ export inline std::vector<PrincipalCandidate> EnumerateLocalPrincipals()
 
 	// Local users (level 0 = names; SID + type come from the lookup).
 	{
-		LPUSER_INFO_0 buf = nullptr;
-		DWORD entries = 0, total = 0;
-		if (NetUserEnum(nullptr, 0, FILTER_NORMAL_ACCOUNT, reinterpret_cast<LPBYTE*>(&buf),
-			MAX_PREFERRED_LENGTH, &entries, &total, nullptr) == NERR_Success && buf)
+		LPUSER_INFO_0 buf     = nullptr;
+		DWORD         entries = 0, total = 0;
+		if (NetUserEnum(
+			nullptr,
+			0,
+			FILTER_NORMAL_ACCOUNT,
+			reinterpret_cast<LPBYTE *>(&buf),
+			MAX_PREFERRED_LENGTH,
+			&entries,
+			&total,
+			nullptr) == NERR_Success && buf)
 		{
 			for (DWORD i = 0; i < entries; ++i)
 			{
 				wchar_t sidBuf[256]{};
 				wchar_t domBuf[256]{};
-				DWORD sidLen = sizeof(sidBuf), domLen = static_cast<DWORD>(std::size(domBuf));
+				DWORD   sidLen = sizeof(sidBuf), domLen = static_cast<DWORD>(std::size(
+					domBuf));
 				SID_NAME_USE use{};
-				if (LookupAccountNameW(nullptr, buf[i].usri0_name, sidBuf, &sidLen,
-					domBuf, &domLen, &use))
+				if (LookupAccountNameW(
+					nullptr,
+					buf[i].usri0_name,
+					sidBuf,
+					&sidLen,
+					domBuf,
+					&domLen,
+					&use))
 					AppendCandidate(out, sidBuf);
 			}
 		}
@@ -961,19 +1159,32 @@ export inline std::vector<PrincipalCandidate> EnumerateLocalPrincipals()
 	}
 	// Local groups/aliases.
 	{
-		LPLOCALGROUP_INFO_0 buf = nullptr;
-		DWORD entries = 0, total = 0;
-		if (NetLocalGroupEnum(nullptr, 0, reinterpret_cast<LPBYTE*>(&buf),
-			MAX_PREFERRED_LENGTH, &entries, &total, nullptr) == NERR_Success && buf)
+		LPLOCALGROUP_INFO_0 buf     = nullptr;
+		DWORD               entries = 0, total = 0;
+		if (NetLocalGroupEnum(
+			nullptr,
+			0,
+			reinterpret_cast<LPBYTE *>(&buf),
+			MAX_PREFERRED_LENGTH,
+			&entries,
+			&total,
+			nullptr) == NERR_Success && buf)
 		{
 			for (DWORD i = 0; i < entries; ++i)
 			{
 				wchar_t sidBuf[256]{};
 				wchar_t domBuf[256]{};
-				DWORD sidLen = sizeof(sidBuf), domLen = static_cast<DWORD>(std::size(domBuf));
+				DWORD   sidLen = sizeof(sidBuf), domLen = static_cast<DWORD>(std::size(
+					domBuf));
 				SID_NAME_USE use{};
-				if (LookupAccountNameW(nullptr, buf[i].lgrpi0_name, sidBuf, &sidLen,
-					domBuf, &domLen, &use))
+				if (LookupAccountNameW(
+					nullptr,
+					buf[i].lgrpi0_name,
+					sidBuf,
+					&sidLen,
+					domBuf,
+					&domLen,
+					&use))
 					AppendCandidate(out, sidBuf);
 			}
 		}
@@ -981,24 +1192,26 @@ export inline std::vector<PrincipalCandidate> EnumerateLocalPrincipals()
 	}
 	// Well-known principals every ACL editor offers.
 	static constexpr WellKnownSeed kSeeds[] = {
-		{WinWorldSid,           L"S-1-1-0",     L"Well-known group"},
-		{WinAuthenticatedUserSid, L"S-1-5-11",  L"Well-known group"},
-		{WinLocalSystemSid,     L"S-1-5-18",    L"Well-known group"},
-		{WinLocalServiceSid,    L"S-1-5-19",    L"Well-known group"},
-		{WinNetworkServiceSid,  L"S-1-5-20",    L"Well-known group"},
-		{WinCreatorOwnerSid,    L"S-1-3-0",     L"Well-known group"},
+		{WinWorldSid, L"S-1-1-0", L"Well-known group"},
+		{WinAuthenticatedUserSid, L"S-1-5-11", L"Well-known group"},
+		{WinLocalSystemSid, L"S-1-5-18", L"Well-known group"},
+		{WinLocalServiceSid, L"S-1-5-19", L"Well-known group"},
+		{WinNetworkServiceSid, L"S-1-5-20", L"Well-known group"},
+		{WinCreatorOwnerSid, L"S-1-3-0", L"Well-known group"},
 	};
-	for (const auto& seed : kSeeds)
+	for (const auto &seed: kSeeds)
 	{
 		uint8_t sidBuf[SECURITY_MAX_SID_SIZE]{};
-		DWORD size = sizeof(sidBuf);
+		DWORD   size = sizeof(sidBuf);
 		if (CreateWellKnownSid(seed.type, nullptr, sidBuf, &size))
 			AppendCandidate(out, sidBuf);
 	}
 	// TrustedInstaller has no WELL_KNOWN_SID_TYPE — add by literal SID.
 	{
 		PSID sid = nullptr;
-		if (ConvertStringSidToSidW(L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464", &sid))
+		if (ConvertStringSidToSidW(
+			L"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+			&sid))
 		{
 			AppendCandidate(out, sid);
 			LocalFree(sid);
@@ -1008,28 +1221,37 @@ export inline std::vector<PrincipalCandidate> EnumerateLocalPrincipals()
 }
 
 // Arbitrary DOMAIN\user / user@domain resolution for the debounced query.
-export inline std::optional<PrincipalCandidate> LookupPrincipalByName(const std::wstring& query)
+export inline std::optional<PrincipalCandidate> LookupPrincipalByName(
+	const std::wstring &query)
 {
 	if (query.empty()) return std::nullopt;
-	uint8_t sidBuf[SECURITY_MAX_SID_SIZE]{};
-	DWORD sidLen = sizeof(sidBuf);
-	wchar_t domBuf[256]{};
-	DWORD domLen = static_cast<DWORD>(std::size(domBuf));
+	uint8_t      sidBuf[SECURITY_MAX_SID_SIZE]{};
+	DWORD        sidLen = sizeof(sidBuf);
+	wchar_t      domBuf[256]{};
+	DWORD        domLen = static_cast<DWORD>(std::size(domBuf));
 	SID_NAME_USE use{};
-	if (!LookupAccountNameW(nullptr, query.c_str(), sidBuf, &sidLen, domBuf, &domLen, &use))
+	if (!LookupAccountNameW(
+		nullptr,
+		query.c_str(),
+		sidBuf,
+		&sidLen,
+		domBuf,
+		&domLen,
+		&use))
 		return std::nullopt;
 	PrincipalCandidate cand;
 	cand.sidString = acl_detail::SidToString(sidBuf);
 	cand.name      = query;
-	cand.isGroup   = use == SidTypeGroup || use == SidTypeWellKnownGroup || use == SidTypeAlias;
-	cand.subtitle  = domBuf[0] ? (std::wstring(domBuf) + L'\\' + query) : query;
+	cand.isGroup   = use == SidTypeGroup || use == SidTypeWellKnownGroup || use ==
+			SidTypeAlias;
+	cand.subtitle       = domBuf[0] ? (std::wstring(domBuf) + L'\\' + query) : query;
 	cand.isDomainResult = true;
 	if (cand.sidString.empty()) return std::nullopt;
 	return cand;
 }
 
 // Native Windows security-tab escape hatch.
-export inline bool OpenWindowsSecurityDialog(HWND owner, const std::wstring& path)
+export inline bool OpenWindowsSecurityDialog(HWND owner, const std::wstring &path)
 {
 	return SHObjectProperties(owner, SHOP_FILEPATH, path.c_str(), L"Security") != FALSE;
 }
@@ -1038,37 +1260,43 @@ export inline bool OpenWindowsSecurityDialog(HWND owner, const std::wstring& pat
 
 export struct AclOpResult
 {
-	uint64_t generation{0};
-	int      opType{0};            // AclJobOp value, or 0 for a pure load
-	bool     ok{false};
-	bool     uacCancelled{false};
-	uint32_t errorCode{0};
-	std::wstring errorText;
-	SecuritySnapshot snapshot;     // fresh post-op state when available
+	uint64_t         generation{0};
+	int              opType{0}; // AclJobOp value, or 0 for a pure load
+	bool             ok{false};
+	bool             uacCancelled{false};
+	uint32_t         errorCode{0};
+	std::wstring     errorText;
+	SecuritySnapshot snapshot; // fresh post-op state when available
 };
 
 // One pending operation in the worker queue. The DACL write carries its
 // precomputed blob; the undo restore carries the exact pre-image.
 export struct AclOp
 {
-	int         opType{0};         // 0 = LoadSnapshot, else AclJobOp value
+	int                       opType{0}; // 0 = LoadSnapshot, else AclJobOp value
 	std::vector<std::wstring> paths;
-	std::wstring sid;
-	std::vector<uint8_t> blob;
-	bool        recursive{false};
-	bool        daclProtected{false};
-	bool        includeOwner{false};
-	bool        readOnly{false}, hidden{false};
-	bool        setReadOnly{false}, setHidden{false};
+	std::wstring              sid;
+	std::vector<uint8_t>      blob;
+	bool                      recursive{false};
+	bool                      daclProtected{false};
+	bool                      includeOwner{false};
+	bool                      readOnly{false},    hidden{false};
+	bool                      setReadOnly{false}, setHidden{false};
 };
 
 export class AclWorker
 {
 public:
 	AclWorker() = default;
-	AclWorker(const AclWorker&) = delete;
-	AclWorker& operator=(const AclWorker&) = delete;
-	~AclWorker() { Stop(); }
+
+	AclWorker(const AclWorker &) = delete;
+
+	AclWorker &operator=(const AclWorker &) = delete;
+
+	~AclWorker()
+	{
+		Stop();
+	}
 
 	void Start(HWND notifyHwnd)
 	{
@@ -1077,7 +1305,7 @@ public:
 		if (!thread_.joinable())
 		{
 			stopping_ = false;
-			thread_ = std::thread(&AclWorker::ThreadMain, this);
+			thread_   = std::thread(&AclWorker::ThreadMain, this);
 		}
 	}
 
@@ -1120,7 +1348,12 @@ private:
 			std::pair<AclOp, uint64_t> item;
 			{
 				std::unique_lock lock(mutex_);
-				cv_.wait(lock, [&] { return stopping_ || !queue_.empty(); });
+				cv_.wait(
+					lock,
+					[&]
+					{
+						return stopping_ || !queue_.empty();
+					});
 				if (stopping_) return;
 				item = std::move(queue_.front());
 				queue_.pop_front();
@@ -1136,81 +1369,92 @@ private:
 				busy_   = false;
 			}
 			if (notifyHwnd_)
-				PostMessageW(notifyHwnd_, WM_APP_FILES_PROPS_ACL,
-					static_cast<WPARAM>(item.second & 0xFFFFFFFFu), 0);
+				PostMessageW(
+					notifyHwnd_,
+					WM_APP_FILES_PROPS_ACL,
+					static_cast<WPARAM>(item.second & 0xFFFFFFFFu),
+					0);
 		}
 	}
 
-	void Execute(const AclOp& op, AclOpResult& res)
+	void Execute(const AclOp &op, AclOpResult &res)
 	{
-		if (op.paths.empty()) { res.errorCode = ERROR_INVALID_PARAMETER; return; }
-		const std::wstring& path = op.paths[0];
-		uint32_t rc = ERROR_SUCCESS;
-		bool escalate = false;
-		AclJob job;
-		job.paths = op.paths;
-		job.sid = op.sid;
-		job.blob = op.blob;
-		job.recursive = op.recursive;
+		if (op.paths.empty())
+		{
+			res.errorCode = ERROR_INVALID_PARAMETER;
+			return;
+		}
+		const std::wstring &path     = op.paths[0];
+		uint32_t            rc       = ERROR_SUCCESS;
+		bool                escalate = false;
+		AclJob              job;
+		job.paths         = op.paths;
+		job.sid           = op.sid;
+		job.blob          = op.blob;
+		job.recursive     = op.recursive;
 		job.daclProtected = op.daclProtected;
-		job.includeOwner = op.includeOwner;
-		job.readOnly = op.readOnly;
-		job.hidden = op.hidden;
-		job.setReadOnly = op.setReadOnly;
-		job.setHidden = op.setHidden;
+		job.includeOwner  = op.includeOwner;
+		job.readOnly      = op.readOnly;
+		job.hidden        = op.hidden;
+		job.setReadOnly   = op.setReadOnly;
+		job.setHidden     = op.setHidden;
 
 		switch (op.opType)
 		{
-		case 0:   // pure snapshot load
-		{
-			res.snapshot = LoadSecuritySnapshot(path);
-			res.ok = res.snapshot.ok;
-			res.errorCode = res.snapshot.errorCode;
-			res.errorText = res.snapshot.errorText;
-			return;
-		}
-		case static_cast<int>(AclJobOp::TakeOwner):
-		{
-			std::wstring userSid;
-			std::vector<std::wstring> groups;
-			if (QueryCurrentUserSids(userSid, groups))
-				rc = SetOwnerOnPathDirect(path, userSid, op.recursive);
-			else
-				rc = ERROR_ACCESS_DENIED;
-			job.op = AclJobOp::TakeOwner;
-			escalate = IsElevationError(rc);
-			break;
-		}
-		case static_cast<int>(AclJobOp::SetOwner):
-			rc = SetOwnerOnPathDirect(path, op.sid, op.recursive);
-			job.op = AclJobOp::SetOwner;
-			escalate = IsElevationError(rc);
-			break;
-		case static_cast<int>(AclJobOp::SetDacl):
-		{
-			auto blob = op.blob;
-			rc = WriteSdBlobDirect(path, blob, false, op.daclProtected);
-			job.op = AclJobOp::SetDacl;
-			escalate = IsElevationError(rc);
-			break;
-		}
-		case static_cast<int>(AclJobOp::RestoreSd):
-		{
-			auto blob = op.blob;
-			rc = WriteSdBlobDirect(path, blob, op.includeOwner, op.daclProtected);
-			job.op = AclJobOp::RestoreSd;
-			escalate = IsElevationError(rc);
-			break;
-		}
-		case static_cast<int>(AclJobOp::SetAttributes):
-			rc = SetAttributesDirect(op.paths, op.setReadOnly, op.readOnly,
-				op.setHidden, op.hidden);
-			job.op = AclJobOp::SetAttributes;
-			escalate = IsElevationError(rc);
-			break;
-		default:
-			rc = ERROR_INVALID_PARAMETER;
-			break;
+			case 0: // pure snapshot load
+			{
+				res.snapshot  = LoadSecuritySnapshot(path);
+				res.ok        = res.snapshot.ok;
+				res.errorCode = res.snapshot.errorCode;
+				res.errorText = res.snapshot.errorText;
+				return;
+			}
+			case static_cast<int>(AclJobOp::TakeOwner):
+			{
+				std::wstring              userSid;
+				std::vector<std::wstring> groups;
+				if (QueryCurrentUserSids(userSid, groups))
+					rc = SetOwnerOnPathDirect(path, userSid, op.recursive);
+				else
+					rc = ERROR_ACCESS_DENIED;
+				job.op   = AclJobOp::TakeOwner;
+				escalate = IsElevationError(rc);
+				break;
+			}
+			case static_cast<int>(AclJobOp::SetOwner):
+				rc = SetOwnerOnPathDirect(path, op.sid, op.recursive);
+				job.op   = AclJobOp::SetOwner;
+				escalate = IsElevationError(rc);
+				break;
+			case static_cast<int>(AclJobOp::SetDacl):
+			{
+				auto blob = op.blob;
+				rc        = WriteSdBlobDirect(path, blob, false, op.daclProtected);
+				job.op    = AclJobOp::SetDacl;
+				escalate  = IsElevationError(rc);
+				break;
+			}
+			case static_cast<int>(AclJobOp::RestoreSd):
+			{
+				auto blob = op.blob;
+				rc = WriteSdBlobDirect(path, blob, op.includeOwner, op.daclProtected);
+				job.op = AclJobOp::RestoreSd;
+				escalate = IsElevationError(rc);
+				break;
+			}
+			case static_cast<int>(AclJobOp::SetAttributes):
+				rc = SetAttributesDirect(
+					op.paths,
+					op.setReadOnly,
+					op.readOnly,
+					op.setHidden,
+					op.hidden);
+				job.op   = AclJobOp::SetAttributes;
+				escalate = IsElevationError(rc);
+				break;
+			default:
+				rc = ERROR_INVALID_PARAMETER;
+				break;
 		}
 
 		if (escalate)
@@ -1231,15 +1475,21 @@ private:
 		}
 
 		res.errorCode = rc;
-		res.ok = (rc == ERROR_SUCCESS);
+		res.ok        = (rc == ERROR_SUCCESS);
 		// Every mutation re-reads the truth — the window renders what the
 		// filesystem says, never what the edit intended.
-		res.snapshot = LoadSecuritySnapshot(path);
+		res.snapshot  = LoadSecuritySnapshot(path);
 		if (!res.ok)
 		{
-			wchar_t* msg = nullptr;
-			FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM,
-				nullptr, rc, 0, reinterpret_cast<LPWSTR>(&msg), 0, nullptr);
+			wchar_t *msg = nullptr;
+			FormatMessageW(
+				FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM,
+				nullptr,
+				rc,
+				0,
+				reinterpret_cast<LPWSTR>(&msg),
+				0,
+				nullptr);
 			res.errorText = msg ? msg : L"Operation failed";
 			if (msg) LocalFree(msg);
 			while (!res.errorText.empty() &&
@@ -1248,34 +1498,40 @@ private:
 		}
 	}
 
-	mutable std::mutex mutex_;
-	std::condition_variable cv_;
-	std::deque<std::pair<AclOp, uint64_t>> queue_;
-	AclOpResult result_;
-	HWND notifyHwnd_{nullptr};
-	bool stopping_{false};
-	bool busy_{false};
-	std::thread thread_;
+	mutable std::mutex                      mutex_;
+	std::condition_variable                 cv_;
+	std::deque<std::pair<AclOp, uint64_t> > queue_;
+	AclOpResult                             result_;
+	HWND                                    notifyHwnd_{nullptr};
+	bool                                    stopping_{false};
+	bool                                    busy_{false};
+	std::thread                             thread_;
 };
 
 // Async local-cache + debounced domain lookup for the Add-principal page.
 export struct PrincipalDirectoryResult
 {
-	uint64_t generation{0};
-	bool     localReady{false};
-	std::vector<PrincipalCandidate> local;       // full local cache snapshot
-	bool     hasDomainResult{false};
-	PrincipalCandidate domainResult;
-	std::wstring domainQuery;
+	uint64_t                        generation{0};
+	bool                            localReady{false};
+	std::vector<PrincipalCandidate> local; // full local cache snapshot
+	bool                            hasDomainResult{false};
+	PrincipalCandidate              domainResult;
+	std::wstring                    domainQuery;
 };
 
 export class PrincipalDirectoryWorker
 {
 public:
 	PrincipalDirectoryWorker() = default;
-	PrincipalDirectoryWorker(const PrincipalDirectoryWorker&) = delete;
-	PrincipalDirectoryWorker& operator=(const PrincipalDirectoryWorker&) = delete;
-	~PrincipalDirectoryWorker() { Stop(); }
+
+	PrincipalDirectoryWorker(const PrincipalDirectoryWorker &) = delete;
+
+	PrincipalDirectoryWorker &operator=(const PrincipalDirectoryWorker &) = delete;
+
+	~PrincipalDirectoryWorker()
+	{
+		Stop();
+	}
 
 	void Start(HWND notifyHwnd)
 	{
@@ -1284,7 +1540,7 @@ public:
 		if (!thread_.joinable())
 		{
 			stopping_ = false;
-			thread_ = std::thread(&PrincipalDirectoryWorker::ThreadMain, this);
+			thread_   = std::thread(&PrincipalDirectoryWorker::ThreadMain, this);
 		}
 	}
 
@@ -1304,7 +1560,7 @@ public:
 	{
 		{
 			std::lock_guard lock(mutex_);
-			localGen_ = gen;
+			localGen_  = gen;
 			wantLocal_ = true;
 		}
 		cv_.notify_one();
@@ -1316,7 +1572,7 @@ public:
 			std::lock_guard lock(mutex_);
 			lookupGen_   = gen;
 			lookupQuery_ = std::move(query);
-			lookupRev_  += 1;
+			lookupRev_   += 1;
 		}
 		cv_.notify_one();
 	}
@@ -1332,25 +1588,30 @@ private:
 	{
 		for (;;)
 		{
-			bool doLocal = false, doLookup = false;
-			uint64_t gen = 0, rev = 0;
+			bool         doLocal = false, doLookup = false;
+			uint64_t     gen     = 0,     rev      = 0;
 			std::wstring query;
 			{
 				std::unique_lock lock(mutex_);
-				cv_.wait(lock, [&] { return stopping_ || wantLocal_ || lookupRev_ != consumedRev_; });
+				cv_.wait(
+					lock,
+					[&]
+					{
+						return stopping_ || wantLocal_ || lookupRev_ != consumedRev_;
+					});
 				if (stopping_) return;
 				if (wantLocal_)
 				{
-					doLocal = true;
-					gen = localGen_;
+					doLocal    = true;
+					gen        = localGen_;
 					wantLocal_ = false;
 				}
 				else
 				{
-					doLookup = true;
-					gen   = lookupGen_;
-					rev   = lookupRev_;
-					query = lookupQuery_;
+					doLookup     = true;
+					gen          = lookupGen_;
+					rev          = lookupRev_;
+					query        = lookupQuery_;
 					consumedRev_ = lookupRev_;
 				}
 			}
@@ -1384,21 +1645,24 @@ private:
 				result_ = std::move(res);
 			}
 			if (notifyHwnd_)
-				PostMessageW(notifyHwnd_, WM_APP_FILES_PROPS_PRINCIPALS,
-					static_cast<WPARAM>(gen & 0xFFFFFFFFu), 0);
+				PostMessageW(
+					notifyHwnd_,
+					WM_APP_FILES_PROPS_PRINCIPALS,
+					static_cast<WPARAM>(gen & 0xFFFFFFFFu),
+					0);
 		}
 	}
 
-	mutable std::mutex mutex_;
-	std::condition_variable cv_;
-	HWND notifyHwnd_{nullptr};
-	bool stopping_{false};
-	bool wantLocal_{false};
-	uint64_t localGen_{0};
-	uint64_t lookupGen_{0};
-	uint64_t lookupRev_{0};
-	uint64_t consumedRev_{0};
-	std::wstring lookupQuery_;
+	mutable std::mutex       mutex_;
+	std::condition_variable  cv_;
+	HWND                     notifyHwnd_{nullptr};
+	bool                     stopping_{false};
+	bool                     wantLocal_{false};
+	uint64_t                 localGen_{0};
+	uint64_t                 lookupGen_{0};
+	uint64_t                 lookupRev_{0};
+	uint64_t                 consumedRev_{0};
+	std::wstring             lookupQuery_;
 	PrincipalDirectoryResult result_;
-	std::thread thread_;
+	std::thread              thread_;
 };

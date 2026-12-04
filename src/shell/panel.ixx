@@ -39,13 +39,13 @@ export inline constexpr UINT WM_APP_PANEL_WHEEL = WM_APP + 22;
 
 export struct PanelLayout
 {
-	Rect bar;
-	Rect activitiesPill; // left: wallpaper dot indicator
-	Rect clockPill;      // centre: date clock
-	Rect statusPill;     // right: aggregated system status capsule
-	Rect imePill;        // left of statusPill
-	Rect searchPill;     // left of imePill
-	TrayStripLayout tray; // left of searchPill: inline icons + overflow chevron
+	Rect            bar;
+	Rect            activitiesPill; // left: wallpaper dot indicator
+	Rect            clockPill;      // centre: date clock
+	Rect            statusPill;     // right: aggregated system status capsule
+	Rect            imePill;        // left of statusPill
+	Rect            searchPill;     // left of imePill
+	TrayStripLayout tray;           // left of searchPill: inline icons + overflow chevron
 };
 
 // 32 DIP full-width bar. Right side, from the screen edge inward with 4 DIP
@@ -54,8 +54,11 @@ export struct PanelLayout
 // strip hugs the search pill's left edge and grows leftward toward the
 // clock, collapsing into the overflow chevron when more than four icons are
 // visible or the clock band gets too close.
-export inline PanelLayout MakePanelLayout(float widthDip, float heightDip, const SystemStatusSnapshot& status,
-	size_t visibleTrayCount = 0)
+export inline PanelLayout MakePanelLayout(
+	float                       widthDip,
+	float                       heightDip,
+	const SystemStatusSnapshot &status,
+	size_t                      visibleTrayCount = 0)
 {
 	PanelLayout L{};
 	L.bar = Rect::FromSize(widthDip, heightDip);
@@ -65,12 +68,12 @@ export inline PanelLayout MakePanelLayout(float widthDip, float heightDip, const
 	const float rowY      = (heightDip - rowH) * 0.5f;
 	const float statusW   = status.hasBattery ? 112.f : 68.f;
 
-	float x = rightEdge;
-	x -= statusW;
+	float x      = rightEdge;
+	x            -= statusW;
 	L.statusPill = Rect{x, rowY, statusW, rowH};
-	x -= 4.f + 40.f;
-	L.imePill = Rect{x, rowY, 40.f, rowH};
-	x -= 4.f + 32.f;
+	x            -= 4.f + 40.f;
+	L.imePill    = Rect{x, rowY, 40.f, rowH};
+	x            -= 4.f + 32.f;
 	L.searchPill = Rect{x, rowY, 32.f, rowH};
 
 	L.activitiesPill = Rect{4.f, rowY, 70.f, rowH};
@@ -79,32 +82,51 @@ export inline PanelLayout MakePanelLayout(float widthDip, float heightDip, const
 	// Tray strip: [clockPill.Right()+8, searchPill.x-4], right-aligned so
 	// the rightmost icon always kisses the search pill and the chevron sits
 	// nearest the clock (Windows ordering mirrored into GNOME geometry).
-	L.tray = ComputeTrayStripLayout(L.clockPill.Right() + 8.f, L.searchPill.x - 4.f, rowY, rowH,
-		visibleTrayCount, 4);
+	L.tray = ComputeTrayStripLayout(
+		L.clockPill.Right() + 8.f,
+		L.searchPill.x - 4.f,
+		rowY,
+		rowH,
+		visibleTrayCount,
+		4);
 	return L;
 }
 
 // A window obstructs the panel only when it truly covers the whole screen —
 // top at 0 and bottom past the screen height. Maximized windows sit at y=32
 // thanks to the work-area reservation, so they never count.
-export inline bool IsFullscreenObstructingPanel(const RunningWindowInfo& w, int screenW, int screenH)
+export inline bool IsFullscreenObstructingPanel(
+	const RunningWindowInfo &w,
+	int                      screenW,
+	int                      screenH)
 {
 	if (w.minimized) return false;
 	return w.boundsPx.left <= 0 && w.boundsPx.top <= 0
-		&& w.boundsPx.right >= screenW && w.boundsPx.bottom >= screenH;
+			&& w.boundsPx.right >= screenW && w.boundsPx.bottom >= screenH;
 }
 
 // GNOME clock format shared by the live window and the selftest:
 // "Nov 29  21:04" (month abbreviated English, day unpadded).
-export inline void FormatGnomeClockText(wchar_t* buf, size_t count)
+export inline void FormatGnomeClockText(wchar_t *buf, size_t count)
 {
-	static constexpr const wchar_t* kMonths[] = {
-		L"", L"Jan", L"Feb", L"Mar", L"Apr", L"May", L"Jun",
-		L"Jul", L"Aug", L"Sep", L"Oct", L"Nov", L"Dec"
+	static constexpr const wchar_t *kMonths[] = {
+		L"",
+		L"Jan",
+		L"Feb",
+		L"Mar",
+		L"Apr",
+		L"May",
+		L"Jun",
+		L"Jul",
+		L"Aug",
+		L"Sep",
+		L"Oct",
+		L"Nov",
+		L"Dec"
 	};
 	SYSTEMTIME t{};
 	GetLocalTime(&t);
-	const wchar_t* month = (t.wMonth >= 1 && t.wMonth <= 12) ? kMonths[t.wMonth] : L"";
+	const wchar_t *month = (t.wMonth >= 1 && t.wMonth <= 12) ? kMonths[t.wMonth] : L"";
 	swprintf_s(buf, count, L"%s %u  %02u:%02u", month, t.wDay, t.wHour, t.wMinute);
 }
 
@@ -115,17 +137,17 @@ export enum class PanelHit { None, Activities, Clock, Search, Ime, Status };
 // clicks dispatch per-button in the window's mouse handlers); they are pure
 // painting here plus hover/press feedback from ui.input.
 export inline PanelHit RenderPanelContents(
-	UiContext& ui,
-	const PanelLayout& L,
-	const SystemStatusSnapshot& s,
-	bool qsOpen,
-	int wallpaperIndex,
-	int wallpaperCount,
-	std::wstring_view clockText,
-	const std::vector<TrayIconSnapshot>& trayIcons,
-	bool trayOverflowOpen,
-	bool imeMenuOpen,
-	const std::function<ID2D1Bitmap*(const TrayIconSnapshot&)>& resolveBitmap)
+	UiContext &                                                    ui,
+	const PanelLayout &                                            L,
+	const SystemStatusSnapshot &                                   s,
+	bool                                                           qsOpen,
+	int                                                            wallpaperIndex,
+	int                                                            wallpaperCount,
+	std::wstring_view                                              clockText,
+	const std::vector<TrayIconSnapshot> &                          trayIcons,
+	bool                                                           trayOverflowOpen,
+	bool                                                           imeMenuOpen,
+	const std::function<ID2D1Bitmap * (const TrayIconSnapshot &)> &resolveBitmap)
 {
 	PanelHit hit = PanelHit::None;
 	if (PanelActivitiesIndicator(ui, L.activitiesPill, wallpaperIndex, wallpaperCount))
@@ -147,12 +169,14 @@ export inline PanelHit RenderPanelContents(
 	const size_t inlineN = (std::min)(L.tray.inlineCount, trayIcons.size());
 	for (size_t i = 0; i < inlineN; ++i)
 	{
-		const TrayIconSnapshot& icon = trayIcons[i];
-		uint64_t keyHash = static_cast<uint64_t>(icon.key.hwnd32) ^ (static_cast<uint64_t>(icon.key.uid) << 21);
+		const TrayIconSnapshot &icon = trayIcons[i];
+		uint64_t keyHash = static_cast<uint64_t>(icon.key.hwnd32) ^ (static_cast<uint64_t>
+			(icon.key.uid) << 21);
 		if (icon.key.hasGuid)
-			keyHash = static_cast<uint64_t>(icon.key.guid.Data1) ^ (static_cast<uint64_t>(icon.key.guid.Data2) << 32);
-		const AnimId id = AnimId::MakeKey("panel.trayicon", keyHash);
-		ID2D1Bitmap* bmp = resolveBitmap ? resolveBitmap(icon) : nullptr;
+			keyHash = static_cast<uint64_t>(icon.key.guid.Data1) ^ (static_cast<uint64_t>(
+				icon.key.guid.Data2) << 32);
+		const AnimId id  = AnimId::MakeKey("panel.trayicon", keyHash);
+		ID2D1Bitmap *bmp = resolveBitmap ? resolveBitmap(icon) : nullptr;
 		PanelTrayIconButton(ui, L.tray.inlineIconRects[i], id, bmp);
 	}
 	return hit;
@@ -160,32 +184,62 @@ export inline PanelHit RenderPanelContents(
 
 // Legacy signature preserved as a thin forwarder (no tray icons, no menus).
 export inline PanelHit RenderPanelContents(
-	UiContext& ui,
-	const PanelLayout& L,
-	const SystemStatusSnapshot& s,
-	bool qsOpen,
-	int wallpaperIndex,
-	int wallpaperCount,
-	std::wstring_view clockText)
+	UiContext &                 ui,
+	const PanelLayout &         L,
+	const SystemStatusSnapshot &s,
+	bool                        qsOpen,
+	int                         wallpaperIndex,
+	int                         wallpaperCount,
+	std::wstring_view           clockText)
 {
-	return RenderPanelContents(ui, L, s, qsOpen, wallpaperIndex, wallpaperCount, clockText,
-		{}, false, false, nullptr);
+	return RenderPanelContents(
+		ui,
+		L,
+		s,
+		qsOpen,
+		wallpaperIndex,
+		wallpaperCount,
+		clockText,
+		{},
+		false,
+		false,
+		nullptr);
 }
 
 export class PanelWindow
 {
 public:
-	bool Create(HINSTANCE hInstance, HWND desktopHwnd, bool forceD2D10, bool animationsEnabled);
+	bool Create(
+		HINSTANCE hInstance,
+		HWND      desktopHwnd,
+		bool      forceD2D10,
+		bool      animationsEnabled);
+
 	void Destroy();
 
-	HWND Handle() const { return hwnd_; }
+	HWND Handle() const
+	{
+		return hwnd_;
+	}
 
-	void OnStatusChanged(const SystemStatusSnapshot& snapshot);
+	void OnStatusChanged(const SystemStatusSnapshot &snapshot);
+
 	void SetQuickSettingsOpen(bool open);
-	void OnWindowsChanged(const std::vector<RunningWindowInfo>& windows, bool qsOpen);
 
-	void SetWallpaperState(int index, int count) { wallpaperIndex_ = index; wallpaperCount_ = count; if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE); }
-	bool HasActiveAnimations() const { return hwnd_ && anim_.HasActiveAnimations(); }
+	void OnWindowsChanged(const std::vector<RunningWindowInfo> &windows, bool qsOpen);
+
+	void SetWallpaperState(int index, int count)
+	{
+		wallpaperIndex_ = index;
+		wallpaperCount_ = count;
+		if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+	}
+
+	bool HasActiveAnimations() const
+	{
+		return hwnd_ && anim_.HasActiveAnimations();
+	}
+
 	void RenderAnimatedFrame();
 
 	// The status capsule in SCREEN PIXELS — the low-level mouse hook matches
@@ -194,53 +248,78 @@ public:
 
 	// --- tray strip surface -------------------------------------------------
 	void SetTrayIcons(std::vector<TrayIconSnapshot> icons);
+
 	void SetTrayOverflowOpen(bool open);
+
 	void SetImeMenuOpen(bool open);
-	size_t VisibleTrayCount() const { return trayIcons_.size(); }
+
+	size_t VisibleTrayCount() const
+	{
+		return trayIcons_.size();
+	}
+
 	// Icons currently drawn inline (the rest live in the overflow popover).
 	size_t InlineTrayCount() const
 	{
 		if (!hwnd_) return 0;
-		const PanelLayout L = const_cast<PanelWindow*>(this)->CurrentLayout();
+		const PanelLayout L = const_cast<PanelWindow *>(this)->CurrentLayout();
 		return (std::min)(L.tray.inlineCount, trayIcons_.size());
 	}
 
 	// Screen-pixel anchors for the popovers the host positions.
-	POINT ImePillAnchorPx() const;          // bottom-centre of the IME capsule
+	POINT ImePillAnchorPx() const; // bottom-centre of the IME capsule
 	RECT  ImePillScreenRectPx() const;
-	POINT TrayOverflowAnchorPx() const;     // right-bottom of the chevron
+
+	POINT TrayOverflowAnchorPx() const; // right-bottom of the chevron
 	// Exact screen-pixel rect of one tray icon: its inline slot, or the
 	// overflow chevron when the icon is collapsed into the popover.
-	bool  QueryTrayIconScreenRectPx(const TrayIconKey& key, RECT& outPx) const;
+	bool  QueryTrayIconScreenRectPx(const TrayIconKey &key, RECT &outPx) const;
 
 	// Action callbacks (wired by main.cpp).
-	std::function<void()>     onSearchClicked;
-	std::function<void()>     onActivitiesClicked;
-	std::function<void()>     onStatusClicked;
-	std::function<void()>     onImeClicked;
-	std::function<void(const TrayIconKey&, TrayMouseEvent, POINT)> onTrayIconMouse;
-	std::function<void()>     onTrayOverflowClicked;
-	std::function<void(const std::wstring&, int, int)> onTrayTooltipShow; // tip, centerXpx, bottomYpx
-	std::function<void()>     onTrayTooltipHide;
-	void SetWheelCallback(std::function<void(int)> cb) { wheelCb_ = std::move(cb); }
+	std::function<void()>                                           onSearchClicked;
+	std::function<void()>                                           onActivitiesClicked;
+	std::function<void()>                                           onStatusClicked;
+	std::function<void()>                                           onImeClicked;
+	std::function<void(const TrayIconKey &, TrayMouseEvent, POINT)> onTrayIconMouse;
+	std::function<void()>                                           onTrayOverflowClicked;
+	std::function<void(const std::wstring &, int, int)>             onTrayTooltipShow;
+	// tip, centerXpx, bottomYpx
+	std::function<void()>                                           onTrayTooltipHide;
+
+	void SetWheelCallback(std::function<void(int)> cb)
+	{
+		wheelCb_ = std::move(cb);
+	}
 
 private:
-	static constexpr UINT_PTR kClockTimerId = 1;
+	static constexpr UINT_PTR kClockTimerId   = 1;
 	static constexpr UINT_PTR kTrayTipTimerId = 2;
 
-	static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+	static LRESULT CALLBACK StaticWndProc(
+		HWND   hwnd,
+		UINT   msg,
+		WPARAM wParam,
+		LPARAM lParam);
+
 	LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
-	float       DpiScale() const;
+	float DpiScale() const;
+
 	PanelLayout CurrentLayout() const;
-	void        UpdateMouseInput(HWND hwnd, LPARAM lParam);
-	void        RenderFrame();
+
+	void UpdateMouseInput(HWND hwnd, LPARAM lParam);
+
+	void RenderFrame();
+
 	// Hit-tests the tray strip in client DIP coordinates: returns the icon
 	// index when over an inline icon, -2 over the overflow chevron, -1 else.
-	int         TrayHit(float xDip, float yDip, const PanelLayout& L) const;
-	void        DispatchTrayMouse(UINT msg, LPARAM lParam);
-	void        HideTrayTooltip();
-	ID2D1Bitmap* ResolveTrayBitmap(const TrayIconSnapshot& icon);
+	int TrayHit(float xDip, float yDip, const PanelLayout &L) const;
+
+	void DispatchTrayMouse(UINT msg, LPARAM lParam);
+
+	void HideTrayTooltip();
+
+	ID2D1Bitmap *ResolveTrayBitmap(const TrayIconSnapshot &icon);
 
 	HWND       hwnd_{nullptr};
 	HWND       desktopHwnd_{nullptr};
@@ -249,27 +328,28 @@ private:
 	FrameClock clock_;
 	UiInput    input_;
 
-	SystemStatusSnapshot snapshot_;
-	bool forceD2D10_{false};
-	bool qsOpen_{false};
-	bool fullscreenHidden_{false};
-	bool trackingMouse_{false};
-	bool trayTipShown_{false};
-	bool suppressNextLeftClick_{false};
-	bool trayOverflowOpen_{false};
-	bool imeMenuOpen_{false};
-	int  wallpaperIndex_{0};
-	int  wallpaperCount_{4};
+	SystemStatusSnapshot          snapshot_;
+	bool                          forceD2D10_{false};
+	bool                          qsOpen_{false};
+	bool                          fullscreenHidden_{false};
+	bool                          trackingMouse_{false};
+	bool                          trayTipShown_{false};
+	bool                          suppressNextLeftClick_{false};
+	bool                          trayOverflowOpen_{false};
+	bool                          imeMenuOpen_{false};
+	int                           wallpaperIndex_{0};
+	int                           wallpaperCount_{4};
 	std::vector<TrayIconSnapshot> trayIcons_;
-	std::function<void(int)> wheelCb_;
+	std::function<void(int)>      wheelCb_;
 
 	struct BitmapEntry
 	{
-		TrayIconKey key{};
-		std::uint64_t gen{0};
-		UINT64 epoch{0};
+		TrayIconKey                         key{};
+		std::uint64_t                       gen{0};
+		UINT64                              epoch{0};
 		Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
 	};
+
 	std::vector<BitmapEntry> bitmapCache_;
 };
 
@@ -290,7 +370,8 @@ PanelLayout PanelWindow::CurrentLayout() const
 	return MakePanelLayout(
 		static_cast<float>(rc.right - rc.left) / scale,
 		static_cast<float>(rc.bottom - rc.top) / scale,
-		snapshot_, trayIcons_.size());
+		snapshot_,
+		trayIcons_.size());
 }
 
 // --- tray strip implementation ------------------------------------------------
@@ -318,49 +399,54 @@ void PanelWindow::SetImeMenuOpen(bool open)
 POINT PanelWindow::ImePillAnchorPx() const
 {
 	if (!hwnd_) return POINT{};
-	const PanelLayout L = CurrentLayout();
-	const float scale = DpiScale();
+	const PanelLayout L     = CurrentLayout();
+	const float       scale = DpiScale();
 	// Bottom-centre of the IME capsule; the menu reads it as its top anchor.
 	return POINT{
 		static_cast<LONG>((L.imePill.x + L.imePill.w * 0.5f) * scale + 0.5f),
-		static_cast<LONG>(L.imePill.Bottom() * scale + 0.5f)};
+		static_cast<LONG>(L.imePill.Bottom() * scale + 0.5f)
+	};
 }
 
 RECT PanelWindow::ImePillScreenRectPx() const
 {
 	if (!hwnd_) return RECT{};
-	const PanelLayout L = CurrentLayout();
-	const float scale = DpiScale();
+	const PanelLayout L     = CurrentLayout();
+	const float       scale = DpiScale();
 	return RECT{
 		static_cast<LONG>(L.imePill.x * scale + 0.5f),
 		static_cast<LONG>(L.imePill.y * scale + 0.5f),
 		static_cast<LONG>(L.imePill.Right() * scale + 0.5f),
-		static_cast<LONG>(L.imePill.Bottom() * scale + 0.5f)};
+		static_cast<LONG>(L.imePill.Bottom() * scale + 0.5f)
+	};
 }
 
 POINT PanelWindow::TrayOverflowAnchorPx() const
 {
 	if (!hwnd_) return POINT{};
-	const PanelLayout L = CurrentLayout();
-	const float scale = DpiScale();
+	const PanelLayout L     = CurrentLayout();
+	const float       scale = DpiScale();
 	// Right-bottom of the chevron — the popover's right edge kisses it.
 	return POINT{
 		static_cast<LONG>(L.tray.overflowPill.Right() * scale + 0.5f),
-		static_cast<LONG>(L.tray.overflowPill.Bottom() * scale + 0.5f)};
+		static_cast<LONG>(L.tray.overflowPill.Bottom() * scale + 0.5f)
+	};
 }
 
-bool PanelWindow::QueryTrayIconScreenRectPx(const TrayIconKey& key, RECT& outPx) const
+bool PanelWindow::QueryTrayIconScreenRectPx(const TrayIconKey &key, RECT &outPx) const
 {
 	if (!hwnd_) return false;
-	const PanelLayout L = CurrentLayout();
-	const float scale = DpiScale();
+	const PanelLayout L     = CurrentLayout();
+	const float       scale = DpiScale();
 
-	auto emitRect = [&](const Rect& r) {
+	auto emitRect = [&](const Rect &r)
+	{
 		outPx = RECT{
 			static_cast<LONG>(r.x * scale + 0.5f),
 			static_cast<LONG>(r.y * scale + 0.5f),
 			static_cast<LONG>(r.Right() * scale + 0.5f),
-			static_cast<LONG>(r.Bottom() * scale + 0.5f)};
+			static_cast<LONG>(r.Bottom() * scale + 0.5f)
+		};
 		return true;
 	};
 
@@ -377,7 +463,7 @@ bool PanelWindow::QueryTrayIconScreenRectPx(const TrayIconKey& key, RECT& outPx)
 	return false;
 }
 
-int PanelWindow::TrayHit(float xDip, float yDip, const PanelLayout& L) const
+int PanelWindow::TrayHit(float xDip, float yDip, const PanelLayout &L) const
 {
 	if (L.tray.hasOverflow && L.tray.overflowPill.Contains(xDip, yDip))
 		return -2;
@@ -398,21 +484,24 @@ void PanelWindow::HideTrayTooltip()
 	KillTimer(hwnd_, kTrayTipTimerId);
 }
 
-ID2D1Bitmap* PanelWindow::ResolveTrayBitmap(const TrayIconSnapshot& icon)
+ID2D1Bitmap *PanelWindow::ResolveTrayBitmap(const TrayIconSnapshot &icon)
 {
 	if (icon.bgraPixels.empty() || icon.iconWidth == 0 || icon.iconHeight == 0)
 		return nullptr;
-	for (auto& e : bitmapCache_)
+	for (auto &e: bitmapCache_)
 		if (e.key == icon.key && e.gen == icon.iconGen && e.epoch == d2d_.epoch)
 			return e.bitmap.Get();
-	auto bmp = d2d_.CreateBitmapFromMemory(icon.bgraPixels.data(), icon.iconWidth, icon.iconHeight);
+	auto bmp = d2d_.CreateBitmapFromMemory(
+		icon.bgraPixels.data(),
+		icon.iconWidth,
+		icon.iconHeight);
 	if (!bmp) return nullptr;
 	BitmapEntry entry;
-	entry.key   = icon.key;
-	entry.gen   = icon.iconGen;
-	entry.epoch = d2d_.epoch;
+	entry.key    = icon.key;
+	entry.gen    = icon.iconGen;
+	entry.epoch  = d2d_.epoch;
 	entry.bitmap = bmp;
-	auto* raw = bmp.Get();
+	auto *raw    = bmp.Get();
 	bitmapCache_.push_back(std::move(entry));
 	return raw;
 }
@@ -420,8 +509,8 @@ ID2D1Bitmap* PanelWindow::ResolveTrayBitmap(const TrayIconSnapshot& icon)
 void PanelWindow::DispatchTrayMouse(UINT msg, LPARAM lParam)
 {
 	UpdateMouseInput(hwnd_, lParam);
-	const PanelLayout L = CurrentLayout();
-	const int hit = TrayHit(input_.mouseX, input_.mouseY, L);
+	const PanelLayout L   = CurrentLayout();
+	const int         hit = TrayHit(input_.mouseX, input_.mouseY, L);
 	if (hit == -1) return;
 
 	if (hit == -2)
@@ -440,11 +529,20 @@ void PanelWindow::DispatchTrayMouse(UINT msg, LPARAM lParam)
 	TrayMouseEvent ev;
 	switch (msg)
 	{
-		case WM_LBUTTONUP:    ev = TrayMouseEvent::LeftClick; break;
-		case WM_LBUTTONDBLCLK: ev = TrayMouseEvent::DoubleClick; break;
-		case WM_RBUTTONUP:    ev = TrayMouseEvent::RightClick; break;
-		case WM_MBUTTONUP:    ev = TrayMouseEvent::MiddleClick; break;
-		default: return;
+		case WM_LBUTTONUP:
+			ev = TrayMouseEvent::LeftClick;
+			break;
+		case WM_LBUTTONDBLCLK:
+			ev = TrayMouseEvent::DoubleClick;
+			break;
+		case WM_RBUTTONUP:
+			ev = TrayMouseEvent::RightClick;
+			break;
+		case WM_MBUTTONUP:
+			ev = TrayMouseEvent::MiddleClick;
+			break;
+		default:
+			return;
 	}
 	POINT screenPt{};
 	GetCursorPos(&screenPt);
@@ -456,11 +554,11 @@ void PanelWindow::DispatchTrayMouse(UINT msg, LPARAM lParam)
 RECT PanelWindow::StatusPillScreenRectPx() const
 {
 	if (!hwnd_) return RECT{};
-	const PanelLayout L = CurrentLayout();
-	const float scale = DpiScale();
+	const PanelLayout L     = CurrentLayout();
+	const float       scale = DpiScale();
 	// The panel window is anchored at the screen origin, so client pixels
 	// ARE screen pixels.
-	RECT out{};
+	RECT              out{};
 	out.left   = static_cast<LONG>(L.statusPill.x * scale + 0.5f);
 	out.top    = static_cast<LONG>(L.statusPill.y * scale + 0.5f);
 	out.right  = static_cast<LONG>(L.statusPill.Right() * scale + 0.5f);
@@ -468,7 +566,11 @@ RECT PanelWindow::StatusPillScreenRectPx() const
 	return out;
 }
 
-bool PanelWindow::Create(HINSTANCE hInstance, HWND desktopHwnd, bool forceD2D10, bool animationsEnabled)
+bool PanelWindow::Create(
+	HINSTANCE hInstance,
+	HWND      desktopHwnd,
+	bool      forceD2D10,
+	bool      animationsEnabled)
 {
 	desktopHwnd_ = desktopHwnd;
 	forceD2D10_  = forceD2D10;
@@ -485,7 +587,8 @@ bool PanelWindow::Create(HINSTANCE hInstance, HWND desktopHwnd, bool forceD2D10,
 	// Birth geometry: GetDpiForSystem matches the primary monitor where the
 	// bar lives (the dash birth-size lesson — WM_DPICHANGED never fires for
 	// the initial DPI).
-	const float scale = static_cast<float>(GetDpiForSystem() ? GetDpiForSystem() : 96) / 96.f;
+	const float scale = static_cast<float>(GetDpiForSystem() ? GetDpiForSystem() : 96) /
+			96.f;
 	const int w = GetSystemMetrics(SM_CXSCREEN);
 	const int h = static_cast<int>(32.f * scale + 0.5f);
 
@@ -494,8 +597,14 @@ bool PanelWindow::Create(HINSTANCE hInstance, HWND desktopHwnd, bool forceD2D10,
 		wc.lpszClassName,
 		L"Underway Panel",
 		WS_POPUP,
-		0, 0, w, h,
-		nullptr, nullptr, hInstance, this);
+		0,
+		0,
+		w,
+		h,
+		nullptr,
+		nullptr,
+		hInstance,
+		this);
 	if (!hwnd_) return false;
 
 	SetTimer(hwnd_, kClockTimerId, 1000, nullptr);
@@ -517,15 +626,15 @@ void PanelWindow::Destroy()
 	trayIcons_.clear();
 }
 
-void PanelWindow::OnStatusChanged(const SystemStatusSnapshot& snapshot)
+void PanelWindow::OnStatusChanged(const SystemStatusSnapshot &snapshot)
 {
 	const bool widthChanged = snapshot_.hasBattery != snapshot.hasBattery;
-	snapshot_ = snapshot;
+	snapshot_               = snapshot;
 	if (hwnd_)
 		InvalidateRect(hwnd_, nullptr, FALSE);
 	// The width flip re-lays the capsule row; the hook rect is re-pushed by
 	// the host after this returns (it reads StatusPillScreenRectPx).
-	(void)widthChanged;
+	(void) widthChanged;
 }
 
 void PanelWindow::SetQuickSettingsOpen(bool open)
@@ -535,15 +644,21 @@ void PanelWindow::SetQuickSettingsOpen(bool open)
 	if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-void PanelWindow::OnWindowsChanged(const std::vector<RunningWindowInfo>& windows, bool qsOpen)
+void PanelWindow::OnWindowsChanged(
+	const std::vector<RunningWindowInfo> &windows,
+	bool                                  qsOpen)
 {
 	if (!hwnd_) return;
-	const int sw = GetSystemMetrics(SM_CXSCREEN);
-	const int sh = GetSystemMetrics(SM_CYSCREEN);
-	bool obstructing = false;
-	for (const auto& w : windows)
+	const int sw          = GetSystemMetrics(SM_CXSCREEN);
+	const int sh          = GetSystemMetrics(SM_CYSCREEN);
+	bool      obstructing = false;
+	for (const auto &w: windows)
 	{
-		if (IsFullscreenObstructingPanel(w, sw, sh)) { obstructing = true; break; }
+		if (IsFullscreenObstructingPanel(w, sw, sh))
+		{
+			obstructing = true;
+			break;
+		}
 	}
 
 	// Quick Settings stays reachable in fullscreen: the bar remains while QS
@@ -571,12 +686,23 @@ void PanelWindow::RenderFrame()
 		wchar_t clockBuf[32]{};
 		FormatGnomeClockText(clockBuf, static_cast<size_t>(std::size(clockBuf)));
 
-		UiContext ui{d2d_, anim_, input_};
+		UiContext         ui{d2d_, anim_, input_};
 		const PanelLayout L = CurrentLayout();
-		hit = RenderPanelContents(ui, L, snapshot_, qsOpen_,
-			wallpaperIndex_, wallpaperCount_, clockBuf,
-			trayIcons_, trayOverflowOpen_, imeMenuOpen_,
-			[this](const TrayIconSnapshot& icon) { return ResolveTrayBitmap(icon); });
+		hit                 = RenderPanelContents(
+			ui,
+			L,
+			snapshot_,
+			qsOpen_,
+			wallpaperIndex_,
+			wallpaperCount_,
+			clockBuf,
+			trayIcons_,
+			trayOverflowOpen_,
+			imeMenuOpen_,
+			[this](const TrayIconSnapshot &icon)
+			{
+				return ResolveTrayBitmap(icon);
+			});
 
 		UINT64 epoch = d2d_.epoch;
 		d2d_.EndFrame();
@@ -613,20 +739,24 @@ void PanelWindow::RenderAnimatedFrame()
 void PanelWindow::UpdateMouseInput(HWND hwnd, LPARAM lParam)
 {
 	const float scale = DpiScale();
-	input_.mouseX = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
-	input_.mouseY = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
+	input_.mouseX     = static_cast<float>(GET_X_LPARAM(lParam)) / scale;
+	input_.mouseY     = static_cast<float>(GET_Y_LPARAM(lParam)) / scale;
 }
 
-LRESULT CALLBACK PanelWindow::StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+LRESULT CALLBACK PanelWindow::StaticWndProc(
+	HWND   hwnd,
+	UINT   msg,
+	WPARAM wParam,
+	LPARAM lParam)
 {
 	if (msg == WM_NCCREATE)
 	{
-		auto* cs   = reinterpret_cast<const CREATESTRUCTW*>(lParam);
-		auto* self = static_cast<PanelWindow*>(cs->lpCreateParams);
+		auto *cs   = reinterpret_cast<const CREATESTRUCTW *>(lParam);
+		auto *self = static_cast<PanelWindow *>(cs->lpCreateParams);
 		SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
 		if (self) self->hwnd_ = hwnd;
 	}
-	auto* self = reinterpret_cast<PanelWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+	auto *self = reinterpret_cast<PanelWindow *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 	if (self) return self->HandleMessage(hwnd, msg, wParam, lParam);
 	return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
@@ -666,18 +796,20 @@ LRESULT PanelWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
 				KillTimer(hwnd, kTrayTipTimerId);
 				// 400ms stationary hover over one inline tray icon — fire the
 				// tooltip once (re-armed by the next mouse move).
-				const PanelLayout L = CurrentLayout();
-				const int hit = TrayHit(input_.mouseX, input_.mouseY, L);
-				if (hit >= 0 && hit < static_cast<int>(trayIcons_.size()) && onTrayTooltipShow)
+				const PanelLayout L   = CurrentLayout();
+				const int         hit = TrayHit(input_.mouseX, input_.mouseY, L);
+				if (hit >= 0 && hit < static_cast<int>(trayIcons_.size()) &&
+					onTrayTooltipShow)
 				{
-					const auto& icon = trayIcons_[static_cast<size_t>(hit)];
+					const auto &icon = trayIcons_[static_cast<size_t>(hit)];
 					if (!icon.tip.empty())
 					{
 						const float scale = DpiScale();
 						const Rect r = L.tray.inlineIconRects[static_cast<size_t>(hit)];
-						const int centerX = static_cast<int>((r.x + r.w * 0.5f) * scale + 0.5f);
+						const int centerX = static_cast<int>((r.x + r.w * 0.5f) * scale +
+							0.5f);
 						const int bottomY = static_cast<int>(r.Bottom() * scale + 0.5f);
-						trayTipShown_ = true;
+						trayTipShown_     = true;
 						onTrayTooltipShow(icon.tip, centerX, bottomY);
 					}
 				}
@@ -694,9 +826,11 @@ LRESULT PanelWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
 			// hook never saw them — handle them directly without double fire.
 			POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
 			ScreenToClient(hwnd, &pt);
-			const float scale = DpiScale();
-			const PanelLayout L = CurrentLayout();
-			if (L.statusPill.Contains(static_cast<float>(pt.x) / scale, static_cast<float>(pt.y) / scale))
+			const float       scale = DpiScale();
+			const PanelLayout L     = CurrentLayout();
+			if (L.statusPill.Contains(
+				static_cast<float>(pt.x) / scale,
+				static_cast<float>(pt.y) / scale))
 			{
 				if (wheelCb_)
 					wheelCb_(GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA);
@@ -714,8 +848,8 @@ LRESULT PanelWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
 			{
 				// Tray tooltip arming: any movement re-arms the 400ms timer
 				// while over an inline icon, disarms/hides everywhere else.
-				const PanelLayout L = CurrentLayout();
-				const int hit = TrayHit(input_.mouseX, input_.mouseY, L);
+				const PanelLayout L   = CurrentLayout();
+				const int         hit = TrayHit(input_.mouseX, input_.mouseY, L);
 				if (hit >= 0)
 					SetTimer(hwnd, kTrayTipTimerId, 400, nullptr);
 				else
@@ -731,7 +865,7 @@ LRESULT PanelWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
 
 		case WM_MOUSELEAVE:
 			trackingMouse_ = false;
-			input_.mouseX  = input_.mouseY = -1.f;
+			input_.mouseX = input_.mouseY = -1.f;
 			HideTrayTooltip();
 			InvalidateRect(hwnd, nullptr, FALSE);
 			return 0;
@@ -754,8 +888,8 @@ LRESULT PanelWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
 				// Tray strip first: icons and the chevron own their clicks
 				// and never fall through to the pill hit-test paint pass.
 				{
-					const PanelLayout L = CurrentLayout();
-					const int trayHit = TrayHit(input_.mouseX, input_.mouseY, L);
+					const PanelLayout L       = CurrentLayout();
+					const int         trayHit = TrayHit(input_.mouseX, input_.mouseY, L);
 					if (trayHit != -1)
 					{
 						if (suppressNextLeftClick_)
@@ -772,7 +906,7 @@ LRESULT PanelWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
 						return 0;
 					}
 				}
-				input_.clicked   = true;
+				input_.clicked = true;
 				InvalidateRect(hwnd, nullptr, FALSE);
 			}
 			return 0;
