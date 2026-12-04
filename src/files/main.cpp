@@ -13,6 +13,8 @@
 #include <dwmapi.h>
 #include <wincodec.h>
 #include <wrl/client.h>
+#include <ole2.h>
+#include <shlobj.h>
 #include "../common/resource.h"
 #include <algorithm>
 #include <cmath>
@@ -21,6 +23,7 @@
 #include <filesystem>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 import shell.layout;
@@ -39,6 +42,9 @@ import files.backend;
 import files.search;
 import files.preview;
 import files.m3_ui;
+import files.thumbs;
+import files.ole_dnd;
+import files.m4_ui;
 import files.transfer_model;
 import files.transfer;
 import files.transfer_ui;
@@ -146,6 +152,8 @@ struct FilesAppState
 	bool                             clipboardListening{false};
 	std::wstring                     pendingRenamePath;  // Ctrl+Shift+N: row awaiting its editor
 
+	HWND        hwnd         = nullptr;   // our own frame — drop target + timers anchor here
+
 	// Live interaction scratch.
 	float       spinTime     = 0.f;
 	bool        loadingSpin  = false;
@@ -153,7 +161,59 @@ struct FilesAppState
 	float       scrollbarGrabOffset = 0.f;
 	float       frameW       = 0.f;   // DIP dimensions of the current frame
 	float       frameH       = 0.f;
+
+	// --- M4: thumbnails, rubber-band marquee, OLE drag & drop -------------------
+	ThumbnailLoader thumbs;
+	// Device-side bitmap pool keyed by the SAME ThumbKey as the payload
+	// cache. Entries die on epoch mismatch (device loss) and are trimmed in
+	// bulk — the payload cache is the persistent truth, these are decode-free
+	// re-uploadables.
+	struct ThumbBitmapEntry
+	{
+		Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
+		uint64_t epoch{0};
+	};
+	std::unordered_map<ThumbKey, ThumbBitmapEntry, ThumbKeyHash> thumbBitmaps;
+
+	// Rubber-band marquee: the anchor lives in CONTENT coordinates (scroll-
+	// independent); the current end converts per mouse move. The baseline
+	// mask snapshots the selection at press time so Ctrl/Shift algebra can
+	// never drift mid-drag.
+	bool               marqueeActive{false};
+	int                marqueePane{0};
+	float              marqueeAnchorX{0.f};   // content x (== window x: no horizontal scrolling)
+	float              marqueeAnchorY{0.f};   // content y
+	bool               marqueeCtrl{false};
+	bool               marqueeShift{false};
+	std::vector<bool>  marqueeBaseline;
+
+	// OLE drag initiation arm: a ListRow press that has not yet crossed the
+	// system drag threshold. Once it does, capture is released and the modal
+	// DoDragDrop loop takes over — a short click never drags.
+	bool  pendingDragArmed{false};
+	int   pendingDragPane{0};
+	int   pendingDragIndex{-1};
+
+	// Marquee arm: a ListEmpty press awaiting its 4 DIP threshold. Crossing
+	// converts the press into a rubber band; releasing short of it deselects.
+	bool  marqueeArmed{false};
+	int   marqueeArmPane{0};
+
+	// OLE drop-target bookkeeping: the COM object lives across the window's
+	// lifetime; the hover rect feeds RenderDropTargetHighlight.
+	Microsoft::WRL::ComPtr<FilesDropTarget> dropTarget;
+	std::wstring dropHoverDest;
+	Rect         dropHoverRect{};
+	int          dropHoverPane{-1};   // -2 = whole-window sidebar highlight instead
+	float        lastDragOverX{0.f};
+	float        lastDragOverY{0.f};
+	bool         oleDragOverActive{false};
 };
+
+// 30 ms auto-scroll pump shared by the rubber band and OLE drag-over.
+static constexpr UINT_PTR kFilesAutoScrollTimerId = 41;
+// Grid thumbnails decode against this pixel budget on the long edge.
+static constexpr uint32_t kGridThumbTargetPx = 128;
 
 static FilesAppState* g_AppState   = nullptr;
 static bool           g_ForceD2D10 = false;
@@ -172,6 +232,10 @@ static void LeavePathEdit(HWND hwnd);
 static void RefreshActive(HWND hwnd);
 struct FrameGeometry;
 static FrameGeometry ComputeFrameGeometry(FilesAppState& s, float w, float h);
+static FilesShellLayout CurrentLayout(HWND hwnd);
+static void TabScrollMetrics(const PaneLayout& P, const TabState& tab,
+	float& outViewportH, float& outContentH);
+static float EnsureFocusVisibleScroll(const PaneLayout& P, TabState& tab, int index);
 
 // --- view projection ------------------------------------------------------------
 
@@ -214,6 +278,31 @@ static void RebuildView(TabState& tab, bool showHidden)
 			if (i < tab.selectedMask.size() && tab.selectedMask[i]) { tab.selectedIndex = static_cast<int>(i); break; }
 	}
 	tab.selectionAnchor = (std::min)(tab.selectionAnchor, static_cast<int>(tab.view.size()) - 1);
+}
+
+// Local case-insensitive path equality — files_model keeps its own copy
+// unexported; the drop highlight and selection code need it directly.
+static bool EqualsPathNoCaseCI(std::wstring_view a, std::wstring_view b)
+{
+	if (a.size() != b.size()) return false;
+	for (size_t i = 0; i < a.size(); ++i)
+		if (std::towlower(a[i]) != std::towlower(b[i])) return false;
+	return true;
+}
+
+// Case-insensitive path prefix test for thumbnail eviction: "D:\x" owns
+// "D:\x\y" but never "D:\xy" — the boundary must be a separator or the end.
+static bool PathHasPrefixCI(std::wstring_view path, std::wstring_view prefix)
+{
+	if (prefix.empty() || path.size() < prefix.size()) return false;
+	for (size_t i = 0; i < prefix.size(); ++i)
+		if (std::towlower(path[i]) != std::towlower(prefix[i])) return false;
+	if (path.size() == prefix.size()) return true;
+	const wchar_t tail = path[prefix.size()];
+	if (tail == L'\\' || tail == L'/') return true;
+	// A prefix ending in a separator already carries its own boundary.
+	const wchar_t last = prefix.back();
+	return last == L'\\' || last == L'/';
 }
 
 // --- M2: cut/transfer helpers --------------------------------------------------------
@@ -272,6 +361,16 @@ static void PasteClipboardInto(HWND hwnd, const std::wstring& destDir)
 	{
 		s.transfers.EnqueueCopy(paths, destDir);
 	}
+	// M4: a paste invalidates every thumbnail parked under the destination —
+	// the engine posts the mutation too, but the eviction here catches the
+	// paths even before the transfer thread gets scheduled.
+	s.thumbs.Cache().InvalidatePathPrefix(destDir);
+	for (auto it = s.thumbBitmaps.begin(); it != s.thumbBitmaps.end();)
+	{
+		if (PathHasPrefixCI(it->first.canonicalPath, destDir))
+			it = s.thumbBitmaps.erase(it);
+		else ++it;
+	}
 	InvalidateRect(hwnd, nullptr, FALSE);
 }
 
@@ -302,12 +401,17 @@ static void EnterRename(HWND hwnd, int rowIndex)
 	s.renameCaretTime = 0.f;
 	s.renameIme.ClearPreedit();
 
-	// The row must be on screen before the editor floats over it.
-	const float viewportH = (std::max)(0.f, s.frameH - kFilesHeaderH -
-		(s.workspace.ActiveTabs().ShouldShowTabBar() ? kFilesTabBarH : 0.f) - kFilesColHeaderH - 16.f);
-	tab->scrollDip = EnsureRowVisibleScroll(tab->scrollDip, static_cast<size_t>(rowIndex), viewportH, kFilesRowH);
+	// The row must be on screen before the editor floats over it — grid
+	// or list, the shared visibility helper knows the pane's geometry.
+	const FilesShellLayout L = CurrentLayout(hwnd);
+	const int rp = s.workspace.splitEnabled ? s.workspace.activePane : 0;
+	tab->scrollDip = EnsureFocusVisibleScroll(L.panes[rp], *tab, rowIndex);
 	InvalidateRect(hwnd, nullptr, FALSE);
 }
+
+// The rect the inline rename editor floats over — defined beside the grid
+// helpers (it needs the complete FrameGeometry and GridMetrics plumbing).
+static Rect RenameAnchorRect(const FrameGeometry& g, const FilesAppState& s);
 
 static void CancelRename(HWND hwnd)
 {
@@ -595,11 +699,19 @@ static FrameGeometry ComputeFrameGeometry(FilesAppState& s, float w, float h)
 {
 	FrameGeometry g{};
 	TabManager& activeTabs = s.workspace.ActiveTabs();
+	// M4: each pane's grid mode folds its own column header away. In single-
+	// pane mode pane 0 answers regardless of which workspace pane is active
+	// (ToggleSplit merges the survivor into panes[0] when collapsing).
+	const TabState* tab0 = s.workspace.panes[0].Active();
+	const TabState* tab1 = s.workspace.panes[1].Active();
+	const bool grid0 = tab0 && tab0->viewMode == ViewMode::Grid;
+	const bool grid1 = s.workspace.splitEnabled && tab1 && tab1->viewMode == ViewMode::Grid;
 	g.shell = ComputeFilesShellLayout(w, h, s.sidebarVisible,
 		s.workspace.panes[0].ShouldShowTabBar(),
 		CurrentTransferAggregate(s).hasAny,
 		s.workspace.splitEnabled, s.workspace.splitRatio,
-		s.workspace.splitEnabled && s.workspace.panes[1].ShouldShowTabBar());
+		s.workspace.splitEnabled && s.workspace.panes[1].ShouldShowTabBar(),
+		grid0, grid1);
 
 	// Breadcrumbs of the active path.
 	const TabState* tab = s.workspace.ActiveTab();
@@ -679,7 +791,7 @@ static void UpdateRenameImeAnchor(HWND hwnd)
 	if (!tab || s.renameState.rowIndex < 0 || s.renameState.rowIndex >= static_cast<int>(tab->view.size()))
 		return;
 	const FrameGeometry g = ComputeFrameGeometry(s, s.frameW, s.frameH);
-	const Rect rowRect = RowRectAt(g.shell, static_cast<size_t>(s.renameState.rowIndex), tab->scrollDip);
+	const Rect rowRect = RenameAnchorRect(g, s);
 	const Rect box = ComputeInlineRenameBoxRect(rowRect);
 	constexpr float kFont = 13.f;
 	const float offset = 8.f - s.renameState.scrollX +
@@ -694,6 +806,78 @@ static Rect RowRectAtPane(const PaneLayout& P, size_t rowIndex, float scrollDip)
 	const float w = P.listViewport.w - kFilesRowsInsetX * 2.f - kFilesScrollbarW;
 	const float y = P.listViewport.y + 8.f + static_cast<float>(rowIndex) * kFilesRowH - scrollDip;
 	return {x, y, (std::max)(0.f, w), kFilesRowH};
+}
+
+// --- M4 grid/scroll shared metrics ----------------------------------------------
+
+// Grid metrics of one pane for its current item count — the single source
+// the painter, hit-test, scrollbar and marquee all share.
+static GridMetrics ComputeGridMetricsPane(const PaneLayout& P, size_t itemCount)
+{
+	return ComputeGridMetrics(P.listViewport, itemCount);
+}
+
+// Mode-aware viewport/content heights. List mode keeps its historical 16
+// DIP vertical inset semantics bit-exact; grid mode measures straight off
+// the total content height GridMetrics reports (paddings included).
+static void TabScrollMetrics(const PaneLayout& P, const TabState& tab,
+	float& outViewportH, float& outContentH)
+{
+	if (tab.viewMode == ViewMode::Grid)
+	{
+		const GridMetrics m = ComputeGridMetricsPane(P, tab.view.size());
+		outViewportH = (std::max)(0.f, P.listViewport.h);
+		outContentH  = m.totalHeight;
+	}
+	else
+	{
+		outViewportH = (std::max)(0.f, P.listViewport.h - 16.f);
+		outContentH  = kFilesRowH * static_cast<float>(tab.view.size());
+	}
+}
+
+// Brings the focus row/item into view in whichever mode the tab is in.
+static float EnsureFocusVisibleScroll(const PaneLayout& P, TabState& tab, int index)
+{
+	if (tab.viewMode == ViewMode::Grid)
+	{
+		const GridMetrics m = ComputeGridMetricsPane(P, tab.view.size());
+		float scroll = EnsureGridRowVisibleScroll(tab.scrollDip, static_cast<size_t>(index),
+			(std::max)(0.f, P.listViewport.h), m);
+		return ClampScrollExtent(scroll, (std::max)(0.f, P.listViewport.h), m.totalHeight);
+	}
+	const float vpH = (std::max)(0.f, P.listViewport.h - 16.f);
+	float scroll = EnsureRowVisibleScroll(tab.scrollDip, static_cast<size_t>(index), vpH, kFilesRowH);
+	return ClampScrollOffset(scroll, vpH, kFilesRowH, tab.view.size());
+}
+
+// Mode-aware focus movement for one navigation key: grid mode moves
+// spatially across columns, list mode one row at a time (LEFT/RIGHT are
+// no-ops there — lateral keys mean nothing in a vertical list).
+static int MoveFocusModeAware(const PaneLayout& P, TabState& tab, WPARAM key)
+{
+	if (tab.view.empty()) return -1;
+	if (tab.viewMode == ViewMode::Grid)
+	{
+		const GridMetrics m = ComputeGridMetricsPane(P, tab.view.size());
+		const int visibleRows = (std::max)(1, static_cast<int>(P.listViewport.h / (m.cellH + m.gapY)));
+		return ComputeGridNextFocusIndex(tab.selectedIndex, m.columns,
+			static_cast<int>(tab.view.size()), static_cast<int>(key), visibleRows);
+	}
+	const float vpH = (std::max)(0.f, P.listViewport.h - 16.f);
+	const int visibleRows = (std::max)(1, static_cast<int>(vpH / kFilesRowH));
+	int next = tab.selectedIndex;
+	switch (key)
+	{
+		case VK_UP:    next = tab.selectedIndex <= 0 ? 0 : tab.selectedIndex - 1; break;
+		case VK_DOWN:  next = tab.selectedIndex < 0 ? 0 : tab.selectedIndex + 1; break;
+		case VK_PRIOR: next = tab.selectedIndex < 0 ? 0 : (std::max)(0, tab.selectedIndex - visibleRows); break;
+		case VK_NEXT:  next = tab.selectedIndex < 0 ? 0 : tab.selectedIndex + visibleRows; break;
+		case VK_HOME:  next = 0; break;
+		case VK_END:   next = static_cast<int>(tab.view.size()) - 1; break;
+		default: return -1;
+	}
+	return (std::clamp)(next, 0, static_cast<int>(tab.view.size()) - 1);
 }
 
 // Legacy single-pane forwarder — pane 0 and the top-level shell fields are
@@ -715,27 +899,394 @@ static int HitTestRowPane(const PaneLayout& P, float x, float y, float scrollDip
 	return index < rowCount ? static_cast<int>(index) : -1;
 }
 
-// Slim overlay scrollbar metrics for one pane.
-static bool ComputeScrollbarPane(const PaneLayout& P, float scrollDip, size_t rowCount,
-	Rect& outThumb, float& outMaxScroll)
+// Body of the rename-anchor forward declaration above: single geometry
+// source shared by the painter, the hit-test and the IME anchor. List mode
+// is the historical row rect; grid mode is the tile (the box insets itself
+// inside ComputeInlineRenameBoxRect either way).
+static Rect RenameAnchorRect(const FrameGeometry& g, const FilesAppState& s)
 {
-	const float viewportRows = (std::max)(0.f, P.listViewport.h - 16.f);
-	const float contentH = kFilesRowH * static_cast<float>(rowCount);
-	outMaxScroll = (std::max)(0.f, contentH - viewportRows);
+	const int rp = s.workspace.splitEnabled ? s.workspace.activePane : 0;
+	const TabState* rtab = s.workspace.panes[rp].Active();
+	if (!rtab || s.renameState.rowIndex < 0 ||
+		s.renameState.rowIndex >= static_cast<int>(rtab->view.size()))
+		return {};
+	const PaneLayout& P = g.shell.panes[rp];
+	if (rtab->viewMode == ViewMode::Grid)
+	{
+		const GridMetrics m = ComputeGridMetricsPane(P, rtab->view.size());
+		return GridItemRect(m, static_cast<size_t>(s.renameState.rowIndex), rtab->scrollDip);
+	}
+	return RowRectAtPane(P, static_cast<size_t>(s.renameState.rowIndex), rtab->scrollDip);
+}
+
+// --- M4 marquee / OLE drag helpers -------------------------------------------------
+
+// Per-tick marquee auto-scroll: a cursor inside the 28 DIP edge band scrolls
+// the pane, speed scaling linearly with depth so a graze crawls and a slam
+// flies. Shared by the rubber band (live mouse) and OLE drag-over (last
+// DragOver position). Direction follows which edge the cursor hugs.
+static void MarqueeAutoScrollStep(FilesAppState& s, int pane, float mouseY)
+{
+	TabState* tab = s.workspace.panes[pane].Active();
+	if (!tab) return;
+	// Frame geometry — NOT the window-bound CurrentLayout: the selftest
+	// renders without an hwnd, and the painter's truth is the frame's.
+	const FilesShellLayout L = ComputeFrameGeometry(s, s.frameW, s.frameH).shell;
+	if (pane >= L.paneCount) return;
+	const PaneLayout& P = L.panes[pane];
+	float viewportH = 0.f, contentH = 0.f;
+	TabScrollMetrics(P, *tab, viewportH, contentH);
+	const float maxScroll = (std::max)(0.f, contentH - viewportH);
+	if (maxScroll <= 0.5f) return;
+
+	constexpr float kBand = kFilesMarqueeAutoScrollInset;
+	constexpr float kMaxStep = 18.f;   // DIP per 30 ms tick at the very edge
+	float delta = 0.f;
+	const float topEdge    = P.listViewport.y;
+	const float bottomEdge = P.listViewport.y + P.listViewport.h;
+	if (mouseY < topEdge + kBand)
+		delta = -kMaxStep * (std::clamp)((topEdge + kBand - mouseY) / kBand, 0.f, 1.f);
+	else if (mouseY > bottomEdge - kBand)
+		delta = kMaxStep * (std::clamp)((mouseY - (bottomEdge - kBand)) / kBand, 0.f, 1.f);
+	if (delta == 0.f) return;
+	const float next = (std::clamp)(tab->scrollDip + delta, 0.f, maxScroll);
+	if (next != tab->scrollDip)
+	{
+		tab->scrollDip = next;
+		InvalidateRect(s.hwnd, nullptr, FALSE);
+	}
+}
+
+// Re-applies the marquee selection algebra against the CURRENT cursor.
+// Called from mouse move and from the auto-scroll timer — scrolling under a
+// pinned cursor must re-evaluate which items the band now covers. All band
+// and item math runs in content coordinates; only the painting converts.
+static void MarqueeUpdateSelection(FilesAppState& s, float mouseX, float mouseY)
+{
+	if (!s.marqueeActive) return;
+	TabState* tab = s.workspace.panes[s.marqueePane].Active();
+	if (!tab) return;
+	const FilesShellLayout L = ComputeFrameGeometry(s, s.frameW, s.frameH).shell;
+	if (s.marqueePane >= L.paneCount) return;
+	const PaneLayout& P = L.panes[s.marqueePane];
+
+	const float contentX = mouseX;   // no horizontal scrolling in either mode
+	const float contentY = mouseY + tab->scrollDip - P.listViewport.y;
+	const Rect band = MarqueeRectFromPoints(s.marqueeAnchorX, s.marqueeAnchorY, contentX, contentY);
+	if (band.w <= 0.f || band.h <= 0.f) return;
+
+	auto intersects = [](const Rect& a, const Rect& b) {
+		return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+	};
+
+	// The content-coordinate band compares against content-coordinate item
+	// rects — for the grid that is GridItemContentRect, for the list the
+	// row pitch with the viewport's top inset but WITHOUT its window y.
+	std::vector<bool> inside(tab->view.size(), false);
+	if (tab->viewMode == ViewMode::Grid)
+	{
+		const GridMetrics m = ComputeGridMetricsPane(P, tab->view.size());
+		for (size_t i = 0; i < tab->view.size(); ++i)
+			inside[i] = intersects(band, GridItemContentRect(m, i));
+	}
+	else
+	{
+		const float x = P.listViewport.x + kFilesRowsInsetX;
+		const float w = P.listViewport.w - kFilesRowsInsetX * 2.f - kFilesScrollbarW;
+		for (size_t i = 0; i < tab->view.size(); ++i)
+		{
+			const Rect rowRect{x, 8.f + static_cast<float>(i) * kFilesRowH,
+				(std::max)(0.f, w), kFilesRowH};
+			inside[i] = intersects(band, rowRect);
+		}
+	}
+
+	// One shared algebra entry point — focus/anchor tracking included, so
+	// shift-clicks after a band extend from where the sweep began.
+	ApplyMarqueeSelection(*tab, inside, s.marqueeBaseline, s.marqueeCtrl, s.marqueeShift);
+	InvalidateRect(s.hwnd, nullptr, FALSE);
+}
+
+// Arms the rubber band in press-time content coordinates. The baseline mask
+// freezes the selection so Ctrl/Shift algebra composes honestly against
+// what the press started with — including the legacy single-selection the
+// mask has not materialized yet.
+static void MarqueeBegin(FilesAppState& s, int pane, float pressX, float pressY,
+	bool ctrl, bool shift)
+{
+	TabState* tab = s.workspace.panes[pane].Active();
+	if (!tab) return;
+	const FilesShellLayout L = ComputeFrameGeometry(s, s.frameW, s.frameH).shell;
+	if (pane >= L.paneCount) return;
+	const PaneLayout& P = L.panes[pane];
+
+	s.marqueeActive = true;
+	s.marqueePane   = pane;
+	s.marqueeAnchorX = pressX;
+	s.marqueeAnchorY = pressY + tab->scrollDip - P.listViewport.y;
+	s.marqueeCtrl  = ctrl;
+	s.marqueeShift = shift;
+	s.marqueeBaseline.assign(tab->view.size(), false);
+	if (!tab->selectedMask.empty())
+	{
+		for (size_t i = 0; i < (std::min)(tab->selectedMask.size(), tab->view.size()); ++i)
+			s.marqueeBaseline[i] = tab->selectedMask[i];
+	}
+	else if (tab->selectedIndex >= 0 && tab->selectedIndex < static_cast<int>(tab->view.size()))
+	{
+		s.marqueeBaseline[static_cast<size_t>(tab->selectedIndex)] = true;
+	}
+	SetTimer(s.hwnd, kFilesAutoScrollTimerId, 30, nullptr);
+}
+
+// Ends the rubber band; selection already committed incrementally.
+static void MarqueeEnd(FilesAppState& s)
+{
+	if (!s.marqueeActive) return;
+	s.marqueeActive = false;
+	s.marqueeBaseline.clear();
+	if (!s.oleDragOverActive) KillTimer(s.hwnd, kFilesAutoScrollTimerId);
+	InvalidateRect(s.hwnd, nullptr, FALSE);
+}
+
+// Crossed the system drag threshold since the press? Metrics come in raw
+// physical pixels — converted through the same DIP scale everything else uses.
+static bool DragThresholdCrossed(const FilesAppState& s, float x, float y)
+{
+	const float scale = DipScale(s.hwnd);
+	const float cx = static_cast<float>(GetSystemMetrics(SM_CXDRAG)) * scale;
+	const float cy = static_cast<float>(GetSystemMetrics(SM_CYDRAG)) * scale;
+	return std::fabs(x - s.input.pressX) > cx || std::fabs(y - s.input.pressY) > cy;
+}
+
+// Launches the modal OLE drag loop for the armed row. The pressed row wins
+// alone when it was never selected; a selected row drags the whole mask —
+// that is the Explorer contract fingers already know. Runs synchronously:
+// the modal loop eats the matching LBUTTONUP, so selection state survives
+// the round trip untouched.
+static void BeginOleDragFromSelection(FilesAppState& s, int pane, int rowIndex)
+{
+	s.pendingDragArmed = false;
+	TabState* tab = s.workspace.panes[pane].Active();
+	if (!tab || rowIndex < 0 || rowIndex >= static_cast<int>(tab->view.size())) return;
+
+	std::vector<std::wstring> paths;
+	if (IsRowSelected(*tab, rowIndex))
+		paths = SelectedPaths(*tab);
+	else if (static_cast<size_t>(rowIndex) < tab->view.size())
+		paths.push_back(tab->view[static_cast<size_t>(rowIndex)].fullPath);
+	if (paths.empty()) return;
+
+	ReleaseCapture();   // the drag loop needs clean mouse routing
+	DWORD effect = DROPEFFECT_NONE;
+	StartOleFileDrag(paths, DROPEFFECT_COPY | DROPEFFECT_MOVE, effect);
+	// The target enqueued whatever landed inside our own window; MOVE effects
+	// that landed outside are the external receiver's business. Either way
+	// the drop side already refreshed anything that changed.
+	s.input.mouseDown = false;
+	// If a late LBUTTONUP still arrives (the modal loop normally eats it),
+	// the press coordinates no longer match anything clickable — the drag
+	// must never collapse back into a click-select.
+	s.input.pressX = s.input.pressY = -1e9f;
+	InvalidateRect(s.hwnd, nullptr, FALSE);
+}
+
+struct FilesHit
+{
+	enum class Kind {
+		None, Breadcrumb, BreadcrumbEmpty, TabItem, TabClose, TabPlus,
+		SidebarPlace, SidebarBookmark, SidebarDrive,
+		ListRow, ListEmpty, ColumnHeader, Scrollbar, DropdownItem,
+		// M2 overlays: the confirm card is modal, the popover rows carry
+		// per-task actions, the rename editor swallows its own rect.
+		TransferButton, TransferPopoverBody, TransferPause, TransferCancel,
+		TransferSkip, TransferReplace, TransferKeepBoth, TransferApplyAll, TransferDismiss,
+		ConfirmYes, ConfirmNo, RenameEditor,
+		// M3: search field clear button, filter capsule clear, the pane
+		// divider drag strip and the Quick Look overlay's pieces.
+		SearchBarClear, FilterClear, Splitter,
+		QuickLookBody, QuickLookOpenExternal, QuickLookClose, QuickLookPrev, QuickLookNext
+	} kind{Kind::None};
+	int      index{-1};        // row/tab/bookmark/crumb index
+	int      paneIndex{0};     // which pane owns a tab/row/scrollbar hit
+	uint64_t popoverTaskId{0}; // transfer-popover row actions address tasks by id
+	size_t   bookmarkOrdinal{0};
+};
+
+// HitTestFilesUi is defined with the input handlers below — the drop
+// resolver only needs its signature.
+static FilesHit HitTestFilesUi(FilesAppState& s, const FrameGeometry& g, float x, float y);
+
+// --- M4 OLE drop-target resolution ----------------------------------------------------
+
+// Where would a drop at this window-space DIP point land? Empty = refuse.
+// The drop target converts screen coordinates itself — the resolver works
+// purely in the window's DIP frame. As a side effect it PINS the highlight
+// geometry into app state: DragOver is modal-loop reentrant but never
+// concurrent, and painting the exact rect the resolver approved keeps the
+// effect bits and the pixels in lockstep. Precedence: sidebar row → folder
+// row inside a pane → pane body (only a plain browsing tab accepts foreign
+// drops — search/filter views are ghosts of elsewhere).
+static std::wstring ResolveDropDestinationDip(HWND hwnd, float x, float y, DWORD keyState,
+	const std::vector<std::wstring>& sources)
+{
+	std::wstring empty;
+	if (!g_AppState) return empty;
+	auto& s = *g_AppState;
+	const bool ctrlHeld = (keyState & MK_CONTROL) != 0;
+	const FrameGeometry g = ComputeFrameGeometry(s, s.frameW, s.frameH);
+
+	std::wstring dest;
+	Rect rect{};
+	int pane = -1;
+
+	// The auto-scroll timer reads the freshest drag position from here —
+	// the resolver is the only place the point arrives in DIP.
+	s.lastDragOverX = x;
+	s.lastDragOverY = y;
+
+	{
+		const FilesHit hit = HitTestFilesUi(s, g, x, y);
+		if (hit.kind == FilesHit::Kind::SidebarPlace &&
+			hit.index >= 0 && hit.index < static_cast<int>(s.places.size()))
+		{
+			dest = s.places[static_cast<size_t>(hit.index)].path;
+			if (hit.index < static_cast<int>(g.sidebarRows.size()))
+				rect = g.sidebarRows[static_cast<size_t>(hit.index)].rect;
+			pane = -2;
+		}
+		else if (hit.kind == FilesHit::Kind::SidebarDrive &&
+			hit.index >= 0 && hit.index < static_cast<int>(s.drives.size()))
+		{
+			dest = s.drives[static_cast<size_t>(hit.index)].rootPath;
+			if (hit.index < static_cast<int>(g.sidebarRows.size()))
+				rect = g.sidebarRows[static_cast<size_t>(hit.index)].rect;
+			pane = -2;
+		}
+		else if (hit.kind == FilesHit::Kind::SidebarBookmark)
+		{
+			size_t seen = 0;
+			for (const auto& line : s.bookmarks)
+			{
+				if (!line.isBookmark) continue;
+				if (seen == static_cast<size_t>(hit.index))
+				{
+					dest = line.record.path;
+					break;
+				}
+				++seen;
+			}
+			if (hit.index < static_cast<int>(g.sidebarRows.size()))
+				rect = g.sidebarRows[static_cast<size_t>(hit.index)].rect;
+			pane = -2;
+		}
+		else if (hit.kind == FilesHit::Kind::ListRow && hit.index >= 0 && hit.paneIndex >= 0)
+		{
+			TabState* tab = s.workspace.panes[hit.paneIndex].Active();
+			if (tab && hit.index < static_cast<int>(tab->view.size()))
+			{
+				const auto& entry = tab->view[static_cast<size_t>(hit.index)];
+				if (entry.isDirectory)
+				{
+					dest = entry.fullPath;
+					rect = tab->viewMode == ViewMode::Grid
+						? GridItemRect(ComputeGridMetricsPane(g.shell.panes[hit.paneIndex], tab->view.size()),
+							static_cast<size_t>(hit.index), tab->scrollDip)
+						: RowRectAtPane(g.shell.panes[hit.paneIndex], static_cast<size_t>(hit.index), tab->scrollDip);
+					pane = hit.paneIndex;
+				}
+			}
+		}
+		else if ((hit.kind == FilesHit::Kind::ListEmpty || hit.kind == FilesHit::Kind::ColumnHeader ||
+			hit.kind == FilesHit::Kind::Scrollbar) && hit.paneIndex >= 0)
+		{
+			// Bare canvas: the pane's own directory — but only a plain
+			// browsing tab accepts foreign drops; search/filter views are
+			// ghosts of elsewhere.
+			TabState* tab = s.workspace.panes[hit.paneIndex].Active();
+			if (tab && !tab->searchActive && tab->filterText.empty() && !tab->currentPath.empty())
+			{
+				dest = tab->currentPath;
+				rect = g.shell.panes[hit.paneIndex].listViewport;
+				pane = hit.paneIndex;
+			}
+		}
+	}
+
+	if (dest.empty() || !IsValidDropDestination(sources, dest, ctrlHeld))
+	{
+		s.dropHoverRect = {};
+		s.dropHoverPane = -1;
+		return empty;
+	}
+
+	s.dropHoverRect = rect;
+	s.dropHoverPane = pane;
+	return dest;
+}
+
+// Slim overlay scrollbar metrics for one pane — mode-aware: the caller
+// supplies the viewport/content heights from TabScrollMetrics so the same
+// thumb math serves the row pitch and the grid canvas alike.
+static bool ComputeScrollbarPane(const PaneLayout& P, float scrollDip,
+	float viewportH, float contentH, Rect& outThumb, float& outMaxScroll)
+{
+	outMaxScroll = (std::max)(0.f, contentH - viewportH);
 	if (outMaxScroll <= 0.5f) return false;
 	const float trackH = P.scrollbarTrack.h - 16.f;
-	const float thumbH = (std::max)(28.f, trackH * viewportRows / (viewportRows + outMaxScroll));
+	const float thumbH = (std::max)(28.f, trackH * viewportH / (viewportH + outMaxScroll));
 	const float travel = trackH - thumbH;
 	const float thumbY = P.scrollbarTrack.y + 8.f + travel * (scrollDip / outMaxScroll);
 	outThumb = {P.scrollbarTrack.x + 2.f, thumbY, 4.f, thumbH};
 	return true;
 }
 
-// Legacy single-pane forwarder (bit-identical in single-pane mode).
-static bool ComputeScrollbar(const FilesShellLayout& L, float scrollDip, size_t rowCount,
+// Convenience wrapper: derives the metrics from the tab itself.
+static bool ComputeScrollbarForTab(const PaneLayout& P, const TabState& tab,
 	Rect& outThumb, float& outMaxScroll)
 {
-	return ComputeScrollbarPane(L.panes[0], scrollDip, rowCount, outThumb, outMaxScroll);
+	float viewportH = 0.f, contentH = 0.f;
+	TabScrollMetrics(P, tab, viewportH, contentH);
+	return ComputeScrollbarPane(P, tab.scrollDip, viewportH, contentH, outThumb, outMaxScroll);
+}
+
+// M4: switches the active tab between list and grid, keeping the focused
+// row on screen through the remapping. No-op when the mode already matches.
+static void SetActiveViewMode(HWND hwnd, ViewMode mode)
+{
+	if (!g_AppState) return;
+	auto& s = *g_AppState;
+	TabState* tab = s.workspace.ActiveTab();
+	if (!tab || tab->viewMode == mode) return;
+	tab->viewMode = mode;
+	const FilesShellLayout L = CurrentLayout(hwnd);
+	const int p = s.workspace.splitEnabled ? s.workspace.activePane : 0;
+	if (p < L.paneCount)
+	{
+		float viewportH = 0.f, contentH = 0.f;
+		TabScrollMetrics(L.panes[p], *tab, viewportH, contentH);
+		const float maxScroll = (std::max)(0.f, contentH - viewportH);
+		tab->scrollDip = (std::clamp)(tab->scrollDip, 0.f, maxScroll);
+		if (tab->selectedIndex >= 0)
+			tab->scrollDip = EnsureFocusVisibleScroll(L.panes[p], *tab, tab->selectedIndex);
+	}
+	InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+// Mode-aware keyboard focus move + visibility scroll for the active pane.
+// Shared by the list handler, the search field, the filter layer and the
+// Quick Look overlay — the four paths can never disagree on grid geometry.
+static int KeyboardFocusStep(HWND hwnd, TabState& tab, WPARAM key)
+{
+	if (!g_AppState) return -1;
+	auto& s = *g_AppState;
+	const FrameGeometry g = ComputeFrameGeometry(s, s.frameW, s.frameH);
+	const int p = s.workspace.splitEnabled ? s.workspace.activePane : 0;
+	if (p >= g.shell.paneCount) return -1;
+	const int next = MoveFocusModeAware(g.shell.panes[p], tab, key);
+	if (next >= 0)
+		tab.scrollDip = EnsureFocusVisibleScroll(g.shell.panes[p], tab, next);
+	return next;
 }
 
 // --- symbolic sidebar icons (hand-drawn, Adwaita stroke language) --------------
@@ -918,7 +1469,9 @@ static void PaintHeaderChrome(UiContext& ui, const FrameGeometry& g, FilesAppSta
 		d2d.DrawLine(fx + 2.5f, cy, fx - 2.5f, cy + 5.f, Gnome::kFg, fwdAlpha, 1.6f);
 	}
 
-	// Split + view capsules (visual placeholders — split is M3, grid is M4).
+	// Split + view capsules. The view glyph mirrors the ACTIVE mode — the
+	// target the click switches away from, not toward (Explorer convention:
+	// the icon says what you are looking at).
 	for (const auto& [key, rect, split] : {
 		std::tuple{"files.splitbtn", L.splitBtn, true},
 		std::tuple{"files.viewbtn", L.viewBtn, false} })
@@ -937,9 +1490,24 @@ static void PaintHeaderChrome(UiContext& ui, const FrameGeometry& g, FilesAppSta
 		}
 		else
 		{
-			d2d.DrawLine(cx - 7.f, cy - 4.f, cx + 7.f, cy - 4.f, Gnome::kFg, 0.85f, 1.5f);
-			d2d.DrawLine(cx - 7.f, cy,       cx + 7.f, cy,       Gnome::kFg, 0.85f, 1.5f);
-			d2d.DrawLine(cx - 7.f, cy + 4.f, cx + 3.f, cy + 4.f, Gnome::kFg, 0.85f, 1.5f);
+			const TabState* vtab = g_AppState ? g_AppState->workspace.ActiveTab() : nullptr;
+			const bool grid = vtab && vtab->viewMode == ViewMode::Grid;
+			if (grid)
+			{
+				// 2x2 rounded squares — the grid lattice pictogram.
+				for (int gx = 0; gx < 2; ++gx)
+					for (int gy = 0; gy < 2; ++gy)
+					{
+						const Rect cell{cx - 8.f + gx * 9.f, cy - 7.f + gy * 8.f, 7.f, 6.f};
+						d2d.DrawRoundRect(cell, 1.5f, Gnome::kFg, 0.85f, 1.3f);
+					}
+			}
+			else
+			{
+				d2d.DrawLine(cx - 7.f, cy - 4.f, cx + 7.f, cy - 4.f, Gnome::kFg, 0.85f, 1.5f);
+				d2d.DrawLine(cx - 7.f, cy,       cx + 7.f, cy,       Gnome::kFg, 0.85f, 1.5f);
+				d2d.DrawLine(cx - 7.f, cy + 4.f, cx + 3.f, cy + 4.f, Gnome::kFg, 0.85f, 1.5f);
+			}
 		}
 	}
 
@@ -1270,6 +1838,78 @@ static void PaintSidebar(UiContext& ui, const FrameGeometry& g, FilesAppState& s
 // One pane's column header + virtual-scrolled row set. Folders pin above
 // files; only the visible band renders. The M3 additions: the Modified
 // column collapses in narrow panes, and search results wear their relative
+// --- M4 thumbnail device pipeline --------------------------------------------------
+
+// Cache key for one entry: canonical path + the exact directory-entry
+// stamps, so an edit that rewrites the file naturally misses the stale
+// payload without any explicit bookkeeping.
+static ThumbKey ThumbKeyForEntry(const FileEntry& entry)
+{
+	ThumbKey key{};
+	key.canonicalPath = CanonicalizeThumbPath(entry.fullPath);
+	key.mtimeTicks = (static_cast<uint64_t>(entry.mtimeUtc.dwHighDateTime) << 32) |
+		entry.mtimeUtc.dwLowDateTime;
+	key.fileSize = entry.size;
+	key.targetPx = kGridThumbTargetPx;
+	return key;
+}
+
+// Render-thread upload: returns the device bitmap for the entry when one is
+// decodable RIGHT NOW, otherwise queues the async decode once and returns
+// null — the tile falls back to its shell icon until WM_APP_FILES_THUMB_READY
+// invalidates. SVG payloads rasterize here on the render thread (D2D is
+// device-bound); images upload straight from the worker's BGRA buffer.
+static ID2D1Bitmap* EnsureThumbBitmap(FilesAppState& s, const FileEntry& entry)
+{
+	if (!NeedsAsyncThumbnail(entry.name, entry.isDirectory)) return nullptr;
+	const ThumbKey key = ThumbKeyForEntry(entry);
+	const ThumbPayload* payload = s.thumbs.Cache().Find(key);
+	if (!payload || payload->kind == ThumbKind::None || payload->kind == ThumbKind::Failed)
+	{
+		if (!payload)
+			s.thumbs.Request(key, entry.fullPath);
+		return nullptr;
+	}
+
+	auto it = s.thumbBitmaps.find(key);
+	if (it != s.thumbBitmaps.end() && it->second.epoch == s.d2d.epoch && it->second.bitmap)
+		return it->second.bitmap.Get();
+
+	Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
+	if (payload->kind == ThumbKind::ImageBgra && payload->width && payload->height &&
+		!payload->bgraPixels.empty())
+	{
+		bitmap = s.d2d.CreateBitmapFromMemory(payload->bgraPixels.data(), payload->width, payload->height);
+	}
+	else if (payload->kind == ThumbKind::SvgXml && !payload->svgXml.empty())
+	{
+		const float targetPx = kGridThumbTargetPx * s.d2d.currentDpi / 96.f;
+		float vbW = 0.f, vbH = 0.f;
+		bitmap = RasterizeSvgMemory(s.d2d.d2dFactory.Get(), s.d2d.renderTarget.Get(),
+			payload->svgXml, targetPx, targetPx, vbW, vbH);
+	}
+	if (!bitmap) return nullptr;
+
+	// Bulk-trim the pool: entries die in halves, the payload cache keeps
+	// re-uploading cheap. Epoch-mismatched entries are dead weight first.
+	if (s.thumbBitmaps.size() >= 96)
+	{
+		for (auto scan = s.thumbBitmaps.begin(); scan != s.thumbBitmaps.end();)
+		{
+			if (scan->second.epoch != s.d2d.epoch)
+				scan = s.thumbBitmaps.erase(scan);
+			else ++scan;
+		}
+		while (s.thumbBitmaps.size() >= 96)
+			s.thumbBitmaps.erase(s.thumbBitmaps.begin());
+	}
+	FilesAppState::ThumbBitmapEntry slot{};
+	slot.bitmap = bitmap;
+	slot.epoch  = s.d2d.epoch;
+	s.thumbBitmaps[key] = std::move(slot);
+	return s.thumbBitmaps[key].bitmap.Get();
+}
+
 // subpath as a muted suffix after the name.
 static void PaintPane(UiContext& ui, const FrameGeometry& g, FilesAppState& s, int paneIndex)
 {
@@ -1448,10 +2088,89 @@ static void PaintPane(UiContext& ui, const FrameGeometry& g, FilesAppState& s, i
 		// Slim overlay scrollbar.
 		Rect thumb{};
 		float maxScroll = 0.f;
-		if (ComputeScrollbarPane(P, tab->scrollDip, tab->view.size(), thumb, maxScroll))
+		if (ComputeScrollbarForTab(P, *tab, thumb, maxScroll))
 		{
 			d2d.FillRoundRect(thumb, 2.f, 0xFFFFFF, 0.18f);
 		}
+	}
+}
+
+// M4 grid canvas: thumbnail tiles on the shared GridMetrics geometry. The
+// loading/error/empty states above are shared with the list; only the
+// canvas body differs. Zero type labels, zero resolution stickers — the
+// design red lines are load-bearing here.
+static void PaintGridPane(UiContext& ui, const FrameGeometry& g, FilesAppState& s, int paneIndex)
+{
+	auto& d2d = ui.d2d;
+	const PaneLayout& P = g.shell.panes[paneIndex];
+	TabState* tab = s.workspace.panes[paneIndex].Active();
+	if (!tab || tab->loading || !tab->errorText.empty() || tab->view.empty()) return;
+
+	const bool paneFocused = !s.workspace.splitEnabled || s.workspace.activePane == paneIndex;
+	const GridMetrics m = ComputeGridMetricsPane(P, tab->view.size());
+	const GridRowRange rows = ComputeVisibleGridRowRange(tab->scrollDip, P.listViewport.h, m);
+
+	auto clip = d2d.PushClip(P.listViewport);
+	const size_t begin = rows.begin * static_cast<size_t>(m.columns);
+	const size_t end   = (std::min)(tab->view.size(), rows.end * static_cast<size_t>(m.columns));
+
+	for (size_t i = begin; i < end; ++i)
+	{
+		const auto& entry = tab->view[i];
+		const Rect tile = GridItemRect(m, i, tab->scrollDip);
+		GridTileStyle style{};
+		style.selected  = IsRowSelected(*tab, static_cast<int>(i));
+		style.cutDim    = IsCutDimmed(s, entry.fullPath);
+		style.paneDim   = !paneFocused;
+		style.dropHover = !s.dropHoverDest.empty() && s.dropHoverPane == paneIndex &&
+			entry.isDirectory && EqualsPathNoCaseCI(entry.fullPath, s.dropHoverDest);
+		if (!style.selected)
+		{
+			const bool hovered = ui.input.IsHovered(tile) && ui.input.mouseY >= P.listViewport.y;
+			// 0..1 intensity ramp with the shared asymmetric hover feel:
+			// fast-in so the tile never lags the cursor, slow-out trailing.
+			style.hoverT = ui.anim.TweenFloat(
+				AnimId::Make("files.tile", paneIndex * 4096 + static_cast<int>(i)),
+				hovered ? (ui.input.IsPressed(tile) ? 1.f : 0.7f) : 0.f,
+				hovered ? kHoverFadeInSeconds : kHoverFadeOutSeconds, ease::OutCubic);
+		}
+		ID2D1Bitmap* bitmap = EnsureThumbBitmap(s, entry);
+		RenderGridTile(ui, tile, entry, bitmap, style);
+
+		// M3 search suffix in the grid: the parent directory rides the
+		// second label line in muted grey when the name fits on one line —
+		// otherwise the name itself owns both lines. Implemented inside
+		// RenderGridTile's layout band: the dir is drawn BELOW the name's
+		// first line only when a two-line name would not consume it.
+		if (tab->searchActive && !tab->searchRoot.empty())
+		{
+			const std::wstring rel = RelativeSubpathDisplay(tab->searchRoot, entry.fullPath);
+			if (!rel.empty())
+			{
+				const size_t sep = rel.find_last_of(L'\\');
+				const std::wstring dirPart = sep == std::wstring::npos ? rel : rel.substr(0, sep);
+				if (!dirPart.empty() && tile.h > 0.f)
+				{
+					const Rect label = GridItemLabelRect(tile);
+					const float nameW = d2d.MeasureTextWidth(entry.name, 12.f);
+					if (nameW <= label.w)   // single-line name: the second line is free
+					{
+						const Rect dirRect{label.x, label.y + 16.f, label.w, 14.f};
+						d2d.DrawLabel(dirRect, dirPart, 10.f, 0x8A8A92, 0.85f,
+							TextAlign::Center, FontWeight::Regular);
+					}
+				}
+			}
+		}
+	}
+
+	// Slim overlay scrollbar (same math as the list — the content height
+	// comes from the grid metrics through ComputeScrollbarForTab).
+	Rect thumb{};
+	float maxScroll = 0.f;
+	if (ComputeScrollbarForTab(P, *tab, thumb, maxScroll))
+	{
+		d2d.FillRoundRect(thumb, 2.f, 0xFFFFFF, 0.18f);
 	}
 }
 
@@ -1541,7 +2260,8 @@ static void RenderFilesContents(UiContext& ui, FilesAppState& s, bool zoomed)
 
 	PaintSidebar(ui, g, s);
 
-	// Panes: header strips (split only) then each list.
+	// Panes: header strips (split only) then each canvas — M4 dispatches the
+	// body between the list painter and the grid painter per pane mode.
 	for (int p = 0; p < g.shell.paneCount; ++p)
 	{
 		if (s.workspace.splitEnabled && g.shell.panes[p].paneHeader.h > 0.f)
@@ -1551,8 +2271,37 @@ static void RenderFilesContents(UiContext& ui, FilesAppState& s, bool zoomed)
 				ptab ? ptab->currentPath : std::wstring{},
 				s.workspace.activePane == p);
 		}
-		PaintPane(ui, g, s, p);
+		TabState* paneTab = s.workspace.panes[p].Active();
+		// The grid painter owns a populated grid canvas only — loading,
+		// error and empty states stay with the shared list painter.
+		if (paneTab && paneTab->viewMode == ViewMode::Grid && !paneTab->loading &&
+			paneTab->errorText.empty() && !paneTab->view.empty())
+			PaintGridPane(ui, g, s, p);
+		else
+			PaintPane(ui, g, s, p);
 	}
+
+	// M4 rubber band: recompute from anchor + LIVE mouse in content
+	// coordinates, then convert the band BACK into window space for the
+	// painter — hit-test and pixels share one geometric truth.
+	if (s.marqueeActive && s.marqueePane < g.shell.paneCount)
+	{
+		TabState* mtab = s.workspace.panes[s.marqueePane].Active();
+		if (mtab)
+		{
+			const PaneLayout& mp = g.shell.panes[s.marqueePane];
+			const float cx = ui.input.mouseX;
+			const float cy = ui.input.mouseY + mtab->scrollDip - mp.listViewport.y;
+			Rect band = MarqueeRectFromPoints(s.marqueeAnchorX, s.marqueeAnchorY, cx, cy);
+			band.y = band.y - mtab->scrollDip + mp.listViewport.y;
+			RenderMarqueeBox(ui, mp.listViewport, band);
+		}
+	}
+
+	// M4 OLE drop highlight: row rect / sidebar rail / whole-pane halo from
+	// the geometry the resolver pinned during DragOver.
+	if (!s.dropHoverDest.empty() && s.dropHoverRect.w > 0.f)
+		RenderDropTargetHighlight(ui, s.dropHoverRect);
 
 	// The split divider itself: a hairline with a hover glow.
 	if (g.shell.splitEnabled && g.shell.splitterRect.w > 0.f)
@@ -1586,9 +2335,7 @@ static void RenderFilesContents(UiContext& ui, FilesAppState& s, bool zoomed)
 		if (const TabState* rtab = s.workspace.ActiveTab();
 			rtab && s.renameState.rowIndex >= 0 && s.renameState.rowIndex < static_cast<int>(rtab->view.size()))
 		{
-			const int rp = s.workspace.splitEnabled ? s.workspace.activePane : 0;
-			const Rect rowRect = RowRectAtPane(g.shell.panes[rp],
-				static_cast<size_t>(s.renameState.rowIndex), rtab->scrollDip);
+			const Rect rowRect = RenameAnchorRect(g, s);
 			RenderInlineRenameBox(ui, rowRect, s.renameState, s.renameCaretTime);
 		}
 	}
@@ -1631,6 +2378,8 @@ static void RenderFilesContents(UiContext& ui, FilesAppState& s, bool zoomed)
 // animating popover — the message loop switches to DwmFlush-paced frames.
 static bool NeedsFramePump(const FilesAppState& s)
 {
+	if (s.marqueeActive) return true;      // the band tracks the cursor
+	if (s.oleDragOverActive) return true;  // edge auto-scroll + hover frame
 	if (s.loadingSpin) return true;
 	if (CurrentTransferAggregate(s).hasActive) return true;
 	if (s.renameState.active) return true;   // caret blink
@@ -2199,28 +2948,6 @@ static void DispatchMenuAction(HWND hwnd, int id)
 
 // --- hit testing ---------------------------------------------------------------------
 
-struct FilesHit
-{
-	enum class Kind {
-		None, Breadcrumb, BreadcrumbEmpty, TabItem, TabClose, TabPlus,
-		SidebarPlace, SidebarBookmark, SidebarDrive,
-		ListRow, ListEmpty, ColumnHeader, Scrollbar, DropdownItem,
-		// M2 overlays: the confirm card is modal, the popover rows carry
-		// per-task actions, the rename editor swallows its own rect.
-		TransferButton, TransferPopoverBody, TransferPause, TransferCancel,
-		TransferSkip, TransferReplace, TransferKeepBoth, TransferApplyAll, TransferDismiss,
-		ConfirmYes, ConfirmNo, RenameEditor,
-		// M3: search field clear button, filter capsule clear, the pane
-		// divider drag strip and the Quick Look overlay's pieces.
-		SearchBarClear, FilterClear, Splitter,
-		QuickLookBody, QuickLookOpenExternal, QuickLookClose, QuickLookPrev, QuickLookNext
-	} kind{Kind::None};
-	int      index{-1};        // row/tab/bookmark/crumb index
-	int      paneIndex{0};     // which pane owns a tab/row/scrollbar hit
-	uint64_t popoverTaskId{0}; // transfer-popover row actions address tasks by id
-	size_t   bookmarkOrdinal{0};
-};
-
 // Locates which breadcrumb segment owns a point, walking the same layout the
 // painter used. -1 = inside the bar but on no segment (the empty zone that
 // enters edit mode).
@@ -2324,7 +3051,7 @@ static FilesHit HitTestFilesUi(FilesAppState& s, const FrameGeometry& g, float x
 		if (const TabState* rtab = s.workspace.ActiveTab();
 			rtab && s.renameState.rowIndex >= 0 && s.renameState.rowIndex < static_cast<int>(rtab->view.size()))
 		{
-			const Rect rowRect = RowRectAt(L, static_cast<size_t>(s.renameState.rowIndex), rtab->scrollDip);
+			const Rect rowRect = RenameAnchorRect(g, s);
 			if (ComputeInlineRenameBoxRect(rowRect).Contains(x, y))
 			{
 				hit.kind = FilesHit::Kind::RenameEditor;
@@ -2511,7 +3238,7 @@ static FilesHit HitTestFilesUi(FilesAppState& s, const FrameGeometry& g, float x
 		{
 			Rect thumb{};
 			float maxScroll = 0.f;
-			if (ComputeScrollbarPane(P, ptab->scrollDip, ptab->view.size(), thumb, maxScroll))
+			if (ComputeScrollbarForTab(P, *ptab, thumb, maxScroll))
 			{
 				hit.kind = FilesHit::Kind::Scrollbar;
 				hit.paneIndex = p;
@@ -2521,7 +3248,13 @@ static FilesHit HitTestFilesUi(FilesAppState& s, const FrameGeometry& g, float x
 
 		if (P.listViewport.Contains(x, y))
 		{
-			const int row = HitTestRowPane(P, x, y, ptab->scrollDip, ptab->view.size());
+			// M4: grid panes hit-test on the tile lattice; list panes keep
+			// the row pitch. Both agree on the ListRow/ListEmpty split so
+			// downstream selection logic never learns the difference.
+			const int row = ptab->viewMode == ViewMode::Grid
+				? HitTestGridItem(ComputeGridMetricsPane(P, ptab->view.size()), P.listViewport,
+					x, y, ptab->scrollDip, ptab->view.size())
+				: HitTestRowPane(P, x, y, ptab->scrollDip, ptab->view.size());
 			hit.kind = row >= 0 ? FilesHit::Kind::ListRow : FilesHit::Kind::ListEmpty;
 			hit.index = row;
 			hit.paneIndex = p;
@@ -2649,38 +3382,8 @@ static bool HandleEditKey(HWND hwnd, WPARAM key)
 	return false;
 }
 
-// Navigation/list keys outside the path edit mode.
-// Focus-row movement shared by list mode, filter mode and Quick Look
-// cycling. Returns the new focus row index (clamped), or -1 when nothing
-// moved (empty view).
-static int MoveRowFocus(TabState& tab, WPARAM key, float viewportH)
-{
-	if (tab.view.empty()) return -1;
-	const int visibleRows = (std::max)(1, static_cast<int>(viewportH / kFilesRowH));
-	int next = tab.selectedIndex;
-	switch (key)
-	{
-		case VK_UP:    next = tab.selectedIndex <= 0 ? 0 : tab.selectedIndex - 1; break;
-		case VK_DOWN:  next = tab.selectedIndex < 0 ? 0 : tab.selectedIndex + 1; break;
-		case VK_PRIOR: next = tab.selectedIndex < 0 ? 0 : (std::max)(0, tab.selectedIndex - visibleRows); break;
-		case VK_NEXT:  next = tab.selectedIndex < 0 ? 0 : tab.selectedIndex + visibleRows; break;
-		case VK_HOME:  next = 0; break;
-		case VK_END:   next = static_cast<int>(tab.view.size()) - 1; break;
-		default: return -1;
-	}
-	return (std::clamp)(next, 0, static_cast<int>(tab.view.size()) - 1);
-}
-
-// Viewport height of the active pane's list area — the one geometry input
-// the keyboard paths need.
-static float ActivePaneViewportH(FilesAppState& s)
-{
-	const FrameGeometry g = ComputeFrameGeometry(s, s.frameW, s.frameH);
-	const int p = s.workspace.splitEnabled ? s.workspace.activePane : 0;
-	return (std::max)(0.f, g.shell.panes[p].listViewport.h - 16.f);
-}
-
-// Navigation/list keys outside every text-edit mode.
+// Navigation/list keys outside every text-edit mode. M4 focus movement is
+// mode-aware (grid lattice vs row walk) through KeyboardFocusStep.
 static void HandleListKey(HWND hwnd, WPARAM key)
 {
 	auto& s = *g_AppState;
@@ -2749,6 +3452,13 @@ static void HandleListKey(HWND hwnd, WPARAM key)
 			case 'N':
 				if (shift) CreateFolderAndRename(hwnd);
 				return;
+			case '1':
+				// Ctrl+1 pins the list view; Ctrl+2 pins the grid.
+				SetActiveViewMode(hwnd, ViewMode::List);
+				return;
+			case '2':
+				SetActiveViewMode(hwnd, ViewMode::Grid);
+				return;
 		}
 	}
 
@@ -2805,17 +3515,14 @@ static void HandleListKey(HWND hwnd, WPARAM key)
 		return;
 	}
 
-	// Selection movement.
+	// Selection movement — M4 mode-aware: grid pans spatially, lists walk.
 	if (tab->view.empty()) return;
-	const float viewportH = ActivePaneViewportH(s);
-	const int next = MoveRowFocus(*tab, key, viewportH);
+	const int next = KeyboardFocusStep(hwnd, *tab, key);
 	if (next < 0) return;
 	if (shift)
 		SelectRangeTo(*tab, next);
 	else
 		SelectSingleRow(*tab, next);
-	tab->scrollDip = EnsureRowVisibleScroll(tab->scrollDip, static_cast<size_t>(next), viewportH, kFilesRowH);
-	tab->scrollDip = ClampScrollOffset(tab->scrollDip, viewportH, kFilesRowH, tab->view.size());
 	s.input.mouseX = s.input.mouseY = -1.f;  // hover must not fight the keyboard
 	InvalidateRect(hwnd, nullptr, FALSE);
 }
@@ -2852,17 +3559,15 @@ static bool HandleSearchKey(HWND hwnd, WPARAM key)
 			return true;
 	}
 
-	// Arrow navigation drives the row focus inside the result list.
+	// Arrow navigation drives the row focus inside the result list — the
+	// grid includes lateral keys, the list ignores them by contract.
 	if (key == VK_UP || key == VK_DOWN || key == VK_PRIOR || key == VK_NEXT ||
-		key == VK_HOME || key == VK_END)
+		key == VK_HOME || key == VK_END || key == VK_LEFT || key == VK_RIGHT)
 	{
-		const float viewportH = ActivePaneViewportH(s);
-		const int next = MoveRowFocus(*tab, key, viewportH);
+		const int next = KeyboardFocusStep(hwnd, *tab, key);
 		if (next >= 0)
 		{
 			SelectSingleRow(*tab, next);
-			tab->scrollDip = EnsureRowVisibleScroll(tab->scrollDip, static_cast<size_t>(next), viewportH, kFilesRowH);
-			tab->scrollDip = ClampScrollOffset(tab->scrollDip, viewportH, kFilesRowH, tab->view.size());
 			s.input.mouseX = s.input.mouseY = -1.f;
 		}
 		InvalidateRect(hwnd, nullptr, FALSE);
@@ -2897,15 +3602,12 @@ static bool HandleFilterKey(HWND hwnd, WPARAM key)
 	}
 
 	if (key == VK_UP || key == VK_DOWN || key == VK_PRIOR || key == VK_NEXT ||
-		key == VK_HOME || key == VK_END)
+		key == VK_HOME || key == VK_END || key == VK_LEFT || key == VK_RIGHT)
 	{
-		const float viewportH = ActivePaneViewportH(s);
-		const int next = MoveRowFocus(*tab, key, viewportH);
+		const int next = KeyboardFocusStep(hwnd, *tab, key);
 		if (next >= 0)
 		{
 			SelectSingleRow(*tab, next);
-			tab->scrollDip = EnsureRowVisibleScroll(tab->scrollDip, static_cast<size_t>(next), viewportH, kFilesRowH);
-			tab->scrollDip = ClampScrollOffset(tab->scrollDip, viewportH, kFilesRowH, tab->view.size());
 			s.input.mouseX = s.input.mouseY = -1.f;
 		}
 		InvalidateRect(hwnd, nullptr, FALSE);
@@ -2918,17 +3620,33 @@ static bool HandleFilterKey(HWND hwnd, WPARAM key)
 static bool NeedsFramePump(const FilesAppState& s);
 // --- window procedure ------------------------------------------------------------
 
+// M4: mirrors ComputeFrameGeometry's shell call EXACTLY — split state and
+// per-pane grid flags included. WM_NCHITTEST and the drag helpers derive
+// their geometry here; a drift between the two is a mis-aligned hit test.
 static FilesShellLayout CurrentLayout(HWND hwnd)
 {
 	RECT rc{};
 	GetClientRect(hwnd, &rc);
 	const float scale = DipScale(hwnd);
+	bool grid0 = false, grid1 = false, split = false, rightTabs = false;
+	float ratio = 0.5f;
+	if (g_AppState)
+	{
+		split = g_AppState->workspace.splitEnabled;
+		ratio = g_AppState->workspace.splitRatio;
+		const TabState* t0 = g_AppState->workspace.panes[0].Active();
+		const TabState* t1 = g_AppState->workspace.panes[1].Active();
+		grid0 = t0 && t0->viewMode == ViewMode::Grid;
+		grid1 = split && t1 && t1->viewMode == ViewMode::Grid;
+		rightTabs = split && g_AppState->workspace.panes[1].ShouldShowTabBar();
+	}
 	return ComputeFilesShellLayout(
 		static_cast<float>(rc.right - rc.left) * scale,
 		static_cast<float>(rc.bottom - rc.top) * scale,
 		g_AppState ? g_AppState->sidebarVisible : true,
-		g_AppState ? g_AppState->workspace.ActiveTabs().ShouldShowTabBar() : false,
-		g_AppState ? CurrentTransferAggregate(*g_AppState).hasAny : false);
+		g_AppState ? g_AppState->workspace.panes[0].ShouldShowTabBar() : false,
+		g_AppState ? CurrentTransferAggregate(*g_AppState).hasAny : false,
+		split, ratio, rightTabs, grid0, grid1);
 }
 
 static float MouseXDip(HWND hwnd, LPARAM lParam)
@@ -3000,6 +3718,7 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 		case WM_CREATE:
 		{
 			auto* state = new FilesAppState();
+			state->hwnd = hwnd;
 			state->anim.SetAnimationsEnabled(true);
 			if (FAILED(state->d2d.InitIndependent(g_ForceD2D10)))
 			{
@@ -3038,6 +3757,70 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 			// both are generation-fenced so teardown order never matters.
 			state->searchWorker.Start(hwnd);
 			state->previewLoader.Start(hwnd);
+			// M4: the thumbnail pool and the OLE drop target complete the
+			// window's backend trio — both are inert until the grid paints
+			// or a drag crosses the frame.
+			state->thumbs.Start(hwnd);
+			FilesDropTargetCallbacks dropCallbacks{};
+			// The resolver works in window DIP (the target converts) and
+			// pins the highlight rect as a side effect — paint, hit-test
+			// and effect bits can never disagree.
+			dropCallbacks.resolveTarget =
+				[hwnd](float xDip, float yDip, DWORD keyState, DWORD,
+					const std::vector<std::wstring>& paths) -> std::wstring
+				{
+					return ResolveDropDestinationDip(hwnd, xDip, yDip, keyState, paths);
+				};
+			dropCallbacks.onHoverChanged = [hwnd](const std::wstring& dest)
+				{
+					if (!g_AppState) return;
+					const bool wasEmpty = g_AppState->dropHoverDest.empty();
+					g_AppState->dropHoverDest = dest;
+					if (dest.empty())
+						g_AppState->dropHoverRect = {};
+					if (!dest.empty() && !g_AppState->oleDragOverActive)
+					{
+						g_AppState->oleDragOverActive = true;
+						SetTimer(hwnd, kFilesAutoScrollTimerId, 30, nullptr);
+					}
+					else if (dest.empty() && g_AppState->oleDragOverActive)
+					{
+						g_AppState->oleDragOverActive = false;
+						if (!g_AppState->marqueeActive) KillTimer(hwnd, kFilesAutoScrollTimerId);
+					}
+					if (!dest.empty() || !wasEmpty)
+						InvalidateRect(hwnd, nullptr, FALSE);
+				};
+			dropCallbacks.onDrop = [hwnd](const std::wstring& dest,
+				std::vector<std::wstring> paths, bool isMove)
+				{
+					if (!g_AppState || dest.empty() || paths.empty()) return;
+					if (isMove)
+						g_AppState->transfers.EnqueueMove(paths, dest);
+					else
+						g_AppState->transfers.EnqueueCopy(paths, dest);
+					// Cut rows that just moved out dim no longer — the rows
+					// restore eagerly even mid-transfer; a move that lands
+					// outside the queue keeps them dimmed by design.
+					g_AppState->cutDimPaths.clear();
+				};
+			dropCallbacks.onDragLeave = [hwnd]()
+				{
+					if (!g_AppState) return;
+					g_AppState->dropHoverDest.clear();
+					g_AppState->dropHoverRect = {};
+					g_AppState->dropHoverPane = -1;
+					if (g_AppState->oleDragOverActive)
+					{
+						g_AppState->oleDragOverActive = false;
+						if (!g_AppState->marqueeActive) KillTimer(hwnd, kFilesAutoScrollTimerId);
+					}
+					InvalidateRect(hwnd, nullptr, FALSE);
+				};
+			// Raw-new + Attach: the drop target self-deletes on final
+			// Release (COM refcounting), so the ComPtr never double-frees.
+			state->dropTarget.Attach(new FilesDropTarget(hwnd, dropCallbacks));
+			RegisterDragDrop(hwnd, state->dropTarget.Get());
 			return 0;
 		}
 
@@ -3072,6 +3855,38 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 				g_AppState->drives = EnumerateDrives();
 				InvalidateRect(hwnd, nullptr, FALSE);
 			}
+			return 0;
+
+		// M4: one 30 ms pump shared by the rubber band and OLE drag-over —
+		// edge proximity scrolls the pane and re-evaluates the band, because
+		// a pinned cursor over a scrolling canvas is a moving hit-test.
+		case WM_TIMER:
+			if (wParam == kFilesAutoScrollTimerId && g_AppState)
+			{
+				auto& s = *g_AppState;
+				if (s.marqueeActive)
+				{
+					MarqueeAutoScrollStep(s, s.marqueePane, s.input.mouseY);
+					MarqueeUpdateSelection(s, s.input.mouseX, s.input.mouseY);
+				}
+				else if (s.oleDragOverActive && !s.dropHoverDest.empty() && s.dropHoverPane >= 0)
+				{
+					MarqueeAutoScrollStep(s, s.dropHoverPane, s.lastDragOverY);
+				}
+				else if (!s.marqueeActive && !s.oleDragOverActive)
+				{
+					KillTimer(hwnd, kFilesAutoScrollTimerId);
+				}
+			}
+			return 0;
+
+		// M4: the worker decoded a thumbnail into the cache — the bitmaps
+		// upload lazily at paint time, so a bare invalidate is the whole
+		// completion path. wParam/lParam carry the sequence; the drain is
+		// unconditional (payloads are already parked in the cache).
+		case WM_APP_FILES_THUMB_READY:
+			if (g_AppState)
+				InvalidateRect(hwnd, nullptr, FALSE);
 			return 0;
 
 		case WM_APP_FILES_DIR_LOADED:
@@ -3124,8 +3939,9 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 						{
 							SelectSingleRow(*active, static_cast<int>(i));
 							g_AppState->pendingSelectPath.clear();
-							const float vpH = (std::max)(0.f, g_AppState->frameH - kFilesHeaderH - kFilesColHeaderH - 16.f);
-							active->scrollDip = EnsureRowVisibleScroll(active->scrollDip, i, vpH, kFilesRowH);
+							const FilesShellLayout L = CurrentLayout(hwnd);
+							const int sp = g_AppState->workspace.splitEnabled ? g_AppState->workspace.activePane : 0;
+							active->scrollDip = EnsureFocusVisibleScroll(L.panes[sp], *active, static_cast<int>(i));
 							break;
 						}
 			}
@@ -3177,16 +3993,46 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 					const PaneLayout& P = L.panes[dp];
 					Rect thumb{};
 					float maxScroll = 0.f;
-					ComputeScrollbarPane(P, tab->scrollDip, tab->view.size(), thumb, maxScroll);
+					ComputeScrollbarForTab(P, *tab, thumb, maxScroll);
+					float viewportH = 0.f, contentH = 0.f;
+					TabScrollMetrics(P, *tab, viewportH, contentH);
 					const float trackH = P.scrollbarTrack.h - 16.f;
-					const float viewportRows = (std::max)(0.f, P.listViewport.h - 16.f);
-					const float contentH = kFilesRowH * static_cast<float>(tab->view.size());
-					const float thumbH = (std::max)(28.f, trackH * viewportRows / (std::max)(viewportRows, contentH));
+					const float thumbH = (std::max)(28.f, trackH * viewportH / (std::max)(viewportH, contentH));
 					const float travel = (std::max)(1.f, trackH - thumbH);
 					const float pos = (y - P.scrollbarTrack.y - 8.f - g_AppState->scrollbarGrabOffset) / travel;
 					tab->scrollDip = (std::clamp)(pos * maxScroll, 0.f, maxScroll);
 				}
 			}
+
+			// M4: a press on a row crossing the system drag threshold turns
+			// into an OLE drag — before any marquee or scrollbar logic.
+			if (g_AppState->pendingDragArmed && g_AppState->input.mouseDown &&
+				DragThresholdCrossed(*g_AppState, x, y))
+			{
+				BeginOleDragFromSelection(*g_AppState,
+					g_AppState->pendingDragPane, g_AppState->pendingDragIndex);
+				return 0;
+			}
+
+			// M4: a bare empty-canvas drag crossing 4 DIP becomes the rubber
+			// band. The drag arm shares the same threshold test but wins
+			// first — a press can never be both.
+			if (g_AppState->marqueeArmed && g_AppState->input.mouseDown &&
+				DragThresholdCrossed(*g_AppState, x, y))
+			{
+				g_AppState->marqueeArmed = false;
+				MarqueeBegin(*g_AppState, g_AppState->marqueeArmPane,
+					g_AppState->input.pressX, g_AppState->input.pressY,
+					(GetKeyState(VK_CONTROL) & 0x8000) != 0,
+					(GetKeyState(VK_SHIFT) & 0x8000) != 0);
+			}
+
+			// M4: the rubber band tracks the cursor live. The band maths run
+			// in content coordinates — scrolling mid-drag re-evaluates via
+			// the timer even when the cursor stands still.
+			if (g_AppState->marqueeActive)
+				MarqueeUpdateSelection(*g_AppState, x, y);
+
 			InvalidateRect(hwnd, nullptr, FALSE);
 			}
 			return 0;
@@ -3236,9 +4082,16 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 				if (!L.panes[p].listViewport.Contains(mx, my)) continue;
 				if (TabState* ptab = s.workspace.panes[p].Active(); ptab && !ptab->view.empty())
 				{
-					const float viewportRows = (std::max)(0.f, L.panes[p].listViewport.h - 16.f);
-					ptab->scrollDip -= delta * 3.f * kFilesRowH;
-					ptab->scrollDip = ClampScrollOffset(ptab->scrollDip, viewportRows, kFilesRowH, ptab->view.size());
+					// M4: grid panes scroll in tile rows; list panes in rows.
+					// The clamp comes from the mode-aware metrics either way.
+					float viewportH = 0.f, contentH = 0.f;
+					TabScrollMetrics(L.panes[p], *ptab, viewportH, contentH);
+					const float step = ptab->viewMode == ViewMode::Grid
+						? ComputeGridMetricsPane(L.panes[p], ptab->view.size()).cellH +
+							ComputeGridMetricsPane(L.panes[p], ptab->view.size()).gapY
+						: kFilesRowH;
+					const float maxScroll = (std::max)(0.f, contentH - viewportH);
+					ptab->scrollDip = (std::clamp)(ptab->scrollDip - delta * 3.f * step, 0.f, maxScroll);
 					InvalidateRect(hwnd, nullptr, FALSE);
 				}
 				break;
@@ -3313,7 +4166,7 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 				Rect thumb{};
 				float maxScroll = 0.f;
 				const PaneLayout& P = g.shell.panes[hit.paneIndex];
-				if (ComputeScrollbarPane(P, tab->scrollDip, tab->view.size(), thumb, maxScroll))
+				if (ComputeScrollbarForTab(P, *tab, thumb, maxScroll))
 				{
 					if (thumb.Contains(s.input.pressX, s.input.pressY))
 					{
@@ -3322,15 +4175,39 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 					else
 					{
 						// Track click: page up/down toward the cursor.
-						const float viewportRows = (std::max)(0.f, P.listViewport.h - 16.f);
-						const float page = viewportRows - kFilesRowH;
+						float viewportH = 0.f, contentH = 0.f;
+						TabScrollMetrics(P, *tab, viewportH, contentH);
+						const float step = tab->viewMode == ViewMode::Grid
+							? ComputeGridMetricsPane(P, tab->view.size()).cellH : kFilesRowH;
+						const float page = viewportH - step;
 						tab->scrollDip += s.input.pressY < thumb.y ? -page : page;
-						tab->scrollDip = ClampScrollOffset(tab->scrollDip, viewportRows, kFilesRowH, tab->view.size());
+						tab->scrollDip = ClampScrollExtent(tab->scrollDip, viewportH, contentH);
 						s.scrollbarGrabOffset = thumb.h * 0.5f;
 					}
 				}
 			}
 		}
+
+		// M4: a press on a content row ARMS the OLE drag — nothing moves
+		// until the system threshold falls, so a plain click never drags.
+		if (hit.kind == FilesHit::Kind::ListRow && hit.index >= 0 &&
+			!s.confirmDialog.active && !s.quickLook.active)
+		{
+			s.pendingDragArmed = true;
+			s.pendingDragPane  = hit.paneIndex;
+			s.pendingDragIndex = hit.index;
+		}
+
+		// M4: a press on empty canvas does NOT clear the selection yet —
+		// releasing without motion deselects (the up handler), crossing the
+		// marquee threshold converts the press into a rubber band instead.
+		if (hit.kind == FilesHit::Kind::ListEmpty && !s.confirmDialog.active &&
+			!s.quickLook.active)
+		{
+			s.marqueeArmed  = true;
+			s.marqueeArmPane = hit.paneIndex;
+		}
+
 		InvalidateRect(hwnd, nullptr, FALSE);
 		return 0;
 	}
@@ -3347,6 +4224,20 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 					s.input.mouseDown = false;
 		s.scrollbarDrag   = false;
 		s.splitterDrag    = false;
+
+		// M4: the rubber band commits its incremental selection here and
+		// swallows the click — it must never fall through into a deselect.
+		if (s.marqueeActive)
+		{
+			MarqueeEnd(s);
+			s.marqueeArmed = false;
+			s.pendingDragArmed = false;
+			s.input.pressX = s.input.pressY = -1.f;
+			InvalidateRect(hwnd, nullptr, FALSE);
+			return 0;
+		}
+		s.marqueeArmed = false;
+		s.pendingDragArmed = false;
 
 			const FrameGeometry g = ComputeFrameGeometry(s, s.frameW, s.frameH);
 
@@ -3394,6 +4285,11 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 				}
 				case FilesChromeButton::Split:
 					ToggleSplitPane(hwnd);
+					break;
+				case FilesChromeButton::View:
+					if (TabState* vtab = s.workspace.ActiveTab())
+						SetActiveViewMode(hwnd,
+							vtab->viewMode == ViewMode::Grid ? ViewMode::List : ViewMode::Grid);
 					break;
 				default:
 					break;
@@ -3812,24 +4708,21 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 					CloseQuickLook(hwnd);
 					return 0;
 				}
+				// M4: Quick Look browses with ALL four arrows — grid mode
+				// walks the lattice spatially, list mode ignores lateral
+				// keys inside ComputeGridNextFocusIndex's list equivalent.
 				if (wParam == VK_UP || wParam == VK_DOWN || wParam == VK_PRIOR ||
-					wParam == VK_NEXT || wParam == VK_HOME || wParam == VK_END)
+					wParam == VK_NEXT || wParam == VK_HOME || wParam == VK_END ||
+					wParam == VK_LEFT || wParam == VK_RIGHT)
 				{
 					if (qtab)
 					{
-						const float viewportH = ActivePaneViewportH(*g_AppState);
-						const int next = MoveRowFocus(*qtab, wParam, viewportH);
+						const int next = KeyboardFocusStep(hwnd, *qtab, wParam);
 						if (next >= 0)
-						{
-							qtab->scrollDip = EnsureRowVisibleScroll(qtab->scrollDip,
-								static_cast<size_t>(next), viewportH, kFilesRowH);
-							qtab->scrollDip = ClampScrollOffset(qtab->scrollDip, viewportH, kFilesRowH, qtab->view.size());
 							QuickLookShowRow(hwnd, next);
-						}
 					}
 					return 0;
 				}
-				if (wParam == VK_LEFT || wParam == VK_RIGHT) return 0;   // no lateral cycling in list view
 				// Anything else falls through — Ctrl+C/F2/Del keep working
 				// against the focused row behind the overlay.
 			}
@@ -4134,9 +5027,16 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 				if (done) tab.searching = false;
 				RebuildView(tab, s.showHidden);
 				// The projection can only grow or shuffle — keep the scroll
-				// inside the new bounds.
-				const float vpH = (std::max)(0.f, s.frameH - kFilesHeaderH - kFilesColHeaderH - 16.f);
-				tab.scrollDip = ClampScrollOffset(tab.scrollDip, vpH, kFilesRowH, tab.view.size());
+				// inside the new bounds (mode-aware: grid canvases measure
+				// in tiles, rows in the classic pitch).
+				const FilesShellLayout sl = CurrentLayout(hwnd);
+				const int mp = static_cast<int>(&mgr - s.workspace.panes);
+				if (mp >= 0 && mp < sl.paneCount)
+				{
+					float viewportH = 0.f, contentH = 0.f;
+					TabScrollMetrics(sl.panes[mp], tab, viewportH, contentH);
+					tab.scrollDip = ClampScrollExtent(tab.scrollDip, viewportH, contentH);
+				}
 				break;
 			}
 			if (hit) break;
@@ -4187,6 +5087,21 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 			const std::vector<std::wstring> mutated = s.transfers.TakeMutatedDirectories();
 			if (!mutated.empty())
 			{
+				// M4: thumbnails of anything under a mutated directory are
+				// stale by definition — evict the payload prefix AND the
+				// device bitmaps wholesale. The keys rebuild from fresh
+				// directory entries anyway (mtime/size discriminate), but a
+				// delete must never leave a ghost tile in cache.
+				for (const auto& dir : mutated)
+				{
+					s.thumbs.Cache().InvalidatePathPrefix(dir);
+					for (auto it = s.thumbBitmaps.begin(); it != s.thumbBitmaps.end();)
+					{
+						if (PathHasPrefixCI(it->first.canonicalPath, dir))
+							it = s.thumbBitmaps.erase(it);
+						else ++it;
+					}
+				}
 				for (auto& mgr : s.workspace.panes)
 				for (auto& tab : mgr.tabs)
 				{
@@ -4250,16 +5165,26 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 			{
 				if (g_AppState->clipboardListening)
 					RemoveClipboardFormatListener(hwnd);
+				// M4: OLE unregisters before anything else — a drop mid-
+				// teardown must never touch dying state. The timer dies too.
+				KillTimer(hwnd, kFilesAutoScrollTimerId);
+				if (g_AppState->dropTarget)
+				{
+					RevokeDragDrop(hwnd);
+					g_AppState->dropTarget.Reset();
+				}
 				// The transfer engine joins its workers before any state
 				// dies — a running copy must never outlive its window.
 				g_AppState->transfers.CancelAllAndStop();
 				// The loader posts into this window — stop it BEFORE the state
 				// dies so no completion can arrive at a dangling state object.
-				// The M3 workers follow the same rule: search and preview
-				// threads join before any state they capture can die.
+				// The M3/M4 workers follow the same rule: search, preview
+				// and thumbnail threads join before any state they capture
+				// can die.
 				g_AppState->loader.Stop();
 				g_AppState->searchWorker.Stop();
 				g_AppState->previewLoader.Stop();
+				g_AppState->thumbs.Stop();
 				g_AppState->popup.Destroy();
 				delete g_AppState;
 				g_AppState = nullptr;
@@ -4366,6 +5291,10 @@ static int RunFilesSelfTest()
 	const bool filterState   = selftestState == L"filter";
 	const bool quicklookState = selftestState == L"quicklook";
 	const bool dualpaneState = selftestState == L"dualpane";
+	// M4 visual states: the thumbnail grid with real decoded payloads, and
+	// the rubber-band marquee mid-drag.
+	const bool gridState    = selftestState == L"grid";
+	const bool marqueeState = selftestState == L"marquee";
 	if (collapsed)
 		state.sidebarVisible = false;
 
@@ -4520,6 +5449,99 @@ static int RunFilesSelfTest()
 		state.quickLook.textScrollY = 34.f;
 	}
 
+	if (gridState)
+	{
+		// The grid canvas: two tiles carry REAL decoded thumbnails (BMP
+		// gradient and SVG xml parked in the payload cache — the painter
+		// uploads them through the exact production path), one is selected,
+		// one is cut-dimmed, and the column header must be GONE.
+		tab->viewMode = ViewMode::Grid;
+		// Patch two entries into thumbnail-eligible names: the bytes never
+		// hit the disk — the payload cache is pre-filled directly, keyed
+		// exactly the way ThumbKeyForEntry will reconstruct it.
+		// The fixture carries FOUR entries (shell/, desktop_shell.ixx,
+		// shell_log.ixx, shadow.ixx): index 2 and 3 become the thumbnail
+		// carriers — the exact indices the payload keys below must match.
+		if (tab->view.size() >= 4)
+		{
+			auto patch = [&](size_t idx, const wchar_t* leaf) {
+				FileEntry& e = tab->view[idx];
+				const size_t sep = e.fullPath.find_last_of(L'\\');
+				e.name = leaf;
+				e.fullPath = (sep == std::wstring::npos ? e.fullPath : e.fullPath.substr(0, sep + 1)) + leaf;
+			};
+			patch(2, L"photo_fixture.bmp");
+			patch(3, L"icon_fixture.svg");
+		}
+		for (size_t idx : {size_t(2), size_t(3)})
+		{
+			if (idx >= tab->view.size()) break;
+			ThumbKey key{};
+			key.canonicalPath = CanonicalizeThumbPath(tab->view[idx].fullPath);
+			key.mtimeTicks = (static_cast<uint64_t>(tab->view[idx].mtimeUtc.dwHighDateTime) << 32) |
+				tab->view[idx].mtimeUtc.dwLowDateTime;
+			key.fileSize = tab->view[idx].size;
+			key.targetPx = kGridThumbTargetPx;
+			ThumbPayload payload{};
+			if (idx == 2)
+			{
+				// 64x64 deterministic diagonal gradient — every pixel
+				// unique, so a cropped or offset upload is visible.
+				payload.kind = ThumbKind::ImageBgra;
+				payload.width = payload.height = 64;
+				payload.bgraPixels.resize(64ull * 64ull * 4ull);
+				for (uint32_t y = 0; y < 64; ++y)
+					for (uint32_t x = 0; x < 64; ++x)
+					{
+						const size_t px = (static_cast<size_t>(y) * 64 + x) * 4;
+						payload.bgraPixels[px + 0] = static_cast<uint8_t>((x * 4) & 0xFF);   // B
+						payload.bgraPixels[px + 1] = static_cast<uint8_t>((y * 4) & 0xFF);   // G
+						payload.bgraPixels[px + 2] = static_cast<uint8_t>(((x + y) * 2) & 0xFF); // R
+						payload.bgraPixels[px + 3] = 0xFF;
+					}
+			}
+			else
+			{
+				payload.kind = ThumbKind::SvgXml;
+				payload.svgXml =
+					"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\">"
+					"<rect width=\"24\" height=\"24\" fill=\"#3584E4\"/>"
+					"<circle cx=\"12\" cy=\"12\" r=\"7\" fill=\"#FFFFFF\"/></svg>";
+			}
+			state.thumbs.Cache().Put(key, payload);
+		}
+		SelectSingleRow(*tab, 1);
+		ToggleSelectRow(*tab, 2);
+		state.cutDimPaths = { tab->view[5 % tab->view.size()].fullPath };
+	}
+
+	if (marqueeState)
+	{
+		// Rubber band mid-drag in list mode: baseline row 4 selected BEFORE
+		// the band started, Ctrl held, the sweep covering rows 1–3 — the
+		// XOR keeps row 4 and adds the sweep. Coordinates derive from the
+		// frame geometry so a layout refactor can never silently shift the
+		// fixture out of the viewport.
+		const FrameGeometry probeG = ComputeFrameGeometry(state, state.frameW, state.frameH);
+		const PaneLayout& mp = probeG.shell.panes[0];
+		const float anchorX = mp.listViewport.x + mp.listViewport.w * 0.75f;
+		const float anchorY = mp.listViewport.y + 8.f + 0.5f * kFilesRowH;         // inside row 0 content
+		state.marqueeActive = true;
+		state.marqueePane   = 0;
+		state.marqueeAnchorX = anchorX;
+		state.marqueeAnchorY = anchorY - mp.listViewport.y;   // content y at scroll 0
+		state.marqueeCtrl  = true;
+		state.marqueeShift = false;
+		// Baseline: row 4 was selected before the drag.
+		state.marqueeBaseline.assign(tab->view.size(), false);
+		if (tab->view.size() > 4) state.marqueeBaseline[4] = true;
+		// Live mouse at the sweep end: band covers rows 1 through 3.
+		state.input.mouseX = mp.listViewport.x + mp.listViewport.w * 0.35f;
+		state.input.mouseY = mp.listViewport.y + 8.f + 3.5f * kFilesRowH;
+		// Commit the algebra once so the capture shows the XOR result.
+		MarqueeUpdateSelection(state, state.input.mouseX, state.input.mouseY);
+	}
+
 	if (dualpaneState)
 	{
 		// Split workspace: left pane stays in src (search mode mid-flight so
@@ -4608,6 +5630,8 @@ static int RunFilesSelfTest()
 		                         filterState    ? L"selftest_files_m3_filter.png" :
 		                         quicklookState ? L"selftest_files_m3_quicklook.png" :
 		                         dualpaneState  ? L"selftest_files_m3_dualpane.png" :
+		                         gridState      ? L"selftest_files_m4_grid.png" :
+		                         marqueeState   ? L"selftest_files_m4_marquee.png" :
 		                                          L"selftest_files_m1.png";
 		rc = WriteWicPng(state.d2d.wicFactory.Get(), wicBitmap.Get(), outName);
 		if (rc == 0)
@@ -4646,6 +5670,7 @@ static int Verify(int& failures, bool cond, const wchar_t* what)
 // Forward: the M2/M3 engine smokes live below the M1 harness body.
 static void VerifyTransferEngine(int& failures);
 static void VerifyM3Backends(int& failures);
+static void VerifyM4Backends(int& failures);
 static int RunFilesVerify(const std::wstring& probeDir)
 {
 	int failures = 0;
@@ -4831,6 +5856,10 @@ static int RunFilesVerify(const std::wstring& probeDir)
 	// 8. M3 backends: recursive search generation fencing and the preview
 	// loader's real decodes, both against a deterministic temp tree.
 	VerifyM3Backends(failures);
+
+	// 9. M4 backends: the thumbnail pipeline's real WIC decode + key
+	// invalidation, and the CF_HDROP round-trip the OLE drag layer speaks.
+	VerifyM4Backends(failures);
 
 	wprintf(failures == 0 ? L"verify: ALL PASSED\n" : L"verify: %d failures\n", failures);
 	return failures == 0 ? 0 : 1;
@@ -5065,6 +6094,175 @@ static void VerifyM3Backends(int& failures)
 		Verify(failures, data.kind == PreviewKind::Folder, L"directory classifies as folder");
 		Verify(failures, data.childCount == 2, L"child count exact");
 		loader.Stop();
+	}
+
+	if (sink) DestroyWindow(sink);
+	RemoveTreeQuiet(root);
+}
+
+// --- M4 backend smoke: thumbnail pipeline + CF_HDROP round-trip ---------------------
+
+static void VerifyM4Backends(int& failures)
+{
+	wchar_t tempBase[MAX_PATH]{};
+	GetTempPathW(MAX_PATH, tempBase);
+	const std::wstring root = std::wstring(tempBase) + L"uw_m4_verify_" + std::to_wstring(GetCurrentProcessId());
+	RemoveTreeQuiet(root);
+	CreateDirectoryW(root.c_str(), nullptr);
+
+	// Deterministic fixtures: a 4x2 BMP through real bytes (row-aligned,
+	// no padding — the hand-built header pins WIC's expectations exactly)
+	// and a minimal solid SVG.
+	{
+		const uint32_t rowBytes = 4 * 3;
+		const uint32_t pixelBytes = rowBytes * 2;
+		const uint32_t fileSize = 14 + 40 + pixelBytes;
+		std::vector<char> bmp(fileSize, 0);
+		auto put32 = [&](size_t at, uint32_t v) { memcpy(bmp.data() + at, &v, 4); };
+		auto put16 = [&](size_t at, uint16_t v) { memcpy(bmp.data() + at, &v, 2); };
+		bmp[0] = 'B'; bmp[1] = 'M';
+		put32(2, fileSize);
+		put32(10, 54);
+		put32(14, 40);
+		put32(18, 4);
+		put32(22, 2);
+		put16(26, 1);
+		put16(28, 24);
+		put32(34, pixelBytes);
+		for (uint32_t i = 54; i + 2 < fileSize; i += 3) bmp[i + 2] = static_cast<char>(0xE0);
+		WriteBytes(root + L"\\uw_m4_img.bmp", bmp.data(), bmp.size());
+	}
+	const std::string svg =
+		"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\">"
+		"<rect width=\"24\" height=\"24\" fill=\"#00FF00\"/></svg>";
+	WriteBytes(root + L"\\uw_m4_icon.svg", svg.data(), svg.size());
+
+	HWND sink = CreateWindowExW(0, L"Static", nullptr, 0, 0, 0, 0, 0,
+		HWND_MESSAGE, nullptr, nullptr, nullptr);
+	Verify(failures, sink != nullptr, L"m4 sink window created");
+
+	// 9a. Thumbnail loader: real WIC decode through the real worker pool,
+	// then the key-discrimination proof that a rewrite forces a re-decode.
+	{
+		ThumbnailLoader loader{};
+		loader.Start(sink);
+
+		auto keyFor = [&](const std::wstring& full) {
+			ThumbKey key{};
+			key.canonicalPath = CanonicalizeThumbPath(full);
+			WIN32_FILE_ATTRIBUTE_DATA fad{};
+			if (GetFileAttributesExW(full.c_str(), GetFileExInfoStandard, &fad))
+			{
+				key.mtimeTicks = (static_cast<uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+					fad.ftLastWriteTime.dwLowDateTime;
+				key.fileSize = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+			}
+			key.targetPx = 128;
+			return key;
+		};
+
+		// BMP decode: pixels arrive through the real STA worker + real WIC.
+		const ThumbKey bmpKey = keyFor(root + L"\\uw_m4_img.bmp");
+		const uint64_t seqBmp = loader.Request(bmpKey, root + L"\\uw_m4_img.bmp");
+		Verify(failures, seqBmp != 0, L"thumbnail request accepted");
+		ThumbKey doneKey{};
+		const ThumbPayload* payload = nullptr;
+		const bool arrived = PumpUntil([&] {
+			return loader.TakeCompleted(seqBmp, doneKey, payload);
+		}, 15000);
+		Verify(failures, arrived, L"bmp thumbnail completes");
+		if (payload)
+		{
+			Verify(failures, payload->kind == ThumbKind::ImageBgra, L"bmp decodes into BGRA payload");
+			Verify(failures, payload->width > 0 && payload->height > 0, L"payload has dimensions");
+			Verify(failures, payload->width <= 128 && payload->height <= 128,
+				L"downscale budget respected");
+			Verify(failures, !payload->bgraPixels.empty(), L"pixel buffer materialised");
+		}
+
+		// SVG decode: raw XML payload for the UI-thread rasterizer.
+		const ThumbKey svgKey = keyFor(root + L"\\uw_m4_icon.svg");
+		const uint64_t seqSvg = loader.Request(svgKey, root + L"\\uw_m4_icon.svg");
+		const bool svgArrived = PumpUntil([&] {
+			return loader.TakeCompleted(seqSvg, doneKey, payload);
+		}, 15000);
+		Verify(failures, svgArrived, L"svg thumbnail completes");
+		if (payload)
+		{
+			Verify(failures, payload->kind == ThumbKind::SvgXml, L"svg payload is raw xml");
+			Verify(failures, payload->svgXml.find("viewBox") != std::string::npos,
+				L"svg xml captured verbatim");
+		}
+
+		// Key discrimination: the SAME path rewritten later yields different
+		// mtime/size stamps — a fresh key that must not hit the old payload.
+		// (Ticks are 100 ns — an in-place rewrite one tick apart is already
+		// a different key; the file size change here makes it deterministic.)
+		Sleep(20);
+		WriteBytes(root + L"\\uw_m4_img.bmp", svg.data(), svg.size());   // any different bytes
+		const ThumbKey rewritten = keyFor(root + L"\\uw_m4_img.bmp");
+		Verify(failures, !(rewritten == bmpKey), L"rewrite changes the cache key");
+		Verify(failures, loader.Cache().Find(rewritten) == nullptr,
+			L"rewritten key never aliases the stale payload");
+		Verify(failures, loader.Cache().Find(bmpKey) != nullptr,
+			L"old payload still parked under its own key");
+
+		// Prefix eviction: killing the directory purges both entries.
+		loader.Cache().Put(bmpKey, ThumbPayload{});   // ensure presence regardless of timing
+		loader.Cache().InvalidatePathPrefix(root);
+		Verify(failures, loader.Cache().Find(bmpKey) == nullptr,
+			L"prefix eviction purges directory thumbnails");
+		loader.Stop();
+	}
+
+	// 9b. CF_HDROP round-trip through the real OLE data object: paths in,
+	// global memory out, parsed back bit-exact — including a non-ASCII name
+	// so the UTF-16 wire format is exercised, not just ANSI.
+	{
+		const std::wstring unicodeName = root + L"\\uw_m4_缩略图.txt";
+		WriteBytes(unicodeName, "x", 1);
+		const std::vector<std::wstring> paths{
+			root + L"\\uw_m4_img.bmp",
+			unicodeName,
+			root + L"\\uw_m4_icon.svg",
+		};
+		Microsoft::WRL::ComPtr<FilesDataObject> data;
+		data.Attach(new FilesDataObject(paths));
+		FORMATETC fmt{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+		Verify(failures, SUCCEEDED(data->QueryGetData(&fmt)), L"data object advertises CF_HDROP");
+		STGMEDIUM medium{};
+		Verify(failures, SUCCEEDED(data->GetData(&fmt, &medium)) && medium.hGlobal,
+			L"CF_HDROP payload produced");
+		if (medium.hGlobal)
+		{
+			void* raw = GlobalLock(medium.hGlobal);
+			if (raw)
+			{
+				const std::vector<std::wstring> back = ParseHDropPaths(raw, GlobalSize(medium.hGlobal));
+				GlobalUnlock(medium.hGlobal);
+				Verify(failures, back == paths, L"CF_HDROP round-trips bit-exact incl. unicode");
+			}
+			else Verify(failures, false, L"CF_HDROP memory locks");
+			ReleaseStgMedium(&medium);
+		}
+		// Effect negotiation in OLE drag flows through DoDragDrop itself —
+		// the object deliberately stays a minimal CF_HDROP carrier. What
+		// MUST hold: the enumerator surfaces the same format GetData serves
+		// (a data object that advertises what it cannot serve corrupts every
+		// shell drop target's negotiation logic).
+		Microsoft::WRL::ComPtr<IEnumFORMATETC> enumEtc;
+		Verify(failures, SUCCEEDED(data->EnumFormatEtc(DATADIR_GET, enumEtc.GetAddressOf())),
+			L"format enumerator produced");
+		if (enumEtc)
+		{
+			FORMATETC entries[4]{};
+			ULONG fetched = 0;
+			bool advertisesHDrop = false;
+			if (SUCCEEDED(enumEtc->Next(4, entries, &fetched)))
+				for (ULONG i = 0; i < fetched; ++i)
+					if (entries[i].cfFormat == CF_HDROP) advertisesHDrop = true;
+			Verify(failures, advertisesHDrop, L"enumerator advertises CF_HDROP");
+		}
 	}
 
 	if (sink) DestroyWindow(sink);
@@ -5375,6 +6573,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 {
 	SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 	const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+	// M4: OLE drag & drop needs OleInitialize — which itself apartment-inits
+	// COM, so one consolidated pair covers selftest, verify and the window.
+	const HRESULT oleHr = OleInitialize(nullptr);
 	g_ForceD2D10 = pCmdLine && wcsstr(pCmdLine, L"--d2d10") != nullptr;
 
 	// Positional argument: the first token not starting with '-' is the
@@ -5415,6 +6616,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 	{
 		g_selftestInitialPath = initialPath;
 		int rc = RunFilesSelfTest();
+		if (SUCCEEDED(oleHr)) OleUninitialize();
 		if (SUCCEEDED(comHr)) CoUninitialize();
 		return rc;
 	}
@@ -5422,6 +6624,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 	if (pCmdLine && wcsstr(pCmdLine, L"--verify") != nullptr)
 	{
 		const int rc = RunFilesVerify(initialPath);
+		if (SUCCEEDED(oleHr)) OleUninitialize();
 		if (SUCCEEDED(comHr)) CoUninitialize();
 		return rc;
 	}
@@ -5441,6 +6644,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 	wc.lpszClassName = L"UnderwayFilesWnd";
 	if (!RegisterClassExW(&wc))
 	{
+		if (SUCCEEDED(oleHr)) OleUninitialize();
 		if (SUCCEEDED(comHr)) CoUninitialize();
 		return -1;
 	}
@@ -5520,6 +6724,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 	}
 
 quit:
+	if (SUCCEEDED(oleHr)) OleUninitialize();
 	if (SUCCEEDED(comHr)) CoUninitialize();
 	return 0;
 }
