@@ -302,6 +302,9 @@ public:
 
 	// Bottom-centre anchored at (centerXpx, bottomYpx) screen pixels.
 	void Show(std::wstring_view text, int centerXpx, int bottomYpx);
+	// Top-panel variant: identical bubble, but anchored at `topYpx` growing
+	// DOWNWARD — the only sane placement for tooltips below the 32 DIP bar.
+	void ShowBelow(std::wstring_view text, int centerXpx, int topYpx);
 	void Hide();
 
 private:
@@ -777,6 +780,32 @@ void TooltipWindow::Show(std::wstring_view text, int centerXpx, int bottomYpx)
 	int x = centerXpx - w / 2;
 	int y = bottomYpx - h;
 	x = (std::clamp)(x, 2, (std::max)(2, sw - w - 2));
+
+	SetWindowPos(hwnd_, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+	d2d_.Resize(static_cast<UINT>((std::max)(1, w)), static_cast<UINT>((std::max)(1, h)));
+	visible_ = true;
+	ShowWindow(hwnd_, SW_SHOWNOACTIVATE);
+	InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void TooltipWindow::ShowBelow(std::wstring_view text, int centerXpx, int topYpx)
+{
+	if (!hwnd_ || text.empty()) return;
+	text_ = TruncateTooltipText(d2d_, text, kTooltipMaxWidthDip - 24.f);
+	widthDip_ = (std::min)(kTooltipMaxWidthDip,
+		d2d_.MeasureTextWidth(text_, 12.5f, FontWeight::Medium) + 24.f);
+
+	const float scale = DpiScale();
+	const float bleed = 12.f;
+	const int w = static_cast<int>((widthDip_ + bleed * 2.f) * scale + 0.5f);
+	const int h = static_cast<int>((kTooltipHeightDip + bleed * 2.f) * scale + 0.5f);
+
+	const int sw = GetSystemMetrics(SM_CXSCREEN);
+	const int sh = GetSystemMetrics(SM_CYSCREEN);
+	int x = centerXpx - w / 2;
+	int y = topYpx;
+	x = (std::clamp)(x, 2, (std::max)(2, sw - w - 2));
+	y = (std::clamp)(y, 2, (std::max)(2, sh - h - 2));
 
 	SetWindowPos(hwnd_, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
 	d2d_.Resize(static_cast<UINT>((std::max)(1, w)), static_cast<UINT>((std::max)(1, h)));

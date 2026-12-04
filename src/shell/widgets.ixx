@@ -89,17 +89,80 @@ export bool PanelSearchButton(UiContext& ui, Rect rect)
 
 // IME indicator pill (中 / EN) on the right of #panel — visually identical
 // to PanelTextPill but identity-keyed so its hover animation never clashes.
-export bool PanelImePill(UiContext& ui, Rect rect, std::wstring_view label)
+// While its dropdown menu is open the pill wears the same persistent active
+// wash the status capsule wears under Quick Settings.
+export bool PanelImePill(UiContext& ui, Rect rect, std::wstring_view label, bool menuOpen = false)
 {
 	bool hovered = ui.input.IsHovered(rect);
 	bool pressed = ui.input.IsPressed(rect);
 	float radius = rect.h * 0.5f;
 
-	float overlay = OverlayAlpha(ui, AnimId::Make("panel.ime", 0), hovered, pressed, 0.14f, 0.22f);
+	float overlay = menuOpen ? (hovered ? 0.30f : 0.26f)
+		: OverlayAlpha(ui, AnimId::Make("panel.ime", 0), hovered, pressed, 0.14f, 0.22f);
 	if (overlay > 0.003f)
 		ui.d2d.FillRoundRect(rect, radius, 0xFFFFFF, overlay);
 
 	ui.d2d.DrawLabel(rect.Inset(6.f, 0.f), label, 13.f, Gnome::kFg, 0.96f, TextAlign::Center, FontWeight::SemiBold);
+	return ui.input.IsClicked(rect);
+}
+
+// One inline tray icon on #panel: a 24×24 circular pill whose hover/press
+// wash is keyed by the icon's identity hash, with the 16×16 icon bitmap
+// centered. A null bitmap falls back to the muted dot glyph (icons whose
+// rasterization failed upstream still answer clicks).
+export bool PanelTrayIconButton(UiContext& ui, Rect rect, AnimId id, ID2D1Bitmap* bmp)
+{
+	bool hovered = ui.input.IsHovered(rect);
+	bool pressed = ui.input.IsPressed(rect);
+	float radius = rect.h * 0.5f;
+
+	float overlay = OverlayAlpha(ui, id, hovered, pressed, 0.14f, 0.22f);
+	if (overlay > 0.003f)
+		ui.d2d.FillRoundRect(rect, radius, 0xFFFFFF, overlay);
+
+	if (bmp)
+	{
+		ui.d2d.DrawBitmap(Rect{rect.x + 4.f, rect.y + 4.f, rect.w - 8.f, rect.h - 8.f}, bmp);
+	}
+	else
+	{
+		ui.d2d.FillRoundRect(Rect{rect.CenterX() - 5.f, rect.CenterY() - 5.f, 10.f, 10.f}, 5.f, Gnome::kFg, 0.38f);
+	}
+	return ui.input.IsClicked(rect);
+}
+
+// The overflow chevron at the strip's left end: 8×5 DIP monochrome GNOME
+// chevron — ⌄ collapsed, ⌃ while the popover is open — inside the same
+// circular pill, with a persistent active wash while open.
+export bool PanelTrayOverflowButton(UiContext& ui, Rect rect, bool open)
+{
+	bool hovered = ui.input.IsHovered(rect);
+	bool pressed = ui.input.IsPressed(rect);
+	float radius = rect.h * 0.5f;
+
+	float overlay = open ? (hovered ? 0.30f : 0.24f)
+		: OverlayAlpha(ui, AnimId::Make("panel.trayoverflow", 0), hovered, pressed, 0.14f, 0.22f);
+	if (overlay > 0.003f)
+		ui.d2d.FillRoundRect(rect, radius, 0xFFFFFF, overlay);
+
+	// Crisp 8×5 chevron: two strokes meeting at the centre vertex.
+	const float cx = rect.CenterX();
+	const float cy = rect.CenterY();
+	const float hw = 4.f;  // half width
+	const float hh = 2.5f; // half height
+	const float ink = 0.92f;
+	if (!open)
+	{
+		// ⌄ — vertex at the bottom centre.
+		ui.d2d.DrawLine(cx - hw, cy - hh, cx, cy + hh, Gnome::kFg, ink, 1.5f);
+		ui.d2d.DrawLine(cx + hw, cy - hh, cx, cy + hh, Gnome::kFg, ink, 1.5f);
+	}
+	else
+	{
+		// ⌃ — vertex at the top centre.
+		ui.d2d.DrawLine(cx - hw, cy + hh, cx, cy - hh, Gnome::kFg, ink, 1.5f);
+		ui.d2d.DrawLine(cx + hw, cy + hh, cx, cy - hh, Gnome::kFg, ink, 1.5f);
+	}
 	return ui.input.IsClicked(rect);
 }
 
