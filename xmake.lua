@@ -87,6 +87,7 @@ target("UnderwayTests")
     add_files("src/shell/system_status.ixx")
     add_files("src/shell/window_mgr.ixx")
     add_files("src/shell/alt_tab.ixx")
+    add_files("src/shell/tray_wire.ixx")
     -- alt_tab pulls the full render chain: widgets/d2d/svg and the desktop
     -- controller (home of WindowMruTracker) must compile into the test
     -- binary as well, since xmake owns module objects per target.

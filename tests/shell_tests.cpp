@@ -33,6 +33,7 @@ import shell.desktop;
 import shell.window_mgr;
 import shell.alt_tab;
 import shell.popup_menu;
+import shell.tray_wire;
 import files.layout;
 import files.model;
 import files.thumbs;
@@ -3413,6 +3414,300 @@ void TestSizeScanAndHash()
 	}
 }
 
+// --- tray wire protocol + panel tray-strip layout -----------------------------
+
+namespace
+{
+	void PutU32(std::vector<unsigned char>& buf, size_t off, std::uint32_t v)
+	{
+		if (buf.size() < off + 4) buf.resize(off + 4, 0);
+		memcpy(buf.data() + off, &v, 4);
+	}
+	void PutBytes(std::vector<unsigned char>& buf, size_t off, const void* src, size_t len)
+	{
+		if (buf.size() < off + len) buf.resize(off + len, 0);
+		memcpy(buf.data() + off, src, len);
+	}
+	void PutWide(std::vector<unsigned char>& buf, size_t off, const wchar_t* text)
+	{
+		PutBytes(buf, off, text, (wcslen(text) + 1) * sizeof(wchar_t));
+	}
+
+	// Builds a probe-shaped SHELLTRAYDATA payload: signature + NIM message +
+	// wire NOTIFYICONDATA of `cbSize` bytes (the buffer itself carries the
+	// post-V1 padding exactly like shell32 marshals it).
+	std::vector<unsigned char> MakeTrayPayload(
+		std::uint32_t nim, std::uint32_t cbSize, std::uint32_t flags,
+		std::uint32_t hwnd32, std::uint32_t uid)
+	{
+		std::vector<unsigned char> buf(8 + static_cast<size_t>(cbSize) + 16, 0);
+		PutU32(buf, 0, kNotifyIconSignature);
+		PutU32(buf, 4, nim);
+		PutU32(buf, 8 + 0x000, cbSize);
+		PutU32(buf, 8 + 0x004, hwnd32);
+		PutU32(buf, 8 + 0x008, uid);
+		PutU32(buf, 8 + 0x00C, flags);
+		return buf;
+	}
+}
+
+void TestTrayWireAndLayout()
+{
+	// -- full probe-shaped NIM_ADD (V4 size 956, high-bit handle) -----------
+	{
+		auto buf = MakeTrayPayload(kNimAdd, kWireNotifyIconV4Size,
+			kNifMessage | kNifIcon | kNifTip | kNifGuid | kNifState, 0x801B0EBC, 42);
+		PutU32(buf, 8 + 0x010, 0x804D);          // uCallbackMessage
+		PutU32(buf, 8 + 0x014, 0x00010033);      // hIcon32
+		PutWide(buf, 8 + 0x018, L"ProbeTip123"); // szTip
+		PutU32(buf, 8 + 0x118, 1);               // dwState = NIS_HIDDEN
+		PutU32(buf, 8 + 0x11C, 1);               // dwStateMask
+		PutU32(buf, 8 + 0x320, 4);               // uTimeoutOrVersion = v4
+		GUID g{0x11223344, 0x5566, 0x7788, {0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00}};
+		PutBytes(buf, 8 + 0x3A8, &g, sizeof(g));
+
+		ParsedNotifyIcon parsed{};
+		CHECK(ParseNotifyIconCopyData(buf.data(), buf.size(), parsed));
+		CHECK(parsed.message == kNimAdd);
+		CHECK(parsed.key.uid == 42);
+		CHECK(parsed.key.hasGuid);
+		CHECK(memcmp(&parsed.key.guid, &g, sizeof(GUID)) == 0);
+		// 32-bit handles sign-extend to pointer size (Microsoft interprocess rule).
+		CHECK(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(parsed.ownerHwnd))
+			== 0xFFFFFFFF801B0EBCull);
+		CHECK(parsed.callbackMsg == 0x804D);
+		CHECK(parsed.tip == L"ProbeTip123");
+		CHECK(parsed.hiddenValid && parsed.hidden);
+		CHECK(parsed.version == 4);
+	}
+
+	// -- low handle does not gain a sign bit --------------------------------
+	{
+		auto buf = MakeTrayPayload(kNimAdd, kWireNotifyIconV4Size, kNifMessage, 0x00020DAE, 7);
+		ParsedNotifyIcon parsed{};
+		CHECK(ParseNotifyIconCopyData(buf.data(), buf.size(), parsed));
+		CHECK(reinterpret_cast<std::uintptr_t>(parsed.ownerHwnd) == 0x00020DAEu);
+		CHECK(!parsed.key.hasGuid);
+		CHECK(!parsed.hiddenValid); // NIF_STATE absent: no hidden information
+	}
+
+	// -- bad magic / truncation rejection ------------------------------------
+	{
+		auto buf = MakeTrayPayload(kNimAdd, kWireNotifyIconV4Size, 0, 1, 1);
+		PutU32(buf, 0, 0xDEADBEEF);
+		ParsedNotifyIcon parsed{};
+		CHECK(!ParseNotifyIconCopyData(buf.data(), buf.size(), parsed));
+
+		auto good = MakeTrayPayload(kNimAdd, kWireNotifyIconV4Size, 0, 1, 1);
+		CHECK(!ParseNotifyIconCopyData(good.data(), 8 + kWireNotifyIconV1Size - 1, parsed));
+
+		// Declared cbSize is clamped to the wire length: a lying oversized
+		// cbSize must not read out of bounds nor reject valid data.
+		auto liar = MakeTrayPayload(kNimAdd, kWireNotifyIconV1Size, kNifTip, 1, 1);
+		PutWide(liar, 8 + 0x018, L"x");
+		liar.resize(8 + kWireNotifyIconV1Size);
+		CHECK(ParseNotifyIconCopyData(liar.data(), liar.size(), parsed));
+	}
+
+	// -- GUID vs (hWnd, uID) identity -----------------------------------------
+	{
+		TrayIconKey a{}; a.hwnd32 = 1; a.uid = 2;
+		TrayIconKey b{}; b.hwnd32 = 1; b.uid = 2;
+		CHECK(a == b);
+		b.uid = 3;
+		CHECK(!(a == b));
+		TrayIconKey ga{}; ga.hwnd32 = 1; ga.uid = 2; ga.hasGuid = true;
+		ga.guid = {0x11223344, 0x5566, 0x7788, {0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00}};
+		TrayIconKey gb{}; gb.hwnd32 = 9; gb.uid = 9; gb.hasGuid = true; gb.guid = ga.guid;
+		// Same guid, completely different window/id: still the same icon.
+		CHECK(ga == gb);
+		gb.guid.Data1 = 0x11223345;
+		CHECK(!(ga == gb));
+		// Mixed shapes never match (one side guid-keyed, the other not).
+		CHECK(!(a == ga));
+	}
+
+	// -- v0/v3 vs v4 mouse callback encoding ----------------------------------
+	{
+		POINT pt{1500, 40};
+		// v4 left click: down, up, NIN_SELECT — anchor in wParam, msg|uid in lParam.
+		const auto v4 = BuildTrayMouseCallbacks(42, 4, TrayMouseEvent::LeftClick, pt);
+		CHECK(v4.size() == 3);
+		CHECK(v4[0].wParam == static_cast<WPARAM>(MAKEWPARAM(1500, 40)));
+		CHECK(v4[0].lParam == static_cast<LPARAM>(MAKELPARAM(0x0201, 42)));
+		CHECK(v4[1].lParam == static_cast<LPARAM>(MAKELPARAM(0x0202, 42)));
+		CHECK(v4[2].lParam == static_cast<LPARAM>(MAKELPARAM(0x0400, 42))); // NIN_SELECT
+
+		// v3 left click: uid in wParam, message in lParam — and still NIN_SELECT.
+		const auto v3 = BuildTrayMouseCallbacks(42, 3, TrayMouseEvent::LeftClick, pt);
+		CHECK(v3.size() == 3);
+		CHECK(v3[0].wParam == 42);
+		CHECK(v3[0].lParam == 0x0201);
+		CHECK(v3[2].lParam == 0x0400);
+
+		// v0: plain down/up only, no NIN_SELECT.
+		const auto v0 = BuildTrayMouseCallbacks(42, 0, TrayMouseEvent::LeftClick, pt);
+		CHECK(v0.size() == 2);
+
+		// Right click carries WM_CONTEXTMENU since version 3.
+		const auto rc = BuildTrayMouseCallbacks(7, 4, TrayMouseEvent::RightClick, pt);
+		CHECK(rc.size() == 3);
+		CHECK(rc[2].lParam == static_cast<LPARAM>(MAKELPARAM(0x007B, 7)));
+		const auto rc0 = BuildTrayMouseCallbacks(7, 0, TrayMouseEvent::RightClick, pt);
+		CHECK(rc0.size() == 2);
+
+		// Double click: DBLCLK then the trailing UP (the physical second click).
+		const auto dc = BuildTrayMouseCallbacks(7, 4, TrayMouseEvent::DoubleClick, pt);
+		CHECK(dc.size() == 3);
+		CHECK(dc[0].lParam == static_cast<LPARAM>(MAKELPARAM(0x0203, 7)));
+		CHECK(dc[1].lParam == static_cast<LPARAM>(MAKELPARAM(0x0202, 7)));
+
+		// Middle click and hover never gain extra notifications.
+		CHECK(BuildTrayMouseCallbacks(7, 4, TrayMouseEvent::MiddleClick, pt).size() == 2);
+		CHECK(BuildTrayMouseCallbacks(7, 4, TrayMouseEvent::HoverMove, pt).size() == 1);
+	}
+
+	// -- icon-rect query parsing + corner/size packing (probe-verified) -------
+	{
+		std::vector<unsigned char> q(40, 0);
+		PutU32(q, 0, kNotifyIconSignature);
+		PutU32(q, 4, 1);            // corner query
+		PutU32(q, 8, 32);           // wire cbSize field is 32, NOT sizeof()
+		PutU32(q, 0x10, 0x1B0EBC);
+		PutU32(q, 0x14, 42);
+		ParsedIconRectQuery query{};
+		CHECK(ParseIconRectCopyData(q.data(), q.size(), query));
+		CHECK(query.message == 1 && !query.wantsSize);
+		CHECK(query.key.uid == 42);
+		CHECK(!query.key.hasGuid);
+		// msg 2 = size query (observed FIRST on the wire).
+		PutU32(q, 4, 2);
+		CHECK(ParseIconRectCopyData(q.data(), q.size(), query));
+		CHECK(query.wantsSize);
+		// truncated / bad magic rejected
+		CHECK(!ParseIconRectCopyData(q.data(), 39, query));
+		PutU32(q, 0, 0xDEADBEEF);
+		CHECK(!ParseIconRectCopyData(q.data(), q.size(), query));
+
+		// Corner packing: msg 1 = MAKELONG(left, top); size: msg 2 =
+		// MAKELONG(width, height) — verified against live shell32 on 26300.
+		RECT rc{12345, 23456, 12345 + 32, 23456 + 32};
+		const LRESULT corner = PackIconRectReply(1, rc);
+		CHECK(static_cast<short>(LOWORD(corner)) == 12345);
+		CHECK(static_cast<short>(HIWORD(corner)) == 23456);
+		const LRESULT size = PackIconRectReply(2, rc);
+		CHECK(static_cast<short>(LOWORD(size)) == 32);
+		CHECK(static_cast<short>(HIWORD(size)) == 32);
+		// Negative multi-monitor coordinates survive the int16 round trip.
+		RECT neg{-200, 300, -184, 324};
+		const LRESULT nc = PackIconRectReply(1, neg);
+		CHECK(static_cast<short>(LOWORD(nc)) == -200);
+		CHECK(static_cast<short>(HIWORD(nc)) == 300);
+		// Coordinates beyond int16 are refused rather than corrupted.
+		RECT huge{40000, 0, 40016, 16};
+		CHECK(PackIconRectReply(1, huge) == 0);
+	}
+
+	// -- APPBARDATA3264 parsing (0x40 modern + 0x38 vista) --------------------
+	{
+		std::vector<unsigned char> ab(0x40, 0);
+		PutU32(ab, 0x00, 0x28);      // cbSize field
+		PutU32(ab, 0x04, 0x1B0EBC);  // hwnd32
+		PutU32(ab, 0x08, 0);         // uCallbackMessage
+		PutU32(ab, 0x0C, 0);         // uEdge
+		RECT rc{11, 22, 3333, 66};
+		PutBytes(ab, 0x10, &rc, sizeof(rc));
+		PutU32(ab, 0x28, kAbmGetTaskbarPos);
+		HANDLE fakeShared = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(0x2017F2333F0ull));
+		PutBytes(ab, 0x30, &fakeShared, sizeof(fakeShared));
+		PutU32(ab, 0x38, 5856);
+
+		ParsedAppBarCopyData parsed{};
+		CHECK(ParseAppBarCopyData(ab.data(), ab.size(), parsed));
+		CHECK(parsed.dwMessage == kAbmGetTaskbarPos);
+		CHECK(!parsed.vistaLayout);
+		CHECK(parsed.hShared == fakeShared);
+		CHECK(parsed.sourcePid == 5856);
+		CHECK(parsed.rc.left == 11 && parsed.rc.bottom == 66);
+
+		// Vista shape: 32-bit shared handle at +0x2C, pid at +0x30.
+		std::vector<unsigned char> vista(0x38, 0);
+		PutU32(vista, 0x28, kAbmGetTaskbarPos);
+		PutU32(vista, 0x2C, 0x00001234);
+		PutU32(vista, 0x30, 4242);
+		ParsedAppBarCopyData vp{};
+		CHECK(ParseAppBarCopyData(vista.data(), vista.size(), vp));
+		CHECK(vp.vistaLayout);
+		CHECK(reinterpret_cast<uintptr_t>(vp.hShared) == 0x1234u);
+		CHECK(vp.sourcePid == 4242);
+
+		// Shared-memory reply layout: edge at +0x0C, rect at +0x10.
+		unsigned char blob[0x28]{};
+		WriteTaskbarPosToSharedMemory(blob, 1, rc);
+		std::uint32_t edgeBack = 0;
+		memcpy(&edgeBack, blob + 0x0C, 4);
+		CHECK(edgeBack == 1);
+		RECT rcBack{};
+		memcpy(&rcBack, blob + 0x10, sizeof(rcBack));
+		CHECK(rcBack.left == 11 && rcBack.top == 22 && rcBack.right == 3333 && rcBack.bottom == 66);
+	}
+
+	// -- tray strip layout ------------------------------------------------------
+	{
+		// 4 or fewer icons: all inline, no overflow pill, flush right-aligned.
+		const auto four = ComputeTrayStripLayout(100.f, 800.f, 4.f, 24.f, 4, 4);
+		CHECK(four.inlineCount == 4);
+		CHECK(!four.hasOverflow);
+		CHECK(four.inlineIconRects.size() == 4);
+		CHECK_NEAR(four.inlineIconRects.back().Right(), 800.f, 1e-4f);
+		// Group width = 4*24 + 3*2 = 102 → left edge exactly 800-102.
+		CHECK_NEAR(four.inlineIconRects.front().x, 800.f - 102.f, 1e-4f);
+
+		// 6 icons: 4 inline + chevron at the strip's LEFT end.
+		const auto six = ComputeTrayStripLayout(100.f, 800.f, 4.f, 24.f, 6, 4);
+		CHECK(six.inlineCount == 4);
+		CHECK(six.hasOverflow);
+		CHECK(six.overflowPill.x < six.inlineIconRects.front().x);
+		CHECK_NEAR(six.inlineIconRects.back().Right(), 800.f, 1e-4f);
+		// Contiguous chevron+icons, no overlap.
+		CHECK(six.overflowPill.Right() <= six.inlineIconRects.front().x + 0.01f);
+		for (size_t i = 1; i < six.inlineIconRects.size(); ++i)
+			CHECK(six.inlineIconRects[i - 1].Right() <= six.inlineIconRects[i].x + 0.01f);
+
+		// Narrow band (100 DIP): chevron + at most 3 icons fit — the group
+		// must still never cross the left boundary (clock collision guard).
+		const auto narrow = ComputeTrayStripLayout(700.f, 800.f, 4.f, 24.f, 6, 4);
+		CHECK(narrow.hasOverflow);
+		CHECK(narrow.inlineCount <= 3);
+		float leftMost = narrow.overflowPill.x;
+		if (!narrow.inlineIconRects.empty())
+			leftMost = (std::min)(leftMost, narrow.inlineIconRects.front().x);
+		CHECK(leftMost >= 700.f - 0.01f);
+
+		// Starvation: below 24 DIP nothing exists at all.
+		const auto starved = ComputeTrayStripLayout(790.f, 800.f, 4.f, 24.f, 6, 4);
+		CHECK(starved.inlineCount == 0);
+		CHECK(!starved.hasOverflow);
+		CHECK(starved.inlineIconRects.empty());
+	}
+
+	// -- overflow popover grid ---------------------------------------------------
+	{
+		const auto two = ComputeTrayOverflowLayout(2);
+		CHECK(two.tileRects.size() == 2);
+		// 2 icons → 2 columns 1 row: card = padding*2 + 2 tiles + 1 gap.
+		CHECK_NEAR(two.card.w, 2 * kTrayOverflowPaddingDip + 2 * kTrayOverflowTileDip + kTrayOverflowGapDip, 1e-4f);
+		CHECK_NEAR(two.card.h, 2 * kTrayOverflowPaddingDip + kTrayOverflowTileDip, 1e-4f);
+
+		const auto nine = ComputeTrayOverflowLayout(9);
+		CHECK(nine.tileRects.size() == 9);
+		// 9 icons → 4 columns, rows wrap at 4.
+		CHECK_NEAR(nine.tileRects[4].y - nine.tileRects[0].y,
+			kTrayOverflowTileDip + kTrayOverflowGapDip, 1e-4f);
+		CHECK_NEAR(nine.tileRects[4].x, nine.tileRects[0].x, 1e-4f);
+	}
+}
+
 int main()
 {
 	TestRect();
@@ -3456,6 +3751,7 @@ int main()
 	TestAclJobSerialization();
 	TestAclRealFileRoundTrip();
 	TestSizeScanAndHash();
+	TestTrayWireAndLayout();
 
 	std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
 	if (g_failures == 0)
