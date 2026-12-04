@@ -34,6 +34,7 @@ import shell.window_mgr;
 import shell.alt_tab;
 import shell.popup_menu;
 import shell.tray_wire;
+import shell.ime_model;
 import files.layout;
 import files.model;
 import files.thumbs;
@@ -3708,6 +3709,151 @@ void TestTrayWireAndLayout()
 	}
 }
 
+void TestImeModelAndLayout()
+{
+	// -- FormatTipId shapes ------------------------------------------------------
+	{
+		CLSID clsid{0xa3f4cded, 0xb1e9, 0x41ee, {0x9c, 0xa6, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
+		GUID profile{0x2b4d4b3a, 0x4d4f, 0x4c0a, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
+		const std::wstring tip = FormatTipId(0x0804, clsid, profile, nullptr, 0x0001);
+		CHECK(tip == L"0804:{A3F4CDED-B1E9-41EE-9CA6-000000000000}{2B4D4B3A-4D4F-4C0A-0000-000000000000}");
+
+		// Real-world shape cross-check: MS Pinyin-style identity with non-zero
+		// Data4 tail bytes renders the canonical 8-4-4-4-12 hyphenation.
+		CLSID msClsid{0x81d4e9c9, 0x1d3b, 0x41bc, {0x9e, 0x6c, 0x4b, 0x20, 0x9a, 0x29, 0xe1, 0xab}};
+		GUID msProfile{0xfa107b0b, 0x1234, 0x5678, {0x9a, 0xbc, 0xde, 0xf0, 0x12, 0x34, 0x56, 0x78}};
+		const std::wstring real = FormatTipId(0x0804, msClsid, msProfile, nullptr, 0x0001);
+		CHECK(real == L"0804:{81D4E9C9-1D3B-41BC-9E6C-4B209A29E1AB}{FA107B0B-1234-5678-9ABC-DEF012345678}");
+
+		// Keyboard layout: uppercase zero-padded hex, langid prefix.
+		const std::wstring kl = FormatTipId(0x0409, CLSID{}, GUID{},
+			reinterpret_cast<HKL>(static_cast<UINT_PTR>(0x04090409)), 0x0002);
+		CHECK(kl == L"0409:04090409");
+		// resolvedLayoutHex overrides the HKL-derived value.
+		const std::wstring sub = FormatTipId(0x0804, CLSID{}, GUID{}, nullptr, 0x0002, L"00000804");
+		CHECK(sub == L"0804:00000804");
+	}
+
+	// -- capsule labels -----------------------------------------------------------
+	{
+		CHECK(DeriveImeShortLabel(0x0804, true, true, true, L"zh") == L"中");
+		CHECK(DeriveImeShortLabel(0x0804, true, true, false, L"zh") == L"EN");
+		CHECK(DeriveImeShortLabel(0x0804, true, false, false, L"zh") == L"中");
+		CHECK(DeriveImeShortLabel(0x0409, false, false, false, L"en") == L"EN");
+		CHECK(DeriveImeShortLabel(0x0411, true, false, false, L"ja") == L"JA");
+	}
+
+	// -- mode glyph classification --------------------------------------------------
+	{
+		bool native = false;
+		CHECK(ClassifyImeModeGlyph(L"\xE97E", L"", native) && !native);   // latin A glyph
+		CHECK(ClassifyImeModeGlyph(L"\xE986", L"", native) && native);    // CJK glyph
+		CHECK(ClassifyImeModeGlyph(L"\xE987", L"", native) && native);
+		CHECK(ClassifyImeModeGlyph(L"", L"中文模式", native) && native);  // tooltip fallback
+		CHECK(ClassifyImeModeGlyph(L"", L"English mode 英", native) && !native);
+		// Absent glyph AND unhelpful tooltip: unrecognized — caller must use IMM32.
+		CHECK(!ClassifyImeModeGlyph(L"", L"单击右键打开设置", native));
+		CHECK(!ClassifyImeModeGlyph(L"", L"", native));
+	}
+
+	// -- dropdown menu items ---------------------------------------------------------
+	{
+		ImeSnapshot snap{};
+		InputSourceItem weasel{};
+		weasel.tipId = L"0804:{A3F4CDED-B1E9-41EE-9CA6-000000000000}{2B4D4B3A-4D4F-4C0A-000000000000}";
+		weasel.langId = 0x0804;
+		weasel.languageName = L"中文 (简体)";
+		weasel.displayName = L"小狼毫";
+		weasel.isTextService = true;
+		InputSourceItem mspy{};
+		mspy.languageName = L"中文 (简体)";
+		mspy.displayName = L"微软拼音";
+		mspy.isTextService = true;
+		InputSourceItem us{};
+		us.langId = 0x0409;
+		us.languageName = L"English (United States)";
+		us.displayName = L"US";
+		snap.sources = {weasel, mspy, us};
+		snap.activeIndex = 0;
+		snap.hasImeModeToggle = true;
+		snap.isNativeMode = true;
+
+		const auto items = BuildImeDropdownMenuItems(snap);
+		// 3 sources + separator + toggle.
+		CHECK(items.size() == 5);
+		CHECK(items[0].id == kImeMenuSourceBase + 0);
+		CHECK(items[0].checked && items[0].checkable);
+		CHECK(items[0].label == L"中文 (简体), 小狼毫");
+		CHECK(!items[1].checked);
+		CHECK(items[3].separator);
+		CHECK(items[4].id == kImeMenuToggleMode);
+		CHECK(items[4].label == L"Switch to English mode");
+
+		// The interpunct is forbidden everywhere in the menu.
+		for (const auto& item : items)
+			CHECK(item.label.find(L'·') == std::wstring::npos);
+
+		// Alphanumeric mode flips the toggle label.
+		ImeSnapshot en = snap;
+		en.isNativeMode = false;
+		CHECK(BuildImeDropdownMenuItems(en).back().label == L"Switch to Chinese mode");
+
+		// Display names already containing the language are not doubled.
+		ImeSnapshot dedup = snap;
+		dedup.sources[0].displayName = L"中文 (简体) 小狼毫";
+		const auto dd = BuildImeDropdownMenuItems(dedup);
+		CHECK(dd[0].label == L"中文 (简体) 小狼毫");
+
+		// No mode toggle → no separator, no extra items.
+		ImeSnapshot plain = snap;
+		plain.hasImeModeToggle = false;
+		CHECK(BuildImeDropdownMenuItems(plain).size() == 3);
+
+		// Empty source list degrades to one disabled row, never an empty menu.
+		ImeSnapshot empty{};
+		const auto rows = BuildImeDropdownMenuItems(empty);
+		CHECK(rows.size() == 1);
+		CHECK(!rows[0].enabled);
+	}
+
+	// -- modular stepping --------------------------------------------------------------
+	{
+		CHECK(StepInputSourceIndex(0, 3, 1) == 1);
+		CHECK(StepInputSourceIndex(2, 3, 1) == 0);
+		CHECK(StepInputSourceIndex(0, 3, -1) == 2);
+		CHECK(StepInputSourceIndex(-1, 3, 1) == 0);   // unknown → first forward
+		CHECK(StepInputSourceIndex(-1, 3, -1) == 2);  // unknown → last backward
+		CHECK(StepInputSourceIndex(1, 0, 1) == -1);
+		CHECK(StepInputSourceIndex(1, -2, 1) == -1);
+	}
+
+	// -- switcher OSD layout --------------------------------------------------------------
+	{
+		const auto three = ComputeImeSwitcherOsdLayout(3, 1);
+		CHECK(three.visibleCount == 3);
+		CHECK(three.tileRects.size() == 3);
+		CHECK(three.windowStart == 0);
+		CHECK_NEAR(three.card.w,
+			3 * kImeOsdTileW + 2 * kImeOsdGap + 2 * kImeOsdPadding, 1e-4f);
+		CHECK_NEAR(three.card.h, kImeOsdTileH + 2 * kImeOsdPadding, 1e-4f);
+
+		// Beyond six sources the window slides and still contains the selection.
+		const auto ten = ComputeImeSwitcherOsdLayout(10, 7);
+		CHECK(ten.visibleCount == 6);
+		CHECK(ten.windowStart + 6 <= 10);
+		CHECK(7 >= ten.windowStart && 7 < ten.windowStart + 6);
+		const auto front = ComputeImeSwitcherOsdLayout(10, 0);
+		CHECK(front.windowStart == 0);
+		const auto back = ComputeImeSwitcherOsdLayout(10, 9);
+		CHECK(back.windowStart == 4);
+		CHECK(back.tileRects.size() == 6);
+
+		// Empty: no tiles, degenerate card.
+		const auto zero = ComputeImeSwitcherOsdLayout(0, -1);
+		CHECK(zero.tileRects.empty());
+	}
+}
+
 int main()
 {
 	TestRect();
@@ -3752,6 +3898,7 @@ int main()
 	TestAclRealFileRoundTrip();
 	TestSizeScanAndHash();
 	TestTrayWireAndLayout();
+	TestImeModelAndLayout();
 
 	std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
 	if (g_failures == 0)
