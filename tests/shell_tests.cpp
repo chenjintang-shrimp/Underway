@@ -32,6 +32,7 @@ import shell.alt_tab;
 import shell.popup_menu;
 import files.layout;
 import files.model;
+import files.thumbs;
 import files.transfer_model;
 
 namespace
@@ -2251,6 +2252,349 @@ void TestFilesM3Model()
 	}
 }
 
+// --- M4: grid geometry, keyboard navigation, marquee algebra, LRU, drop rules ------
+
+void TestFilesGridLayoutAndNav()
+{
+	// ComputeGridMetrics: responsive column count inside a pane viewport.
+	// usableW = w - 2*12 - 8 (scrollbar reservation).
+	{
+		// 500 DIP pane: usableW = 500-24-8 = 468 → floor((468+10)/124) = 3 cols,
+		// cellW = (468 - 2*10)/3 = 149.33 (under the 156 cap).
+		Rect viewport{216.f, 78.f, 500.f, 400.f};
+		const GridMetrics m = ComputeGridMetrics(viewport, 11);
+		CHECK(m.columns == 3);
+		CHECK_NEAR(m.cellW, (468.f - 20.f) / 3.f, 1e-3f);
+		CHECK(m.rowCount == 4);   // ceil(11/3)
+		CHECK_NEAR(m.totalHeight, 2.f * kFilesGridPadY + 4.f * m.cellH + 3.f * kFilesGridGapY, 1e-3f);
+	}
+	{
+		// cellW NEVER exceeds the 156 cap no matter how wide the pane gets:
+		// even the floor column count keeps tiles bounded.
+		Rect viewport{216.f, 78.f, 1600.f, 400.f};
+		const GridMetrics m = ComputeGridMetrics(viewport, 3);
+		CHECK(m.cellW <= kFilesGridTileMaxW);
+		CHECK(m.columns >= 10);   // the width is genuinely consumed by columns
+		// And when few columns genuinely cannot stretch, the cap binds:
+		// 200 DIP usable → 1 column of exactly 156 rather than a 200 monster.
+		Rect narrow{216.f, 78.f, 200.f + 2.f * kFilesGridPadX + kFilesScrollbarW, 400.f};
+		const GridMetrics capped = ComputeGridMetrics(narrow, 2);
+		CHECK(capped.columns == 1);
+		CHECK(capped.cellW == kFilesGridTileMaxW);
+	}
+	{
+		// Narrow pane degrades to one column instead of zero-width cells.
+		Rect viewport{216.f, 78.f, 130.f, 400.f};
+		const GridMetrics m = ComputeGridMetrics(viewport, 5);
+		CHECK(m.columns == 1);
+		CHECK(m.rowCount == 5);
+	}
+	{
+		// GridItemRect / HitTestGridItem round-trip through window and
+		// content coordinates, gap dead zones return -1.
+		Rect viewport{216.f, 78.f, 500.f, 400.f};
+		const GridMetrics m = ComputeGridMetrics(viewport, 11);
+		CHECK_NEAR(m.originX, viewport.x + kFilesGridPadX, 1e-4f);
+
+		const Rect tile0 = GridItemRect(m, 0, 0.f);
+		CHECK_NEAR(tile0.x, m.originX, 1e-4f);
+		CHECK_NEAR(tile0.y, viewport.y + kFilesGridPadY, 1e-4f);
+		// Center of tile 1 (row 0, col 1) hits index 1.
+		const Rect tile1 = GridItemRect(m, 1, 0.f);
+		CHECK(HitTestGridItem(m, viewport, tile1.x + tile1.w * 0.5f, tile1.y + tile1.h * 0.5f, 0.f, 11) == 1);
+		// The horizontal gap between tile 0 and tile 1 is a dead zone.
+		CHECK(HitTestGridItem(m, viewport, tile0.Right() + kFilesGridGapX * 0.5f, tile0.y + 10.f, 0.f, 11) == -1);
+		// The vertical gap between row 0 and row 1 is a dead zone.
+		CHECK(HitTestGridItem(m, viewport, tile0.x + 10.f, tile0.Bottom() + kFilesGridGapY * 0.5f, 0.f, 11) == -1);
+		// Scrolled content: index 3 (row 1, col 0) slides up with scrollDip.
+		const float scroll = m.cellH + kFilesGridGapY;   // exactly one row pitch
+		const Rect tile3scrolled = GridItemRect(m, 3, scroll);
+		CHECK_NEAR(tile3scrolled.y, viewport.y + kFilesGridPadY, 1e-3f);
+		CHECK(HitTestGridItem(m, viewport, tile3scrolled.x + tile3scrolled.w * 0.5f, tile3scrolled.y + tile3scrolled.h * 0.5f, scroll, 11) == 3);
+		// Row 1 col 2 = index 5 exists with 11 items but not with only 5 —
+		// same window coordinates, the item-count boundary decides. Tile
+		// centres dodge float rounding noise at the fractional pitch edges.
+		const Rect tile5 = GridItemRect(m, 5, 0.f);
+		CHECK(HitTestGridItem(m, viewport, tile5.x + tile5.w * 0.5f, tile5.y + tile5.h * 0.5f, 0.f, 11) == 5);
+		CHECK(HitTestGridItem(m, viewport, tile5.x + tile5.w * 0.5f, tile5.y + tile5.h * 0.5f, 0.f, 5) == -1);
+		// Row 3 col 1 = index 10 is far below the 400 DIP viewport at zero
+		// scroll: content outside the visible window never hit-tests.
+		const Rect tile10 = GridItemRect(m, 10, 0.f);
+		CHECK(HitTestGridItem(m, viewport, tile10.x + tile10.w * 0.5f, tile10.y + tile10.h * 0.5f, 0.f, 11) == -1);
+		// Scrolled into view it hits exactly its own index.
+		const float deepScroll = static_cast<float>(3) * (m.cellH + m.gapY);
+		const Rect tile10scrolled = GridItemRect(m, 10, deepScroll);
+		CHECK(HitTestGridItem(m, viewport, tile10scrolled.x + tile10scrolled.w * 0.5f, tile10scrolled.y + tile10scrolled.h * 0.5f, deepScroll, 11) == 10);
+		// Points outside the viewport never hit.
+		CHECK(HitTestGridItem(m, viewport, tile0.x + 5.f, viewport.y - 2.f, 0.f, 11) == -1);
+	}
+	{
+		// ComputeVisibleGridRowRange: buffered rows track the scroll window.
+		Rect viewport{216.f, 78.f, 500.f, 400.f};
+		const GridMetrics m = ComputeGridMetrics(viewport, 40);
+		CHECK(m.rowCount > 4);
+		const GridRowRange top = ComputeVisibleGridRowRange(0.f, 100.f, m);
+		CHECK(top.begin == 0);
+		CHECK(top.end >= 2 && top.end <= m.rowCount);
+		const GridRowRange deep = ComputeVisibleGridRowRange(m.totalHeight, 100.f, m);
+		CHECK(deep.end == m.rowCount);
+	}
+	{
+		// Grid mode collapses the column header and lifts the viewport.
+		const FilesShellLayout listL = ComputeFilesShellLayout(1080.f, 680.f, true, false, false, false, 0.5f, false, false);
+		const FilesShellLayout gridL = ComputeFilesShellLayout(1080.f, 680.f, true, false, false, false, 0.5f, false, true);
+		CHECK(listL.panes[0].columnHeader.h == kFilesColHeaderH);
+		CHECK(gridL.panes[0].columnHeader.h == 0.f);
+		CHECK(!gridL.panes[0].showColHeader);
+		CHECK_NEAR(gridL.panes[0].listViewport.y, listL.panes[0].listViewport.y - kFilesColHeaderH, 1e-3f);
+		// List mode is bit-exact with the pre-M4 geometry.
+		CHECK(listL.panes[0].showColHeader);
+		// Split mode: the flags route per-pane independently.
+		const FilesShellLayout splitL = ComputeFilesShellLayout(1080.f, 680.f, true, false, false, true, 0.5f, false, true, false);
+		CHECK(splitL.panes[0].columnHeader.h == 0.f);
+		CHECK(splitL.panes[1].columnHeader.h == kFilesColHeaderH);
+	}
+	{
+		// MarqueeRectFromPoints normalizes either drag direction.
+		const Rect a = MarqueeRectFromPoints(10.f, 20.f, 60.f, 90.f);
+		const Rect b = MarqueeRectFromPoints(60.f, 90.f, 10.f, 20.f);
+		CHECK(a == b);
+		CHECK_NEAR(a.w, 50.f, 1e-4f);
+		CHECK_NEAR(a.h, 70.f, 1e-4f);
+	}
+	{
+		// Grid keyboard navigation: spatial clamping, no wrap-around.
+		// 3 columns x 4 rows (11 items).
+		CHECK(ComputeGridNextFocusIndex(0, 3, 11, VK_RIGHT, 2) == 1);
+		CHECK(ComputeGridNextFocusIndex(0, 3, 11, VK_LEFT, 2) == 0);    // left edge clamps
+		CHECK(ComputeGridNextFocusIndex(1, 3, 11, VK_UP, 2) == 0);      // top clamps to 0
+		CHECK(ComputeGridNextFocusIndex(1, 3, 11, VK_DOWN, 2) == 4);
+		CHECK(ComputeGridNextFocusIndex(10, 3, 11, VK_DOWN, 2) == 10);  // bottom clamps
+		CHECK(ComputeGridNextFocusIndex(10, 3, 11, VK_RIGHT, 2) == 10); // last item clamps
+		CHECK(ComputeGridNextFocusIndex(2, 3, 11, VK_PRIOR, 2) == 0);   // page up (2 rows x 3 cols = 6 steps)
+		CHECK(ComputeGridNextFocusIndex(2, 3, 11, VK_NEXT, 2) == 8);
+		CHECK(ComputeGridNextFocusIndex(5, 3, 11, VK_HOME, 2) == 0);
+		CHECK(ComputeGridNextFocusIndex(5, 3, 11, VK_END, 2) == 10);
+		CHECK(ComputeGridNextFocusIndex(-1, 3, 11, VK_RIGHT, 2) == 1);  // invalid index starts at 0 then moves
+		CHECK(ComputeGridNextFocusIndex(-1, 3, 11, VK_DOWN, 2) == 3);
+		CHECK(ComputeGridNextFocusIndex(3, 0, 11, VK_RIGHT, 2) == -1);  // degenerate inputs
+		CHECK(ComputeGridNextFocusIndex(3, 3, 0, VK_RIGHT, 2) == -1);
+	}
+	{
+		// EnsureGridRowVisibleScroll: item above/below the window pulls it in.
+		Rect viewport{216.f, 78.f, 500.f, 400.f};
+		const GridMetrics m = ComputeGridMetrics(viewport, 40);
+		const float pitch = m.cellH + m.gapY;
+		// Item in row 2 starts below a 0-scroll window of one row height.
+		const float s = EnsureGridRowVisibleScroll(0.f, 6, pitch * 1.5f, m);
+		CHECK(s > 0.f);
+		// Already visible: unchanged.
+		CHECK_NEAR(EnsureGridRowVisibleScroll(0.f, 0, 300.f, m), 0.f, 1e-4f);
+	}
+}
+
+void TestFilesThumbnailLru()
+{
+	auto payloadOf = [](size_t bytes) {
+		ThumbPayload p{};
+		p.kind = ThumbKind::ImageBgra;
+		p.width = p.height = 32;
+		p.bgraPixels.assign(bytes, 0x7F);
+		return p;
+	};
+	auto keyOf = [](std::wstring_view path, uint64_t mtime = 1, uint64_t size = 100, uint32_t px = 128) {
+		ThumbKey k{};
+		k.canonicalPath = CanonicalizeThumbPath(path);
+		k.mtimeTicks = mtime;
+		k.fileSize   = size;
+		k.targetPx   = px;
+		return k;
+	};
+
+	// Count-cap eviction: the LRU tail dies first, hits promote to safety.
+	{
+		ThumbnailLruCache cache(3, 64ull * 1024 * 1024);
+		cache.Put(keyOf(L"D:\\a.png"), payloadOf(100));
+		cache.Put(keyOf(L"D:\\b.png"), payloadOf(100));
+		cache.Put(keyOf(L"D:\\c.png"), payloadOf(100));
+		CHECK(cache.Count() == 3);
+		// Touch a.png so b becomes the LRU tail.
+		CHECK(cache.Find(keyOf(L"D:\\a.png")) != nullptr);
+		cache.Put(keyOf(L"D:\\d.png"), payloadOf(100));
+		CHECK(cache.Count() == 3);
+		CHECK(cache.Find(keyOf(L"D:\\b.png")) == nullptr);
+		CHECK(cache.Find(keyOf(L"D:\\a.png")) != nullptr);
+		CHECK(cache.Find(keyOf(L"D:\\d.png")) != nullptr);
+	}
+	// Byte-budget eviction independent of the count cap.
+	{
+		ThumbnailLruCache cache(256, 400);
+		cache.Put(keyOf(L"D:\\a.png"), payloadOf(200));
+		cache.Put(keyOf(L"D:\\b.png"), payloadOf(200));
+		CHECK(cache.Count() == 2);
+		CHECK(cache.BytesUsed() == 400);
+		cache.Put(keyOf(L"D:\\c.png"), payloadOf(200));
+		CHECK(cache.Count() == 2);        // byte cap bit before the count cap
+		CHECK(cache.BytesUsed() == 400);
+		CHECK(cache.Find(keyOf(L"D:\\a.png")) == nullptr);
+	}
+	// Key discrimination: mtime / size / targetPx variants never collide.
+	{
+		ThumbnailLruCache cache(16, 1u << 20);
+		cache.Put(keyOf(L"D:\\a.png", 1, 100, 128), payloadOf(10));
+		CHECK(cache.Find(keyOf(L"D:\\a.png", 2, 100, 128)) == nullptr);  // mtime differs
+		CHECK(cache.Find(keyOf(L"D:\\a.png", 1, 101, 128)) == nullptr);  // size differs
+		CHECK(cache.Find(keyOf(L"D:\\a.png", 1, 100, 64)) == nullptr);   // px differs
+		CHECK(cache.Find(keyOf(L"D:\\a.png", 1, 100, 128)) != nullptr);  // exact hit
+	}
+	// Canonicalization: case and trailing slashes fold into one identity.
+	{
+		CHECK(CanonicalizeThumbPath(L"D:\\Foo\\bar.PNG\\") == CanonicalizeThumbPath(L"d:\\foo\\BAR.png"));
+		ThumbnailLruCache cache(16, 1u << 20);
+		cache.Put(keyOf(L"D:\\Foo\\bar.png"), payloadOf(10));
+		CHECK(cache.Find(keyOf(L"d:\\FOO\\BAR.PNG\\")) != nullptr);
+	}
+	// InvalidatePathPrefix: boundary-strict directory eviction.
+	{
+		ThumbnailLruCache cache(16, 1u << 20);
+		cache.Put(keyOf(L"D:\\pix\\a.png"), payloadOf(10));
+		cache.Put(keyOf(L"D:\\pix\\sub\\b.png"), payloadOf(10));
+		cache.Put(keyOf(L"D:\\pix2\\c.png"), payloadOf(10));
+		cache.InvalidatePathPrefix(L"D:\\PIX");
+		CHECK(cache.Count() == 1);   // both entries under D:\pix die, D:\pix2 survives
+		CHECK(cache.Find(keyOf(L"D:\\pix2\\c.png")) != nullptr);
+	}
+	// Re-putting an existing key refreshes in place without growth.
+	{
+		ThumbnailLruCache cache(16, 1u << 20);
+		cache.Put(keyOf(L"D:\\a.png"), payloadOf(100));
+		cache.Put(keyOf(L"D:\\a.png"), payloadOf(100));
+		CHECK(cache.Count() == 1);
+		CHECK(cache.BytesUsed() == 100);
+	}
+	// Extension classification: only raster images and SVGs queue.
+	{
+		CHECK(NeedsAsyncThumbnail(L"photo.JPG", false));
+		CHECK(NeedsAsyncThumbnail(L"icon.svg", false));
+		CHECK(NeedsAsyncThumbnail(L"scan.tiff", false));
+		CHECK(!NeedsAsyncThumbnail(L"notes.txt", false));
+		CHECK(!NeedsAsyncThumbnail(L"photo.png", true));   // directories never queue
+		CHECK(!NeedsAsyncThumbnail(L"Makefile", false));   // extensionless never queues
+		CHECK(IsSvgThumbnailName(L"logo.SVG"));
+		CHECK(!IsSvgThumbnailName(L"logo.png"));
+	}
+}
+
+void TestFilesMarqueeAndDropRules()
+{
+	auto seedTab = [](size_t rows) {
+		TabState tab{};
+		for (size_t i = 0; i < rows; ++i)
+		{
+			FileEntry e{};
+			e.name = L"item" + std::to_wstring(i);
+			e.fullPath = L"D:\\x\\" + e.name;
+			tab.view.push_back(e);
+		}
+		return tab;
+	};
+
+	// Plain marquee: the hit set replaces the selection wholesale.
+	{
+		TabState tab = seedTab(6);
+		SelectSingleRow(tab, 0);
+		const std::vector<bool> baseline(tab.selectedMask.begin(), tab.selectedMask.end());
+		std::vector<bool> hits(6, false);
+		hits[2] = hits[3] = true;
+		ApplyMarqueeSelection(tab, hits, baseline, false, false);
+		CHECK(IsRowSelected(tab, 2));
+		CHECK(IsRowSelected(tab, 3));
+		CHECK(!IsRowSelected(tab, 0));   // baseline is gone in replace mode
+		CHECK(tab.selectedIndex == 3);   // last hit owns the focus
+		CHECK(tab.selectionAnchor == 2);
+	}
+	// Ctrl marquee: symmetric difference against the drag-start baseline.
+	{
+		TabState tab = seedTab(6);
+		SelectSingleRow(tab, 2);
+		ToggleSelectRow(tab, 3);
+		const std::vector<bool> baseline(tab.selectedMask.begin(), tab.selectedMask.end());
+		std::vector<bool> hits(6, false);
+		hits[3] = hits[4] = true;
+		ApplyMarqueeSelection(tab, hits, baseline, true, false);
+		CHECK(IsRowSelected(tab, 2));    // untouched baseline bit survives
+		CHECK(!IsRowSelected(tab, 3));   // was selected AND hit → flips off
+		CHECK(IsRowSelected(tab, 4));    // was clear AND hit → flips on
+	}
+	// Shift marquee: union — nothing ever deselects mid-drag.
+	{
+		TabState tab = seedTab(6);
+		SelectSingleRow(tab, 1);
+		const std::vector<bool> baseline(tab.selectedMask.begin(), tab.selectedMask.end());
+		std::vector<bool> hits(6, false);
+		hits[4] = true;
+		ApplyMarqueeSelection(tab, hits, baseline, false, true);
+		CHECK(IsRowSelected(tab, 1));
+		CHECK(IsRowSelected(tab, 4));
+	}
+	// Empty hit mask with no modifiers clears the selection.
+	{
+		TabState tab = seedTab(4);
+		SelectSingleRow(tab, 1);
+		const std::vector<bool> baseline(tab.selectedMask.begin(), tab.selectedMask.end());
+		const std::vector<bool> hits(4, false);
+		ApplyMarqueeSelection(tab, hits, baseline, false, false);
+		CHECK(SelectedRowCount(tab) == 0);
+		CHECK(tab.selectedIndex == -1);
+	}
+
+	// ComputeDefaultDropOp: volume semantics and modifier forcing.
+	{
+		// Same drive → move; crossing drives → copy.
+		CHECK(ComputeDefaultDropOp(L"D:\\a\\f.txt", L"D:\\b", false, false, true, true) == DropOpKind::Move);
+		CHECK(ComputeDefaultDropOp(L"D:\\a\\f.txt", L"E:\\b", false, false, true, true) == DropOpKind::Copy);
+		// Drive letters compare case-insensitively.
+		CHECK(ComputeDefaultDropOp(L"d:\\a", L"D:\\b", false, false, true, true) == DropOpKind::Move);
+		// Same UNC share is same-volume; a different share is not.
+		CHECK(ComputeDefaultDropOp(L"\\\\srv\\share\\a", L"\\\\srv\\share\\b", false, false, true, true) == DropOpKind::Move);
+		CHECK(ComputeDefaultDropOp(L"\\\\srv\\share\\a", L"\\\\srv\\other\\b", false, false, true, true) == DropOpKind::Copy);
+		// Ctrl forces copy, Shift forces move, both together = unsupported.
+		CHECK(ComputeDefaultDropOp(L"D:\\a", L"D:\\b", true, false, true, true) == DropOpKind::Copy);
+		CHECK(ComputeDefaultDropOp(L"D:\\a", L"E:\\b", false, true, true, true) == DropOpKind::Move);
+		CHECK(ComputeDefaultDropOp(L"D:\\a", L"D:\\b", true, true, true, true) == DropOpKind::None);
+		// Capability clipping: a copy-only source cannot move even by default.
+		CHECK(ComputeDefaultDropOp(L"D:\\a", L"D:\\b", false, false, true, false) == DropOpKind::Copy);
+		CHECK(ComputeDefaultDropOp(L"D:\\a", L"E:\\b", false, false, false, true) == DropOpKind::Move);
+		CHECK(ComputeDefaultDropOp(L"D:\\a", L"D:\\b", false, false, false, false) == DropOpKind::None);
+	}
+	// IsDescendantOrSamePathCI: the boundary trap.
+	{
+		CHECK(IsDescendantOrSamePathCI(L"D:\\src", L"D:\\src"));
+		CHECK(IsDescendantOrSamePathCI(L"D:\\src", L"D:\\src\\sub"));
+		CHECK(IsDescendantOrSamePathCI(L"D:\\SRC", L"d:\\src\\sub"));
+		CHECK(!IsDescendantOrSamePathCI(L"D:\\src", L"D:\\src2"));       // prefix trap
+		CHECK(!IsDescendantOrSamePathCI(L"D:\\src", L"D:\\src2\\sub"));
+		CHECK(!IsDescendantOrSamePathCI(L"D:\\src\\sub", L"D:\\src"));    // parent is not inside its child
+	}
+	// IsValidDropDestination: self/descendant/same-parent rejection matrix.
+	{
+		// Dropping a folder into itself or its descendant is always invalid.
+		CHECK(!IsValidDropDestination({L"D:\\a"}, L"D:\\a"));
+		CHECK(!IsValidDropDestination({L"D:\\a"}, L"D:\\a\\sub"));
+		// Dropping into the same parent directory is a no-op — rejected by
+		// default, allowed for explicit same-parent copies (Ctrl duplicate).
+		CHECK(!IsValidDropDestination({L"D:\\x\\f.txt"}, L"D:\\x"));
+		CHECK(IsValidDropDestination({L"D:\\x\\f.txt"}, L"D:\\x", true));
+		// A genuine cross-directory drop validates.
+		CHECK(IsValidDropDestination({L"D:\\x\\f.txt"}, L"D:\\y"));
+		// Any single rotten source poisons the whole drop.
+		CHECK(!IsValidDropDestination({L"D:\\x\\f.txt", L"D:\\y"}, L"D:\\y\\sub"));
+		// Empty inputs never validate.
+		CHECK(!IsValidDropDestination({}, L"D:\\y"));
+		CHECK(!IsValidDropDestination({L"D:\\x"}, L""));
+	}
+}
+
 int main()
 {
 	TestRect();
@@ -2280,6 +2624,9 @@ int main()
 	TestFilesMenuAndLayoutM2();
 	TestFilesM3Workspace();
 	TestFilesM3Model();
+	TestFilesGridLayoutAndNav();
+	TestFilesThumbnailLru();
+	TestFilesMarqueeAndDropRules();
 
 	std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
 	if (g_failures == 0)
