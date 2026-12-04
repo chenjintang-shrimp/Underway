@@ -34,6 +34,9 @@ import files.layout;
 import files.model;
 import files.thumbs;
 import files.transfer_model;
+import files.props_model;
+import files.size_scan;
+import files.acl;
 
 namespace
 {
@@ -1639,7 +1642,8 @@ void TestFilesContextMenuAndPopupRect()
 	{
 		const auto folder = BuildFilesContextMenuItems(FilesMenuTarget::FolderRow, false, false);
 		CHECK(idsEqual(idsOf(folder), {kFilesOpen, kFilesOpenNewTab, kFilesOpenTerminal,
-			kFilesCut, kFilesCopy, kFilesCopyPath, kFilesRename, kFilesPinSidebar, kFilesMoveTrash}));
+			kFilesCut, kFilesCopy, kFilesCopyPath, kFilesRename, kFilesPinSidebar, kFilesMoveTrash,
+			kFilesProperties}));
 
 		const auto pinned = BuildFilesContextMenuItems(FilesMenuTarget::FolderRow, true, false);
 		bool hasUnpin = false, hasPin = false;
@@ -1652,7 +1656,7 @@ void TestFilesContextMenuAndPopupRect()
 
 		const auto file = BuildFilesContextMenuItems(FilesMenuTarget::FileRow, false, false);
 		CHECK(idsEqual(idsOf(file), {kFilesOpen, kFilesOpenTerminal,
-			kFilesCut, kFilesCopy, kFilesCopyPath, kFilesRename, kFilesMoveTrash}));
+			kFilesCut, kFilesCopy, kFilesCopyPath, kFilesRename, kFilesMoveTrash, kFilesProperties}));
 		// Files never offer paste-into or the sidebar pin pair.
 		for (const auto& item : file)
 		{
@@ -2595,6 +2599,700 @@ void TestFilesMarqueeAndDropRules()
 	}
 }
 
+// ---------------------------------------------------------------------------
+// M5: Alt+Enter Properties window — masks, coherence, ACL engine, scanners.
+// ---------------------------------------------------------------------------
+
+void TestPropsMaskCodec()
+{
+	// Decode: deny wins per right when BOTH masks cover it; narrower rights
+	// only deny what their own bitset covers — FC stays Allow because its
+	// full bitset is never inside the narrower deny mask.
+	{
+		const auto rights = DecodeAccessMasks(kBitsFullControl, kBitsWrite, true);
+		CHECK(rights[kAclFullControl] == TriPerm::Allow);   // FC bitset ⊄ write deny
+		CHECK(rights[kAclWrite] == TriPerm::Deny);
+		CHECK(rights[kAclRead] == TriPerm::Allow);
+		CHECK(rights[kAclReadExecute] == TriPerm::Allow);
+	}
+	// Decode: zero masks is a flat Unset surface.
+	{
+		const auto rights = DecodeAccessMasks(0, 0, false);
+		for (size_t i = 0; i < kAclRightCount; ++i)
+			CHECK(rights[i] == TriPerm::Unset);
+	}
+	// Decode: partial masks never promote — half of Write is not Write.
+	{
+		const auto rights = DecodeAccessMasks(kBitsWrite & ~0x100u, 0, false);
+		CHECK(rights[kAclWrite] == TriPerm::Unset);
+	}
+	// Roundtrip: encode(decode(m)) preserves the union of representable bits.
+	{
+		const uint32_t allow = kBitsReadExecute | kBitsWrite;
+		const auto rights = DecodeAccessMasks(allow, 0, true);
+		const auto [encAllow, encDeny] = EncodeTriPermToMasks(rights, true);
+		CHECK(encDeny == 0);
+		CHECK((encAllow & kBitsReadExecute) == kBitsReadExecute);
+		CHECK((encAllow & kBitsWrite) == kBitsWrite);
+		CHECK(encAllow == (kBitsReadExecute | kBitsWrite | kBitsListFolder | kBitsRead));
+	}
+	// Encode: unions are the exact OR of each state's bitsets. Overlap is
+	// inherent to the Windows generic masks (write absorbs read-attributes
+	// bits) — kernel deny-ordering resolves it, exactly like the native
+	// security editor's independent checkboxes.
+	{
+		auto rights = DecodeAccessMasks(0, 0, true);
+		rights[kAclRead] = TriPerm::Allow;
+		rights[kAclWrite] = TriPerm::Deny;
+		const auto [encAllow, encDeny] = EncodeTriPermToMasks(rights, true);
+		CHECK(encAllow == kBitsRead);
+		CHECK(encDeny == kBitsWrite);
+		// Deny precedence is bit-level: the write deny covers FILE_WRITE_DATA
+		// & co but NOT every read bit (SYNCHRONIZE/READ_ATTRIBUTES live
+		// outside the write mask), so Write decodes Deny while the wider
+		// Read family keeps its uncovered bits as a partial surface.
+		const auto back = DecodeAccessMasks(encAllow, encDeny, true);
+		CHECK(back[kAclWrite] == TriPerm::Deny);
+		CHECK((encDeny & kBitsWrite) == kBitsWrite);   // full write bitset denied
+	}
+	// Roundtrip stability for non-overlapping states: Read+List+Write Allow
+	// re-decodes to exactly the same surface (Read and List are bit-subsets
+	// of nothing else in the allow union).
+	{
+		auto rights = DecodeAccessMasks(0, 0, true);
+		rights[kAclRead] = TriPerm::Allow;
+		rights[kAclListFolder] = TriPerm::Allow;
+		rights[kAclWrite] = TriPerm::Allow;
+		const auto [encAllow, encDeny2] = EncodeTriPermToMasks(rights, true);
+		CHECK(encDeny2 == 0);
+		const auto back = DecodeAccessMasks(encAllow, 0, true);
+		CHECK(back[kAclRead] == TriPerm::Allow);
+		CHECK(back[kAclListFolder] == TriPerm::Allow);
+		CHECK(back[kAclWrite] == TriPerm::Allow);
+		CHECK(back[kAclFullControl] == TriPerm::Unset);
+		CHECK(back[kAclModify] == TriPerm::Unset);
+	}
+}
+
+void TestPropsToggleCoherence()
+{
+	// FC=Allow fills everything.
+	{
+		auto rights = DecodeAccessMasks(0, 0, true);
+		ApplyTriPermToggle(rights, kAclFullControl, TriPerm::Allow);
+		for (size_t i = 0; i < kAclRightCount; ++i)
+			CHECK(rights[i] == TriPerm::Allow);
+	}
+	// FC=Deny fills everything with Deny.
+	{
+		auto rights = DecodeAccessMasks(0, 0, true);
+		ApplyTriPermToggle(rights, kAclFullControl, TriPerm::Deny);
+		for (size_t i = 0; i < kAclRightCount; ++i)
+			CHECK(rights[i] == TriPerm::Deny);
+	}
+	// Modify=Allow pulls the read family up but leaves FC Unset.
+	{
+		auto rights = DecodeAccessMasks(0, 0, true);
+		ApplyTriPermToggle(rights, kAclModify, TriPerm::Allow);
+		CHECK(rights[kAclModify] == TriPerm::Allow);
+		CHECK(rights[kAclReadExecute] == TriPerm::Allow);
+		CHECK(rights[kAclListFolder] == TriPerm::Allow);
+		CHECK(rights[kAclRead] == TriPerm::Allow);
+		CHECK(rights[kAclWrite] == TriPerm::Allow);
+		CHECK(rights[kAclFullControl] == TriPerm::Unset);
+	}
+	// Breaking one implied right silently drops Modify AND FC out of Allow.
+	{
+		auto rights = DecodeAccessMasks(0, 0, true);
+		ApplyTriPermToggle(rights, kAclFullControl, TriPerm::Allow);
+		ApplyTriPermToggle(rights, kAclWrite, TriPerm::Deny);
+		CHECK(rights[kAclFullControl] == TriPerm::Unset);
+		CHECK(rights[kAclModify] == TriPerm::Unset);
+		CHECK(rights[kAclWrite] == TriPerm::Deny);
+		CHECK(rights[kAclRead] == TriPerm::Allow);   // untouched rights survive
+	}
+	// Unsetting one right of the Modify family drops Modify but not other Allows.
+	{
+		auto rights = DecodeAccessMasks(0, 0, true);
+		ApplyTriPermToggle(rights, kAclModify, TriPerm::Allow);
+		ApplyTriPermToggle(rights, kAclRead, TriPerm::Unset);
+		CHECK(rights[kAclModify] == TriPerm::Unset);
+		CHECK(rights[kAclWrite] == TriPerm::Allow);
+	}
+	// Downward-only coherence: re-allowing the last missing leaf NEVER
+	// lights the aggregate back up — an upward projection would collapse
+	// Full control and Modify into one indistinguishable state.
+	{
+		auto rights = DecodeAccessMasks(0, 0, true);
+		ApplyTriPermToggle(rights, kAclFullControl, TriPerm::Allow);
+		ApplyTriPermToggle(rights, kAclWrite, TriPerm::Unset);
+		CHECK(rights[kAclFullControl] == TriPerm::Unset);
+		CHECK(rights[kAclModify] == TriPerm::Unset);
+		ApplyTriPermToggle(rights, kAclWrite, TriPerm::Allow);
+		CHECK(rights[kAclFullControl] == TriPerm::Unset);   // stays off
+		CHECK(rights[kAclModify] == TriPerm::Unset);        // stays off
+		CHECK(rights[kAclWrite] == TriPerm::Allow);
+	}
+	// Modify=Deny coherence: survives only while the whole family is Deny.
+	{
+		auto rights = DecodeAccessMasks(0, 0, true);
+		ApplyTriPermToggle(rights, kAclFullControl, TriPerm::Deny);
+		CHECK(rights[kAclModify] == TriPerm::Deny);
+		ApplyTriPermToggle(rights, kAclRead, TriPerm::Unset);
+		CHECK(rights[kAclModify] == TriPerm::Unset);
+		CHECK(rights[kAclFullControl] == TriPerm::Unset);
+	}
+}
+
+void TestPropsSummaryAndFormatting()
+{
+	// Plan-locked phrasing examples.
+	{
+		PrincipalAccessRow row{};
+		CHECK(SummarizePrincipalRights(row) == L"No access");
+		row.rights[kAclFullControl] = TriPerm::Allow;
+		CHECK(SummarizePrincipalRights(row) == L"Full control");
+	}
+	{
+		PrincipalAccessRow row{};
+		row.rights[kAclRead] = TriPerm::Allow;
+		row.rights[kAclListFolder] = TriPerm::Allow;
+		row.rights[kAclWrite] = TriPerm::Deny;
+		CHECK(SummarizePrincipalRights(row) == L"Read, List, Deny Write");
+	}
+	// R&E merges away only when Read shares its state; alone it surfaces.
+	{
+		PrincipalAccessRow row{};
+		row.rights[kAclReadExecute] = TriPerm::Allow;
+		CHECK(SummarizePrincipalRights(row) == L"Read & execute");
+		row.rights[kAclRead] = TriPerm::Allow;
+		CHECK(SummarizePrincipalRights(row) == L"Read");
+	}
+	// Zero interpunct anywhere in any generated surface string.
+	{
+		PrincipalAccessRow row{};
+		row.rights[kAclModify] = TriPerm::Allow;
+		const std::wstring s = SummarizePrincipalRights(row);
+		CHECK(s.find(L'\x00B7') == std::wstring::npos);
+	}
+	// FormatPropsItemSubtitle — counts, plural, scanning ellipsis, multi form.
+	{
+		CHECK(FormatPropsItemSubtitle(14820, 642, true, false, 0) == L"14,820 files, 642 folders");
+		CHECK(FormatPropsItemSubtitle(1, 1, true, false, 0) == L"1 file, 1 folder");
+		CHECK(FormatPropsItemSubtitle(14820, 642, true, true, 0) == L"14,820 files, 642 folders\x2026");
+		CHECK(FormatPropsItemSubtitle(0, 0, false, false, 0).empty());      // single file: no counts
+		CHECK(FormatPropsItemSubtitle(0, 0, false, false, 3) == L"3 items selected");
+		CHECK(FormatPropsItemSubtitle(14820, 642, true, false, 5) == L"5 items selected");
+	}
+	// FormatShortSha256 — head…tail shape, passthrough for short input.
+	{
+		const std::wstring hex =
+			L"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+		const std::wstring shortForm = FormatShortSha256(hex);
+		CHECK(shortForm == L"9f86d081\x2026" + hex.substr(hex.size() - 8));
+		CHECK(FormatShortSha256(L"abc") == L"abc");
+		CHECK(shortForm.size() == 8 + 1 + 8);
+	}
+}
+
+void TestPropsLockoutGuard()
+{
+	const std::wstring self = L"S-1-5-21-1-2-3-1001";
+	const std::vector<std::wstring> groups = {L"S-1-1-0", L"S-1-5-32-545"};
+
+	// Deny pinned on the user's own SID is always fatal.
+	{
+		std::vector<PrincipalAccessRow> rows(1);
+		rows[0].sidString = self;
+		rows[0].rights[kAclRead] = TriPerm::Deny;
+		CHECK(WouldSelfLockout(self, groups, rows, true));
+	}
+	// Deny on a GROUP the user belongs to is not fatal while an allow survives.
+	{
+		std::vector<PrincipalAccessRow> rows(2);
+		rows[0].sidString = L"S-1-5-32-544";   // Administrators — not ours
+		rows[0].rights[kAclFullControl] = TriPerm::Allow;
+		rows[1].sidString = L"S-1-1-0";        // Everyone — our group
+		rows[1].rights[kAclWrite] = TriPerm::Deny;
+		rows[1].rights[kAclRead] = TriPerm::Allow;
+		CHECK(!WouldSelfLockout(self, groups, rows, true));
+	}
+	// No surviving grant + inheritance off = lockout.
+	{
+		std::vector<PrincipalAccessRow> rows(1);
+		rows[0].sidString = L"S-1-5-32-544";
+		rows[0].rights[kAclFullControl] = TriPerm::Allow;
+		CHECK(WouldSelfLockout(self, groups, rows, false));
+		CHECK(!WouldSelfLockout(self, groups, rows, true));   // parent ACL still feeds us
+	}
+	// A grant through a member group saves the user.
+	{
+		std::vector<PrincipalAccessRow> rows(1);
+		rows[0].sidString = L"S-1-5-32-545";   // Users — our group
+		rows[0].rights[kAclRead] = TriPerm::Allow;
+		CHECK(!WouldSelfLockout(self, groups, rows, false));
+	}
+	// Empty selfSid never locks out (identity unknown → guard silent).
+	{
+		std::vector<PrincipalAccessRow> rows;
+		CHECK(!WouldSelfLockout(L"", groups, rows, false));
+	}
+}
+
+void TestPropsCandidateFilter()
+{
+	std::vector<PrincipalCandidate> all;
+	all.push_back({L"S-1-5-32-544", L"Administrators", L"BUILTIN", L"BUILTIN\\Administrators", true});
+	all.push_back({L"S-1-1-0", L"Everyone", L"", L"Well-known group", true});
+	all.push_back({L"S-1-5-21-1-2-3-1001", L"Ada", L"DESKTOP", L"DESKTOP\\Ada", false});
+	all.push_back({L"S-1-5-21-1-2-3-1002", L"ada backup", L"DESKTOP", L"DESKTOP\\ada backup", false});
+
+	// Empty query: everything in stable order.
+	{
+		const auto idx = FilterPrincipalCandidates(all, L"", {});
+		CHECK(idx.size() == 4);
+		CHECK(idx[0] == 0 && idx[1] == 1);
+	}
+	// Prefix hits outrank substring hits regardless of original order.
+	{
+		const auto idx = FilterPrincipalCandidates(all, L"ada", {});
+		CHECK(idx.size() == 2);
+		CHECK(all[idx[0]].name == L"Ada");          // prefix hit first
+		CHECK(all[idx[1]].name == L"ada backup");   // also prefix — stable order
+	}
+	{
+		const auto idx = FilterPrincipalCandidates(all, L"backup", {});
+		CHECK(idx.size() == 1);
+		CHECK(all[idx[0]].name == L"ada backup");
+	}
+	// Subtitle search matches, case-insensitively.
+	{
+		const auto idx = FilterPrincipalCandidates(all, L"builtin\\adm", {});
+		CHECK(idx.size() == 1);
+		CHECK(all[idx[0]].name == L"Administrators");
+	}
+	// Exclusions drop existing principals entirely.
+	{
+		const auto idx = FilterPrincipalCandidates(all, L"", {L"S-1-1-0"});
+		CHECK(idx.size() == 3);
+		for (size_t i : idx) CHECK(all[i].sidString != L"S-1-1-0");
+	}
+	// Case-insensitive exclusion.
+	{
+		const auto idx = FilterPrincipalCandidates(all, L"", {L"s-1-5-32-544"});
+		CHECK(idx.size() == 3);
+	}
+}
+
+void TestPropsLayoutAndHitTest()
+{
+	// Window contract from the locked spec: 448×512 client, 46px header.
+	CHECK(kPropsWinW == 448.f);
+	CHECK(kPropsWinH == 512.f);
+	CHECK(kPropsHeaderH == 46.f);
+	// Expanded row heights measured off the spec.
+	CHECK(PropsExpandedRowHeight(true) == 174.f);
+	CHECK(PropsExpandedRowHeight(false) == 118.f);
+
+	// General page: every row inside the client, 20px side margins, 408px lists.
+	{
+		PropertiesModel model{};
+		model.isDirectory = true;
+		model.isSingleFile = false;
+		const PropsLayout L = ComputePropsLayout(model, PropsPage::General, 0.f);
+		CHECK(L.closeBtn.w > 0.f && L.closeBtn.x + L.closeBtn.w <= kPropsWinW);
+		CHECK(L.switcher.w > 0.f);
+		CHECK(L.rowParent.x >= 20.f - 0.5f);
+		CHECK(L.rowParent.w <= 408.f + 0.5f);
+		CHECK(L.rowSha256.h == 0.f);   // hidden for directories
+		CHECK(L.rowPermissions.w > 0.f);
+		CHECK(L.generalContentH > 0.f);
+	}
+	// Single file: SHA row exists; folder: hidden.
+	{
+		PropertiesModel model{};
+		model.isSingleFile = true;
+		model.isDirectory = false;
+		const PropsLayout L = ComputePropsLayout(model, PropsPage::General, 0.f);
+		CHECK(L.rowSha256.h > 0.f);
+		CHECK(L.sha256Action.w > 0.f);
+	}
+	// Access page rows: the tri-state grid respects the spec pitch.
+	{
+		PropertiesModel model{};
+		model.isDirectory = true;
+		PrincipalAccessRow row{};
+		row.sidString = L"S-1-1-0";
+		row.expanded = true;
+		model.principals.push_back(row);
+		const PropsLayout L = ComputePropsLayout(model, PropsPage::Access, 0.f);
+		CHECK(L.principalRows.size() == 1);
+		const auto& rl = L.principalRows[0];
+		CHECK(rl.expandedBox.h > 0.f);
+		int visibleCount = 0;
+		for (size_t r = 0; r < kAclRightCount; ++r)
+			if (rl.cellVisible[r]) ++visibleCount;
+		CHECK(visibleCount == 6);   // directories show all six cells
+		CHECK(rl.appliesCombo.h > 0.f);   // scopes only exist on directories
+		// The pill segments partition exactly the pill width in pill order.
+		for (size_t r = 0; r < kAclRightCount; ++r)
+		{
+			if (!rl.cellVisible[r]) continue;
+			CHECK(std::fabs(rl.cells[r].seg[0].x - rl.cells[r].pill.x) < 0.5f);
+		}
+	}
+	// Files hide the List cell and the applies-to combo.
+	{
+		PropertiesModel model{};
+		model.isSingleFile = true;
+		model.isDirectory = false;
+		PrincipalAccessRow row{};
+		row.sidString = L"S-1-1-0";
+		row.expanded = true;
+		model.principals.push_back(row);
+		const PropsLayout L = ComputePropsLayout(model, PropsPage::Access, 0.f);
+		const auto& rl = L.principalRows[0];
+		CHECK(!rl.cellVisible[kAclListFolder]);
+		CHECK(rl.appliesCombo.h == 0.f);
+	}
+	// Hit testing: a click on the close button and the segment cells lands
+	// exactly on the intended control; a dead zone reports None.
+	{
+		PropertiesModel model{};
+		model.isDirectory = true;
+		const PropsLayout L = ComputePropsLayout(model, PropsPage::General, 0.f);
+		const PropsHit hit = HitTestPropsUi(L, model, PropsPage::General,
+			L.closeBtn.x + L.closeBtn.w * 0.5f, L.closeBtn.y + L.closeBtn.h * 0.5f);
+		CHECK(hit.kind == PropsHitKind::CloseButton);
+		// A point in the left dead margin (outside every boxed list and the
+		// header chrome) must hit nothing at all.
+		const PropsHit dead = HitTestPropsUi(L, model, PropsPage::General, 2.f, 300.f);
+		CHECK(dead.kind == PropsHitKind::None);
+	}
+	{
+		PropertiesModel model{};
+		model.isDirectory = true;
+		PrincipalAccessRow row{};
+		row.sidString = L"S-1-1-0";
+		row.expanded = true;
+		model.principals.push_back(row);
+		const PropsLayout L = ComputePropsLayout(model, PropsPage::Access, 0.f);
+		const auto& rl = L.principalRows[0];
+		// Segment hit reports row, right and segment index.
+		const Rect seg = rl.cells[kAclRead].seg[2];
+		const PropsHit hit = HitTestPropsUi(L, model, PropsPage::Access,
+			seg.x + seg.w * 0.5f, seg.y + seg.h * 0.5f);
+		CHECK(hit.kind == PropsHitKind::PrincipalSegment);
+		CHECK(hit.index == 0);
+		CHECK(hit.right == static_cast<int>(kAclRead));
+		CHECK(hit.segment == 2);
+		// The expander header toggles rows.
+		const PropsHit hdr = HitTestPropsUi(L, model, PropsPage::Access,
+			rl.header.x + 30.f, rl.header.y + rl.header.h * 0.5f);
+		CHECK(hdr.kind == PropsHitKind::PrincipalHeader);
+	}
+	// Scroll clamps: short content pins at zero, tall content scrolls.
+	CHECK(PropsMaxScroll(100.f, 400.f) == 0.f);
+	CHECK(PropsMaxScroll(500.f, 400.f) == 100.f);
+	CHECK(ClampPropsScroll(-10.f, 500.f, 400.f) == 0.f);
+	CHECK(ClampPropsScroll(999.f, 500.f, 400.f) == 100.f);
+}
+
+void TestAclScopeAndOrdering()
+{
+	// Roundtrip every scope through its ACE-flag projection.
+	for (AclScope scope : {AclScope::ThisAndSubfoldersAndFiles, AclScope::ThisAndSubfolders,
+		AclScope::ThisAndFiles, AclScope::ThisOnly, AclScope::SubfoldersAndFilesOnly})
+	{
+		CHECK(AceFlagsToScope(ScopeToAceFlags(scope)) == scope);
+	}
+	// The canonical quartet order: explicit deny < explicit allow <
+	// inherited deny < inherited allow; stability inside each class.
+	{
+		std::vector<AceEntry> aces;
+		aces.push_back({L"S-1-1-0", 1, false, true, 0});     // inherited allow
+		aces.push_back({L"S-1-1-0", 2, false, false, 0});    // explicit allow #1
+		aces.push_back({L"S-1-1-0", 3, true, false, 0});     // explicit deny
+		aces.push_back({L"S-1-1-0", 4, true, true, 0});      // inherited deny
+		aces.push_back({L"S-1-1-0", 5, false, false, 0});    // explicit allow #2
+		const auto sorted = CanonicalAceSort(aces);
+		CHECK(sorted.size() == 5);
+		CHECK(sorted[0].mask == 3);   // explicit deny first
+		CHECK(sorted[1].mask == 2);   // then explicit allows, stable
+		CHECK(sorted[2].mask == 5);
+		CHECK(sorted[3].mask == 4);   // inherited deny
+		CHECK(sorted[4].mask == 1);   // inherited allow last
+	}
+	// Hex codec roundtrip incl. edge bytes.
+	{
+		const std::vector<uint8_t> bytes = {0x00, 0xFF, 0x10, 0xAB, 0x00};
+		const auto hex = BytesToHex(bytes);
+		CHECK(hex == L"00ff10ab00");
+		const auto back = HexToBytes(hex);
+		CHECK(back == bytes);
+		CHECK(HexToBytes(L"").empty());
+		CHECK(HexToBytes(L"0").empty());   // odd nibble count is invalid input
+	}
+}
+
+void TestAclJobSerialization()
+{
+	// Full-field roundtrip including Unicode paths and blob bytes.
+	{
+		AclJob job{};
+		job.op = AclJobOp::SetDacl;
+		job.paths = {L"D:\\w\x00E4\x00FCrst\\f\x0069le.txt", L"C:\\plain"};
+		job.sid = L"S-1-5-21-1-2-3-1001";
+		job.blob = {0x01, 0x00, 0xFF, 0x42};
+		job.recursive = true;
+		job.daclProtected = true;
+		job.includeOwner = true;
+		job.readOnly = true;
+		job.hidden = false;
+		job.setReadOnly = true;
+		job.setHidden = true;
+		const auto parsed = ParseAclJob(SerializeAclJob(job));
+		CHECK(parsed.has_value());
+		if (parsed)
+		{
+			CHECK(parsed->op == AclJobOp::SetDacl);
+			CHECK(parsed->paths.size() == 2);
+			CHECK(parsed->paths[0] == job.paths[0]);
+			CHECK(parsed->paths[1] == job.paths[1]);
+			CHECK(parsed->sid == job.sid);
+			CHECK(parsed->blob == job.blob);
+			CHECK(parsed->recursive && parsed->daclProtected && parsed->includeOwner);
+			CHECK(parsed->readOnly && !parsed->hidden);
+			CHECK(parsed->setReadOnly && parsed->setHidden);
+		}
+	}
+	// Garbage and op-less input never parse.
+	{
+		CHECK(!ParseAclJob("").has_value());
+		CHECK(!ParseAclJob("path=C:\\x\n").has_value());
+		CHECK(!ParseAclJob("op=3\n").has_value());   // op but zero paths
+		CHECK(!ParseAclJob("this is not a job file").has_value());
+	}
+	// Attribute ops roundtrip the multi-path batch shape.
+	{
+		AclJob job{};
+		job.op = AclJobOp::SetAttributes;
+		job.paths = {L"A", L"B", L"C"};
+		job.setHidden = true;
+		job.hidden = true;
+		const auto parsed = ParseAclJob(SerializeAclJob(job));
+		CHECK(parsed.has_value() && parsed->paths.size() == 3);
+	}
+}
+
+// Temp-tree fixture shared by the real-file ACL and scanner tests.
+struct M5TempTree
+{
+	std::wstring root;
+	M5TempTree()
+	{
+		wchar_t tmp[MAX_PATH]{};
+		GetTempPathW(MAX_PATH, tmp);
+		root = std::wstring(tmp) + L"uw_m5test_" + std::to_wstring(GetCurrentProcessId());
+		std::filesystem::create_directories(root + L"\\sub\\deep");
+		// 100 bytes in one file, 200 in another, a third at depth.
+		std::ofstream(root + L"\\a.txt", std::ios::binary) << std::string(100, 'a');
+		std::ofstream(root + L"\\sub\\b.txt", std::ios::binary) << std::string(200, 'b');
+		std::ofstream(root + L"\\sub\\deep\\c.txt", std::ios::binary) << std::string(300, 'c');
+	}
+	~M5TempTree()
+	{
+		std::error_code ec;
+		std::filesystem::remove_all(root, ec);
+	}
+};
+
+void TestAclRealFileRoundTrip()
+{
+	M5TempTree tree;
+	const std::wstring file = tree.root + L"\\a.txt";
+
+	// Identity: the current token user resolves and lands in their own groups.
+	std::wstring selfSid;
+	std::vector<std::wstring> groupSids;
+	CHECK(QueryCurrentUserSids(selfSid, groupSids));
+	CHECK(!selfSid.empty());
+	CHECK(selfSid.rfind(L"S-1-5-21-", 0) == 0 || selfSid.rfind(L"S-1-12-1-", 0) == 0);
+	CHECK(!groupSids.empty());
+
+	// Snapshot: readable, coherent owner, blob pre-image non-empty.
+	SecuritySnapshot snap = LoadSecuritySnapshot(file);
+	CHECK(snap.ok);
+	CHECK(!snap.ownerSid.empty());
+	CHECK(!snap.selfRelativeBlob.empty());
+	CHECK(!snap.aces.empty());   // temp inherits Users/System grants at minimum
+	CHECK(snap.inheritFromParent);
+
+	// Write roundtrip: strip targetSid's explicit ACEs, add a Read grant,
+	// reload, verify the projection decodes exactly that grant.
+	{
+		const auto rights = DecodeAccessMasks(0, 0, false);
+		auto edit = rights;
+		edit[kAclRead] = TriPerm::Allow;
+		const auto [allowMask, denyMask] = EncodeTriPermToMasks(edit, false);
+		auto blob = BuildUpdatedSdBlob(snap.selfRelativeBlob, selfSid,
+			allowMask, denyMask, AclScope::ThisOnly, false);
+		CHECK(!blob.empty());
+		if (!blob.empty())
+		{
+			CHECK(WriteSdBlobDirect(file, blob, false, false) == ERROR_SUCCESS);
+			SecuritySnapshot after = LoadSecuritySnapshot(file);
+			CHECK(after.ok);
+			bool foundRow = false;
+			for (const auto& row : after.rows)
+			{
+				if (_wcsicmp(row.sidString.c_str(), selfSid.c_str()) != 0) continue;
+				foundRow = true;
+				CHECK(row.rights[kAclRead] == TriPerm::Allow);
+				CHECK(row.rights[kAclFullControl] != TriPerm::Deny);
+			}
+			CHECK(foundRow);
+		}
+	}
+
+	// Undo fidelity: restoring the ORIGINAL blob with the ORIGINAL protection
+	// state brings the original ACL back at the row-projection level.
+	// (protect = !inheritFromParent — protecting would otherwise CONVERT
+	// the inherited entries into explicit copies and skew the comparison.)
+	{
+		auto undoBlob = snap.selfRelativeBlob;
+		CHECK(WriteSdBlobDirect(file, undoBlob, false, !snap.inheritFromParent) == ERROR_SUCCESS);
+		SecuritySnapshot restored = LoadSecuritySnapshot(file);
+		CHECK(restored.ok);
+		CHECK(restored.ownerSid == snap.ownerSid);
+		// The original explicit ACE set is back: compare sorted (sid,mask,deny)
+		// tuples of EXPLICIT aces only — inherited ones are environment-fed.
+		auto sig = [](const SecuritySnapshot& s)
+		{
+			std::vector<std::wstring> out;
+			for (const auto& ace : s.aces)
+			{
+				if (ace.inherited) continue;
+				out.push_back(ace.sidString + L"|" + std::to_wstring(ace.mask) +
+					(ace.isDeny ? L"|D" : L"|A"));
+			}
+			std::sort(out.begin(), out.end());
+			return out;
+		};
+		CHECK(sig(restored) == sig(snap));
+	}
+
+	// Protection toggle: writing protected=true flips inheritance off.
+	{
+		auto blob = BuildUpdatedSdBlob(snap.selfRelativeBlob, L"", 0, 0,
+			AclScope::ThisOnly, true);
+		CHECK(!blob.empty());
+		if (!blob.empty())
+		{
+			CHECK(WriteSdBlobDirect(file, blob, false, true) == ERROR_SUCCESS);
+			SecuritySnapshot prot = LoadSecuritySnapshot(file);
+			CHECK(prot.ok);
+			CHECK(!prot.inheritFromParent);
+			// Restore inheritance for the cleanup path.
+			CHECK(WriteSdBlobDirect(file, blob, false, false) == ERROR_SUCCESS);
+		}
+	}
+
+	// Attributes: set and clear readonly+hidden on the batch.
+	{
+		const std::vector<std::wstring> batch = {file, tree.root + L"\\sub\\b.txt"};
+		CHECK(SetAttributesDirect(batch, true, true, true, true) == ERROR_SUCCESS);
+		const DWORD attrs = GetFileAttributesW(file.c_str());
+		CHECK((attrs & FILE_ATTRIBUTE_READONLY) != 0);
+		CHECK((attrs & FILE_ATTRIBUTE_HIDDEN) != 0);
+		CHECK(SetAttributesDirect(batch, true, false, true, false) == ERROR_SUCCESS);
+		const DWORD cleared = GetFileAttributesW(file.c_str());
+		CHECK((cleared & FILE_ATTRIBUTE_READONLY) == 0);
+		CHECK((cleared & FILE_ATTRIBUTE_HIDDEN) == 0);
+		// A missing file reports a Win32 error instead of succeeding silently.
+		CHECK(SetAttributesDirect({tree.root + L"\\missing.txt"}, true, true, false, false) != ERROR_SUCCESS);
+	}
+
+	// Local principal enumeration is non-empty and every row has a SID+name.
+	{
+		const auto principals = EnumerateLocalPrincipals();
+		CHECK(!principals.empty());
+		size_t withSid = 0;
+		for (const auto& p : principals)
+			if (!p.sidString.empty() && !p.name.empty()) ++withSid;
+		CHECK(withSid == principals.size());
+	}
+
+	// Elevation-error classifier: access-denied family yes, success no.
+	CHECK(IsElevationError(ERROR_ACCESS_DENIED));
+	CHECK(IsElevationError(ERROR_PRIVILEGE_NOT_HELD));
+	CHECK(!IsElevationError(ERROR_SUCCESS));
+	CHECK(!IsElevationError(ERROR_FILE_NOT_FOUND));
+}
+
+void TestSizeScanAndHash()
+{
+	M5TempTree tree;
+
+	// Synchronous scan: exact logical bytes, exact file count, folder count
+	// counts the shells below the root (sub, deep — never the root itself).
+	{
+		SizeScanWorker worker;
+		const SizeScanProgress prog = worker.ScanSynchronously({tree.root});
+		CHECK(prog.done);
+		CHECK(prog.logicalBytes == 600);
+		CHECK(prog.fileCount == 3);
+		CHECK(prog.folderCount == 2);
+		CHECK(prog.onDiskBytes >= prog.logicalBytes);
+	}
+	// Multi-target scans accumulate across roots.
+	{
+		SizeScanWorker worker;
+		const SizeScanProgress prog = worker.ScanSynchronously(
+			{tree.root + L"\\a.txt", tree.root + L"\\sub"});
+		CHECK(prog.logicalBytes == 600);   // 100 + (200+300)
+		CHECK(prog.fileCount == 3);
+	}
+	// Reparse safety net: a junction inside the tree is never descended.
+	{
+		const std::wstring junction = tree.root + L"\\junc";
+		// std::filesystem has no junction primitive — mklink /j makes a real
+		// NTFS junction reparse point through cmd.
+		const std::wstring mklink = L"cmd.exe /c mklink /j \"" + junction +
+			L"\" \"" + tree.root + L"\\sub\" >nul 2>nul";
+		if (_wsystem(mklink.c_str()) == 0)
+		{
+			SizeScanWorker worker;
+			const SizeScanProgress prog = worker.ScanSynchronously({tree.root});
+			CHECK(prog.logicalBytes == 600);   // junction contributes its shell only
+			CHECK(prog.fileCount == 3);
+			std::error_code ec;
+			std::filesystem::remove(junction, ec);
+		}
+	}
+
+	// SHA-256 of known content: 'a'×100 has a fixed digest.
+	{
+		FileHashWorker hasher;
+		const Sha256Progress prog = hasher.ComputeSha256Synchronously(tree.root + L"\\a.txt");
+		CHECK(prog.done);
+		CHECK(!prog.error);
+		CHECK(prog.hexDigest.size() == 64);
+		CHECK(prog.fraction == 1.f);
+		// Cross-check against the SHA-256 of 100×'a' (independently precomputed).
+		CHECK(prog.hexDigest ==
+			L"2816597888e4a0d3a36b82b83316ab32680eb8f00f8cd3b904d681246d285a0e");
+	}
+	// Missing file reports error instead of inventing a digest.
+	{
+		FileHashWorker hasher;
+		const Sha256Progress prog = hasher.ComputeSha256Synchronously(tree.root + L"\\missing.bin");
+		CHECK(prog.done);
+		CHECK(prog.error);
+		CHECK(prog.hexDigest.empty());
+	}
+}
+
 int main()
 {
 	TestRect();
@@ -2627,6 +3325,16 @@ int main()
 	TestFilesGridLayoutAndNav();
 	TestFilesThumbnailLru();
 	TestFilesMarqueeAndDropRules();
+	TestPropsMaskCodec();
+	TestPropsToggleCoherence();
+	TestPropsSummaryAndFormatting();
+	TestPropsLockoutGuard();
+	TestPropsCandidateFilter();
+	TestPropsLayoutAndHitTest();
+	TestAclScopeAndOrdering();
+	TestAclJobSerialization();
+	TestAclRealFileRoundTrip();
+	TestSizeScanAndHash();
 
 	std::printf("\n%d checks, %d failures\n", g_checks, g_failures);
 	if (g_failures == 0)

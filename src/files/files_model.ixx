@@ -1164,6 +1164,8 @@ export enum FilesMenuId : int
 	kFilesDeletePermanent,
 	// M3: reveal a search hit in its own folder (appended — existing values never move).
 	kFilesRevealInFolder,
+	// M5: Alt+Enter properties window (appended — existing values never move).
+	kFilesProperties,
 };
 
 export enum class FilesMenuTarget
@@ -1213,6 +1215,8 @@ export inline std::vector<FilesMenuItem> BuildFilesContextMenuItems(
 				items.push_back({kFilesCopyPath, L"Copy Path"});
 				sep();
 				items.push_back({kFilesMoveTrash, L"Move to Trash", false, false, false, true});
+				sep();
+				items.push_back({kFilesProperties, L"Properties"});
 				break;
 			}
 			if (target == FilesMenuTarget::FolderRow)
@@ -1236,6 +1240,8 @@ export inline std::vector<FilesMenuItem> BuildFilesContextMenuItems(
 					items.push_back({kFilesPinSidebar, L"Pin to Sidebar"});
 				sep();
 				items.push_back({kFilesMoveTrash, L"Move to Trash", false, false, false, true});
+				sep();
+				items.push_back({kFilesProperties, L"Properties"});
 			}
 			else
 			{
@@ -1251,6 +1257,8 @@ export inline std::vector<FilesMenuItem> BuildFilesContextMenuItems(
 				items.push_back({kFilesRename, L"Rename…"});
 				sep();
 				items.push_back({kFilesMoveTrash, L"Move to Trash", false, false, false, true});
+				sep();
+				items.push_back({kFilesProperties, L"Properties"});
 			}
 			break;
 		case FilesMenuTarget::EmptyArea:
@@ -1263,6 +1271,8 @@ export inline std::vector<FilesMenuItem> BuildFilesContextMenuItems(
 			items.push_back({kFilesRefresh, L"Refresh"});
 			sep();
 			items.push_back({kFilesToggleHidden, L"Show Hidden Files", false, showHidden, true});
+			sep();
+			items.push_back({kFilesProperties, L"Properties"});
 			break;
 		case FilesMenuTarget::SidebarBookmark:
 			items.push_back({kFilesOpen, L"Open"});
