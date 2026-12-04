@@ -218,6 +218,7 @@ public:
 	void Hide();
 
 	std::function<void(int)> onSelect;
+	// Called when the window actually hides, after the closing animation.
 	std::function<void()> onClose;
 
 private:
@@ -236,10 +237,12 @@ private:
 	HWND       hwnd_{nullptr};
 	D2DContext d2d_;
 	Animator   anim_;
+	FrameClock clock_;
 	UiInput    input_;
 
 	bool forceD2D10_{false};
 	bool visible_{false};
+	bool closing_{false};
 	bool trackingMouse_{false};
 	float widthDip_{kPopupMinWidthDip};
 	float heightDip_{0.f};
@@ -378,7 +381,14 @@ void PopupMenuWindow::Destroy()
 {
 	if (hwnd_)
 	{
-		Hide();
+		const bool wasVisible = visible_;
+		visible_ = false;
+		closing_ = false;
+		input_ = {};
+		KillTimer(hwnd_, 1);
+		if (GetCapture() == hwnd_) ReleaseCapture();
+		ShowWindow(hwnd_, SW_HIDE);
+		if (wasVisible && onClose) onClose();
 		DestroyWindow(hwnd_);
 		hwnd_ = nullptr;
 	}
@@ -418,7 +428,12 @@ int PopupMenuWindow::MeasureWidthDip()
 void PopupMenuWindow::Show(std::vector<PopupMenuItem> items, int anchorXpx, int anchorYpx)
 {
 	if (!hwnd_ || items.empty()) return;
-	Hide();
+	const bool fresh = !visible_;
+	closing_ = false;
+	BOOL animationsEnabled = TRUE;
+	SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animationsEnabled, 0);
+	anim_.SetAnimationsEnabled(animationsEnabled != FALSE);
+	if (fresh) anim_.RestartTween(AnimId::Make("popup.open", 0), 0.f);
 	items_ = std::move(items);
 	input_ = {};
 	keyboardIndex_ = -1;
@@ -429,12 +444,18 @@ void PopupMenuWindow::Show(std::vector<PopupMenuItem> items, int anchorXpx, int 
 	const RECT bounds = ComputePopupMenuWindowRect(anchorXpx / scale, anchorYpx / scale, width,
 		PopupMenuHeightDip(items_), GetSystemMetrics(SM_CXSCREEN) / scale, GetSystemMetrics(SM_CYSCREEN) / scale);
 	Present(bounds);
+	if (visible_) SetTimer(hwnd_, 1, 16, nullptr);
 }
 
 void PopupMenuWindow::ShowAtCursor(std::vector<PopupMenuItem> items, int cursorXpx, int cursorYpx)
 {
 	if (!hwnd_ || items.empty()) return;
-	Hide();
+	const bool fresh = !visible_;
+	closing_ = false;
+	BOOL animationsEnabled = TRUE;
+	SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animationsEnabled, 0);
+	anim_.SetAnimationsEnabled(animationsEnabled != FALSE);
+	if (fresh) anim_.RestartTween(AnimId::Make("popup.open", 0), 0.f);
 	items_ = std::move(items);
 	input_ = {};
 	keyboardIndex_ = -1;
@@ -445,16 +466,17 @@ void PopupMenuWindow::ShowAtCursor(std::vector<PopupMenuItem> items, int cursorX
 	const RECT bounds = ComputeContextMenuWindowRect(cursorXpx / scale, cursorYpx / scale, width,
 		PopupMenuHeightDip(items_), GetSystemMetrics(SM_CXSCREEN) / scale, GetSystemMetrics(SM_CYSCREEN) / scale);
 	Present(bounds);
+	if (visible_) SetTimer(hwnd_, 1, 16, nullptr);
 }
 
 void PopupMenuWindow::Hide()
 {
-	if (!hwnd_ || !visible_) return;
-	visible_ = false;
+	if (!hwnd_ || !visible_ || closing_) return;
+	closing_ = true;
 	input_ = {};
 	if (GetCapture() == hwnd_) ReleaseCapture();
-	ShowWindow(hwnd_, SW_HIDE);
-	if (onClose) onClose();
+	SetTimer(hwnd_, 1, 16, nullptr);
+	InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 int PopupMenuWindow::ItemAt(float x, float y) const
@@ -505,13 +527,40 @@ void PopupMenuWindow::MoveSelection(int direction)
 
 void PopupMenuWindow::RenderFrame()
 {
-	if (!visible_ || !d2d_.BeginFrame(hwnd_)) return;
+	if (!hwnd_ || !visible_) return;
+	anim_.BeginFrame(clock_.Tick());
+	if (!d2d_.BeginFrame(hwnd_))
+	{
+		anim_.EndFrame();
+		return;
+	}
 	d2d_.Clear(0, 0.f);
 	UiContext ui{d2d_, anim_, input_};
-	RenderPopupContents(ui, widthDip_, items_, keyboardIndex_, scrollDip_, heightDip_);
+	const float openT = anim_.TweenFloat(AnimId::Make("popup.open", 0), closing_ ? 0.f : 1.f, 0.12f, ease::OutCubic);
+	if (openT < 0.999f)
+	{
+		auto opacity = d2d_.PushOpacity(openT);
+		auto shift = d2d_.PushTranslate(0.f, (1.f - openT) * -4.f);
+		RenderPopupContents(ui, widthDip_, items_, keyboardIndex_, scrollDip_, heightDip_);
+	}
+	else
+		RenderPopupContents(ui, widthDip_, items_, keyboardIndex_, scrollDip_, heightDip_);
 	const UINT64 epoch = d2d_.epoch;
 	d2d_.EndFrame();
+	anim_.EndFrame();
 	if (epoch != d2d_.epoch) InvalidateRect(hwnd_, nullptr, FALSE);
+	if (closing_ && openT == 0.f)
+	{
+		closing_ = false;
+		visible_ = false;
+		KillTimer(hwnd_, 1);
+		ShowWindow(hwnd_, SW_HIDE);
+		if (onClose) onClose();
+	}
+	else if (anim_.HasActiveAnimations())
+		SetTimer(hwnd_, 1, 16, nullptr);
+	else
+		KillTimer(hwnd_, 1);
 }
 
 void PopupMenuWindow::UpdateMouseInput(LPARAM lParam)
@@ -537,6 +586,13 @@ LRESULT CALLBACK PopupMenuWindow::StaticWndProc(HWND hwnd, UINT msg, WPARAM wPar
 
 LRESULT PopupMenuWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+	if (closing_ && msg == WM_NCHITTEST) return HTTRANSPARENT;
+	if (closing_ && (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_CHAR ||
+		msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL || msg == WM_MOUSEMOVE ||
+		msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP || msg == WM_LBUTTONDBLCLK ||
+		msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP || msg == WM_RBUTTONDBLCLK ||
+		msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP || msg == WM_MBUTTONDBLCLK))
+		return 0;
 	switch (msg)
 	{
 			case WM_CREATE:
@@ -643,6 +699,10 @@ LRESULT PopupMenuWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 				input_.mouseDown = false;
 				InvalidateRect(hwnd, nullptr, FALSE);
 			}
+			return 0;
+
+		case WM_TIMER:
+			if (wParam == 1) InvalidateRect(hwnd, nullptr, FALSE);
 			return 0;
 
 		case WM_PAINT:

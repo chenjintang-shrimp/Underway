@@ -25,6 +25,22 @@ import files.props_model;
 // locked SVG specs; zero interpuncts, zero web aesthetic, zero helper prose.
 // ---------------------------------------------------------------------------
 
+export inline unsigned TriPillFillColor(float pos)
+{
+	pos = (std::clamp)(pos, 0.f, 2.f);
+	const unsigned stops[] = {0xA83C44, 0x464650, 0x26A269};
+	const int lo = (std::min)(static_cast<int>(pos), 1);
+	const float t = pos - static_cast<float>(lo);
+	unsigned result = 0;
+	for (int shift : {16, 8, 0})
+	{
+		const float a = static_cast<float>((stops[lo] >> shift) & 255);
+		const float b = static_cast<float>((stops[lo + 1] >> shift) & 255);
+		result |= static_cast<unsigned>(std::round(a + (b - a) * t)) << shift;
+	}
+	return result;
+}
+
 namespace pui
 {
 	// Locked M5 palette (supersedes generic tokens wherever they differ).
@@ -145,14 +161,22 @@ namespace pui
 
 	// Adwaita switch: 32×18 track, 14px knob. ON = accent fill + white knob
 	// right; OFF = #48484C + soft knob left. Spec-exact geometry.
-	inline void RenderSwitch(D2DContext& d2d, Rect track, bool on, bool enabled,
-		bool hovered)
+	inline void RenderSwitch(UiContext& ui, Rect track, bool on, bool enabled,
+		bool hovered, std::string_view key)
 	{
+		auto& d2d = ui.d2d;
 		const unsigned trackRgb = on ? kAccentBlue : 0x48484C;
-		float alpha = enabled ? 1.f : 0.45f;
-		d2d.FillRoundRect(track, 9.f, trackRgb, alpha * (hovered && enabled ? 1.f : 0.92f));
+		const float alpha = enabled ? 1.f : 0.45f;
+		const float trackAlpha = alpha * (hovered && enabled ? 1.f : 0.92f);
+		const Color target = Color::FromHex(trackRgb);
+		const Color color = ui.anim.TweenColor(AnimId::Make(key, 0), target, 0.12f, ease::OutCubic);
 		const float knobR = 7.f;
-		const float cx = on ? track.Right() - 2.f - knobR : track.x + 2.f + knobR;
+		const float pos = ui.anim.TweenFloat(AnimId::Make(key, 1), on ? 1.f : 0.f, 0.12f, ease::OutCubic);
+		const float left = track.x + 2.f + knobR;
+		const float right = track.Right() - 2.f - knobR;
+		const float cx = pos == 0.f ? left : pos == 1.f ? right : left + (right - left) * pos;
+		if (color == target) d2d.FillRoundRect(track, 9.f, trackRgb, trackAlpha);
+		else d2d.FillRoundRect(track, 9.f, Paint{color.WithAlpha(trackAlpha)});
 		d2d.FillCircle(cx, track.CenterY(), knobR, on ? 0xFFFFFF : 0xE4E4E8, alpha);
 	}
 
@@ -205,51 +229,35 @@ namespace pui
 	}
 
 	// Tri-state [✕|○|✓] pill — spec cell internals.
-	inline void RenderTriPill(D2DContext& d2d, Rect pill, TriPerm state)
+	inline void RenderTriPill(D2DContext& d2d, Rect pill, float pos)
 	{
+		pos = (std::clamp)(pos, 0.f, 2.f);
 		d2d.FillRoundRect(pill, 5.f, kPillBg, 1.f);
 		d2d.DrawRoundRect(pill, 5.f, 0xFFFFFF, 0.07f, 1.f);
-		// Segment separators at +20/+40, inset 3px vertically.
 		d2d.FillRect({pill.x + 20.f, pill.y + 3.f, 1.f, pill.h - 6.f}, 0xFFFFFF, 0.06f);
 		d2d.FillRect({pill.x + 40.f, pill.y + 3.f, 1.f, pill.h - 6.f}, 0xFFFFFF, 0.06f);
-
-		// Active segment highlight (1px outer inset).
-		if (state != TriPerm::Unset)
+		const float centerWeight = 1.f - std::abs(pos - 1.f);
+		d2d.FillRoundRect({pill.x + pos * 20.f + 1.f, pill.y + 1.f,
+			19.f - centerWeight, pill.h - 2.f}, 4.f - 0.5f * centerWeight,
+			TriPillFillColor(pos), 1.f);
+		auto glyphColor = [](unsigned active, float t)
 		{
-			const int idx = state == TriPerm::Deny ? 0 : 2;
-			const unsigned rgb = state == TriPerm::Deny ? kDeny : kAllow;
-			d2d.FillRoundRect({pill.x + idx * 20.f + 1.f, pill.y + 1.f, 19.f, pill.h - 2.f},
-				4.f, rgb, 1.f);
-		}
-		else
-		{
-			d2d.FillRoundRect({pill.x + 20.f + 1.f, pill.y + 1.f, 18.f, pill.h - 2.f},
-				3.5f, kNeutral, 1.f);
-		}
-
-		// Glyphs, centred in their 20px segments.
+			unsigned result = 0;
+			for (int shift : {16, 8, 0})
+			{
+				const float a = static_cast<float>((kGlyphDim >> shift) & 255);
+				const float b = static_cast<float>((active >> shift) & 255);
+				result |= static_cast<unsigned>(std::round(a + (b - a) * t)) << shift;
+			}
+			return result;
+		};
+		const float a = 1.f - (std::min)(std::abs(pos), 1.f);
+		const float b = 1.f - (std::min)(std::abs(pos - 1.f), 1.f);
+		const float c = 1.f - (std::min)(std::abs(pos - 2.f), 1.f);
 		const float cy = pill.CenterY();
-		// Deny ✕ — white when active, dim otherwise.
-		{
-			const float cx = pill.x + 10.f;
-			const bool active = state == TriPerm::Deny;
-			DrawCross(d2d, cx, cy, 3.f, active ? 0xFFFFFF : kGlyphDim, 1.f,
-				active ? 1.45f : 1.3f);
-		}
-		// Neutral ○.
-		{
-			const float cx = pill.x + 30.f;
-			const bool active = state == TriPerm::Unset;
-			d2d.DrawCircle(cx, cy, 3.2f, active ? 0xEAEAEF : kGlyphDim, 1.f,
-				active ? 1.35f : 1.25f);
-		}
-		// Allow ✓.
-		{
-			const float cx = pill.x + 50.f;
-			const bool active = state == TriPerm::Allow;
-			DrawCheck(d2d, cx, cy, 7.f, active ? 0xFFFFFF : kGlyphDim, 1.f,
-				active ? 1.5f : 1.35f);
-		}
+		DrawCross(d2d, pill.x + 10.f, cy, 3.f, glyphColor(0xFFFFFF, a), 1.f, a == 1.f ? 1.45f : a == 0.f ? 1.3f : 1.3f + 0.15f * a);
+		d2d.DrawCircle(pill.x + 30.f, cy, 3.2f, glyphColor(0xEAEAEF, b), 1.f, b == 1.f ? 1.35f : b == 0.f ? 1.25f : 1.25f + 0.1f * b);
+		DrawCheck(d2d, pill.x + 50.f, cy, 7.f, glyphColor(0xFFFFFF, c), 1.f, c == 1.f ? 1.5f : c == 0.f ? 1.35f : 1.35f + 0.15f * c);
 	}
 
 }
@@ -261,6 +269,10 @@ export struct PropsRenderState
 	float generalScroll{0.f};
 	float accessScroll{0.f};
 	float addScroll{0.f};
+	float generalScrollTarget{0.f}, accessScrollTarget{0.f}, addScrollTarget{0.f};
+	float generalScrollVel{0.f}, accessScrollVel{0.f}, addScrollVel{0.f};
+	float (*expandT)(void*, size_t){nullptr};
+	void* expandCtx{nullptr};
 	float searchCaretTime{0.f};
 	bool  searchFocused{false};
 	std::wstring_view searchPreedit;
@@ -272,11 +284,15 @@ export struct PropsRenderState
 
 namespace pui
 {
-	inline void RenderHeaderChrome(UiContext& ui, const PropertiesModel& model, PropsPage page)
+	inline void RenderHeaderBand(D2DContext& d2d)
 	{
-		auto& d2d = ui.d2d;
 		d2d.FillRect({0.f, 0.f, kPropsWinW, kPropsHeaderH}, kHeaderBg, 1.f);
 		d2d.FillRect({0.f, kPropsHeaderH - 0.5f, kPropsWinW, 1.f}, 0xFFFFFF, 0.07f);
+	}
+
+	inline void RenderHeaderChrome(UiContext& ui, const PropertiesModel& model, PropsPage page, float switcherT)
+	{
+		auto& d2d = ui.d2d;
 
 		if (page == PropsPage::AddPrincipal)
 		{
@@ -306,8 +322,8 @@ namespace pui
 			// General / Access segmented switcher.
 			const Rect sw{kPropsWinW * 0.5f - 80.f, 9.f, 160.f, 28.f};
 			d2d.FillRoundRect(sw, 7.f, kSwitcherBg, 1.f);
-			const bool generalActive = page == PropsPage::General;
-			const Rect active{sw.x + (generalActive ? 2.f : 82.f), 11.f, 78.f, 24.f};
+			const bool generalActive = switcherT < 0.5f;
+			const Rect active{sw.x + 2.f + switcherT * 80.f, 11.f, 78.f, 24.f};
 			d2d.FillRoundRect(active, 5.5f, 0xFFFFFF, 0.11f);
 			d2d.DrawLabel({sw.x + 2.f, 9.f, 78.f, 28.f}, L"General", 12.f,
 				generalActive ? kValueStrong : kLabelMuted, 1.f, TextAlign::Center,
@@ -511,12 +527,12 @@ namespace pui
 				kLabelMuted, 1.f, TextAlign::Left, FontWeight::Regular);
 			d2d.DrawLabel({L.readOnlySwitch.x - 100.f, box.y, 96.f, 38.f}, L"Read-only", 11.5f,
 				kValueSoft, 1.f, TextAlign::Right, FontWeight::Regular);
-			RenderSwitch(d2d, L.readOnlySwitch, model.readOnly && !model.mixedReadOnly, !model.aclBusy,
-				ui.input.IsHovered(L.readOnlySwitch));
+			RenderSwitch(ui, L.readOnlySwitch, model.readOnly && !model.mixedReadOnly, !model.aclBusy,
+				ui.input.IsHovered(L.readOnlySwitch), "props.sw.attr.ro");
 			d2d.DrawLabel({L.hiddenSwitch.x - 80.f, box.y, 76.f, 38.f}, L"Hidden", 11.5f,
 				kValueSoft, 1.f, TextAlign::Right, FontWeight::Regular);
-			RenderSwitch(d2d, L.hiddenSwitch, model.hidden && !model.mixedHidden, !model.aclBusy,
-				ui.input.IsHovered(L.hiddenSwitch));
+			RenderSwitch(ui, L.hiddenSwitch, model.hidden && !model.mixedHidden, !model.aclBusy,
+				ui.input.IsHovered(L.hiddenSwitch), "props.sw.attr.hidden");
 			if (single)
 			{
 				RenderDivider(d2d, box.x, box.Right(), L.rowAttributes.Bottom());
@@ -575,15 +591,15 @@ namespace pui
 			d2d.DrawLabel({box.x + 16.f, L.replaceOwnerRow.y, 300.f, 36.f},
 				L"Replace owner on subcontainers", 12.5f, kValueSoft, 1.f,
 				TextAlign::Left, FontWeight::Regular);
-			RenderSwitch(d2d, L.replaceOwnerSwitch, model.replaceOwnerOnSubcontainers, !busy,
-				ui.input.IsHovered(L.replaceOwnerSwitch));
+			RenderSwitch(ui, L.replaceOwnerSwitch, model.replaceOwnerOnSubcontainers, !busy,
+				ui.input.IsHovered(L.replaceOwnerSwitch), "props.sw.replace");
 			RenderDivider(d2d, box.x, box.Right(), L.replaceOwnerRow.Bottom());
 
 			d2d.DrawLabel({box.x + 16.f, L.inheritRow.y, 300.f, 36.f},
 				L"Inherit from parent", 12.5f, kValueSoft, 1.f,
 				TextAlign::Left, FontWeight::Regular);
-			RenderSwitch(d2d, L.inheritSwitch, model.inheritFromParent, !busy,
-				ui.input.IsHovered(L.inheritSwitch));
+			RenderSwitch(ui, L.inheritSwitch, model.inheritFromParent, !busy,
+				ui.input.IsHovered(L.inheritSwitch), "props.sw.inherit");
 		}
 
 		// --- boxed list 2: principals (inner scroll) ---
@@ -593,6 +609,8 @@ namespace pui
 			for (const auto& rl : L.principalRows)
 			{
 				const PrincipalAccessRow& row = model.principals[static_cast<size_t>(rl.index)];
+				const float expand = ui.anim.TweenFloat(AnimId::MakeKey("props.expand", AnimId::HashWide(row.sidString)),
+					row.expanded ? 1.f : 0.f, 0.20f, ease::GnomeStandard);
 				// Collapsed/expander header row.
 				if (row.expanded)
 					d2d.FillRect({rl.header.x, rl.header.y, rl.header.w,
@@ -611,14 +629,24 @@ namespace pui
 					row.expanded ? 11.5f : 12.f,
 					row.expanded ? kAccentText : kLabelMuted, 1.f,
 					TextAlign::Right, row.expanded ? FontWeight::Medium : FontWeight::Regular);
-				DrawChevron(d2d, rl.chevron.CenterX(), rl.chevron.CenterY(), row.expanded,
-					row.expanded ? kAccentText : kGlyphFaint, 1.f);
+				if (expand == 0.f || expand == 1.f)
+					DrawChevron(d2d, rl.chevron.CenterX(), rl.chevron.CenterY(), expand == 1.f,
+						row.expanded ? kAccentText : kGlyphFaint, 1.f);
+				else
+				{
+					const float cx = rl.chevron.CenterX(), cy = rl.chevron.CenterY();
+					const float dy = -3.f + 6.f * expand;
+					const unsigned color = row.expanded ? kAccentText : kGlyphFaint;
+					d2d.DrawLine(cx - 4.f, cy + dy, cx, cy - dy, color, 1.f, 1.4f);
+					d2d.DrawLine(cx, cy - dy, cx + 4.f, cy + dy, color, 1.f, 1.4f);
+				}
 
 				// Divider under a collapsed row.
 				if (!row.expanded)
 					RenderDivider(d2d, rl.header.x, rl.header.Right(), rl.header.Bottom());
-				else
+				if (expand > 0.001f)
 				{
+					auto renderExpanded = [&]() {
 					// Expanded content: 2×3 tri-state grid + applies-to strip.
 					for (size_t r = 0; r < kAclRightCount; ++r)
 					{
@@ -631,7 +659,9 @@ namespace pui
 							activeState ? kActiveLabel : 0xB8B8BE, 1.f,
 							TextAlign::Left,
 							activeState ? FontWeight::Medium : FontWeight::Regular);
-						RenderTriPill(d2d, cell.pill, row.rights[r]);
+						const float target = row.rights[r] == TriPerm::Deny ? 0.f : row.rights[r] == TriPerm::Unset ? 1.f : 2.f;
+						const float pos = ui.anim.TweenFloat(AnimId::MakeKey("props.tri", AnimId::HashWide(row.sidString) + static_cast<uint64_t>(r)), target, 0.12f, ease::OutCubic);
+						RenderTriPill(d2d, cell.pill, pos);
 					}
 					if (model.isDirectory)
 					{
@@ -647,6 +677,14 @@ namespace pui
 							rl.appliesCombo.CenterY(), false, kGlyphFaint, 1.f, 1.3f);
 						RenderDivider(d2d, rl.header.x, rl.header.Right(), rl.expandedBox.Bottom());
 					}
+					};
+					if (expand < 0.999f)
+					{
+						auto clip = d2d.PushRoundedClip(rl.expandedBox, 6.f);
+						auto opacity = d2d.PushOpacity(expand);
+						renderExpanded();
+					}
+					else renderExpanded();
 				}
 			}
 
@@ -824,18 +862,42 @@ export inline void RenderPropsFrame(UiContext& ui, const PropertiesModel& model,
 {
 	auto& d2d = ui.d2d;
 	d2d.Clear(pui::kSurface, 1.f);
-
-	const float scroll = page == PropsPage::General ? rs.generalScroll
-		: page == PropsPage::Access ? rs.accessScroll : rs.addScroll;
-	const PropsLayout L = ComputePropsLayout(model, page, scroll);
-
-	// Header paints LAST among static chrome but pages scroll beneath it;
-	// content first, then a header overlay slice to keep the viewport seam clean.
-	switch (page)
+	const float pg = ui.anim.TweenFloat(AnimId::Make("props.page", 0), static_cast<float>(static_cast<int>(page)), 0.20f, ease::GnomeStandard);
+	const float switcher = ui.anim.TweenFloat(AnimId::Make("props.switcher", 0), page == PropsPage::General ? 0.f : 1.f, 0.16f, ease::OutCubic);
+	const float enter = ui.anim.TweenFloat(AnimId::Make("props.enter", 0), 1.f, 0.14f, ease::OutCubic);
+	const int lo = static_cast<int>(std::floor(pg));
+	const float frac = pg - static_cast<float>(lo);
+	const bool moving = frac >= 0.001f && frac <= 0.999f;
+	auto renderPage = [&](PropsPage p) {
+		const float scroll = p == PropsPage::General ? rs.generalScroll : p == PropsPage::Access ? rs.accessScroll : rs.addScroll;
+		const PropsLayout L = ComputePropsLayout(model, p, scroll, rs.expandT, rs.expandCtx);
+		switch (p)
+		{
+		case PropsPage::General: pui::RenderGeneralPage(ui, model, L, rs); break;
+		case PropsPage::Access: pui::RenderAccessPage(ui, model, L, rs); break;
+		case PropsPage::AddPrincipal: pui::RenderAddPrincipalPage(ui, model, L, rs); break;
+		}
+	};
+	auto render = [&]() {
+		if (moving)
+		{
+			{ auto tr = d2d.PushTranslate(-frac * kPropsWinW, 0.f); renderPage(static_cast<PropsPage>(lo)); }
+			{ auto tr = d2d.PushTranslate((1.f - frac) * kPropsWinW, 0.f); renderPage(static_cast<PropsPage>(lo + 1)); }
+		}
+		else renderPage(static_cast<PropsPage>(frac > 0.999f ? lo + 1 : lo));
+		pui::RenderHeaderBand(d2d);
+		if (moving)
+		{
+			{ auto opacity = d2d.PushOpacity(1.f - frac); pui::RenderHeaderChrome(ui, model, static_cast<PropsPage>(lo), switcher); }
+			{ auto opacity = d2d.PushOpacity(frac); pui::RenderHeaderChrome(ui, model, static_cast<PropsPage>(lo + 1), switcher); }
+		}
+		else pui::RenderHeaderChrome(ui, model, static_cast<PropsPage>(frac > 0.999f ? lo + 1 : lo), switcher);
+	};
+	if (enter < 0.999f)
 	{
-	case PropsPage::General:       pui::RenderGeneralPage(ui, model, L, rs); break;
-	case PropsPage::Access:        pui::RenderAccessPage(ui, model, L, rs); break;
-	case PropsPage::AddPrincipal:  pui::RenderAddPrincipalPage(ui, model, L, rs); break;
+		auto opacity = d2d.PushOpacity(enter);
+		auto tr = d2d.PushTranslate(0.f, (1.f - enter) * 6.f);
+		render();
 	}
-	pui::RenderHeaderChrome(ui, model, page);
+	else render();
 }

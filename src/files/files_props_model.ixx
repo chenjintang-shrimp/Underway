@@ -621,7 +621,7 @@ inline Rect PropsViewport(bool accessFooter)
 // `scrollDip` is the page's own scroll offset. Costs microseconds — the
 // renderer recomputes per frame, hit-testing recomputes per event.
 export inline PropsLayout ComputePropsLayout(const PropertiesModel& model,
-	PropsPage page, float scrollDip)
+	PropsPage page, float scrollDip, float (*expandT)(void*, size_t) = nullptr, void* expandCtx = nullptr)
 {
 	PropsLayout L{};
 	using namespace props_geom;
@@ -738,10 +738,11 @@ export inline PropsLayout ComputePropsLayout(const PropertiesModel& model,
 			rl.header  = {x, rowY, kListW, kAclRowH};
 			rl.chevron = {x + kListW - 26.f, rowY + (kAclRowH - 12.f) * 0.5f, 12.f, 12.f};
 			rowY += kAclRowH;
-			if (row.expanded)
+			const float t = expandT ? expandT(expandCtx, i) : (row.expanded ? 1.f : 0.f);
+			if (t > 0.001f)
 			{
 				const float eh = PropsExpandedRowHeight(model.isDirectory);
-				rl.expandedBox = {x, rowY, kListW, eh};
+				rl.expandedBox = {x, rowY, kListW, eh * t};
 				const float gy = rowY + kAclExpandedHeaderH;
 				const float gridRows = model.isDirectory ? 3.f : 2.f;
 				for (size_t r = 0; r < kAclRightCount; ++r)
@@ -765,8 +766,8 @@ export inline PropsLayout ComputePropsLayout(const PropertiesModel& model,
 				if (model.isDirectory)
 					rl.appliesCombo = {x + 200.f,
 						rowY + kAclExpandedHeaderH + gridRows * kAclGridPitch + 4.f, 192.f, 24.f};
-				rowY += eh;
 			}
+			if (t > 0.f) rowY += PropsExpandedRowHeight(model.isDirectory) * t;
 			L.principalRows.push_back(rl);
 		}
 		// "+ Add user or group…" closing row (scrolls with the list).
@@ -918,7 +919,7 @@ export inline PropsHit HitTestPropsUi(const PropsLayout& L, const PropertiesMode
 		for (const auto& rl : L.principalRows)
 		{
 			if (!L.principalsClip.Contains(x, y)) break;
-			if (inside(rl.appliesCombo, x, y))
+			if (inside(rl.expandedBox, x, y) && inside(rl.appliesCombo, x, y))
 			{
 				hit.kind  = PropsHitKind::AppliesCombo;
 				hit.index = rl.index;
@@ -926,7 +927,7 @@ export inline PropsHit HitTestPropsUi(const PropsLayout& L, const PropertiesMode
 			}
 			for (size_t r = 0; r < kAclRightCount; ++r)
 			{
-				if (!rl.cellVisible[r]) continue;
+				if (!rl.cellVisible[r] || !inside(rl.expandedBox, x, y)) continue;
 				for (int sg = 0; sg < 3; ++sg)
 					if (inside(rl.cells[r].seg[sg], x, y))
 					{

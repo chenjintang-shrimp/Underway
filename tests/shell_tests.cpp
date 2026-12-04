@@ -9,6 +9,9 @@
 #ifdef far
 #undef far
 #endif
+#include <algorithm>
+#include <bit>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -35,6 +38,7 @@ import files.model;
 import files.thumbs;
 import files.transfer_model;
 import files.props_model;
+import files.props_ui;
 import files.size_scan;
 import files.acl;
 
@@ -2884,6 +2888,122 @@ void TestPropsCandidateFilter()
 	}
 }
 
+void TestFilesMotionModel()
+{
+	// Retargeting preserves velocity, and the scroll spring comes to exact rest.
+	float scroll = 0.f, velocity = 0.f;
+	bool continuous = true;
+	for (int frame = 0; frame < 8; ++frame)
+	{
+		const float before = scroll, beforeVelocity = velocity;
+		SpringStep(scroll, velocity, 1000.f, kScrollSpring, 0.016f);
+		const float velocityBound = (std::max)(std::fabs(beforeVelocity), std::fabs(velocity));
+		continuous &= std::fabs(scroll - before) <= (velocityBound + 4160.f) * 0.016f + 0.5f;
+	}
+	int frames = 0;
+	while ((scroll != 300.f || velocity != 0.f) && frames < 38)
+	{
+		const float before = scroll, beforeVelocity = velocity;
+		SpringStep(scroll, velocity, 300.f, kScrollSpring, 0.016f);
+		const float velocityBound = (std::max)(std::fabs(beforeVelocity), std::fabs(velocity));
+		continuous &= std::fabs(scroll - before) <= (velocityBound + 4160.f) * 0.016f + 0.5f;
+		++frames;
+	}
+	CHECK(continuous);
+	CHECK(scroll == 300.f && velocity == 0.f && frames * 0.016f < 0.6f);
+
+	scroll = 0.f;
+	velocity = 0.f;
+	frames = 0;
+	while ((scroll != 108.f || velocity != 0.f) && frames < 38)
+	{
+		SpringStep(scroll, velocity, 108.f, kScrollSpring, 0.016f);
+		++frames;
+	}
+	CHECK(scroll == 108.f && velocity == 0.f && frames * 0.016f < 0.6f);
+
+	const auto resolve = +[](void* ctx, size_t row) -> float
+	{
+		return row == 1 ? *static_cast<float*>(ctx) : 0.f;
+	};
+	const auto sameRect = [](const Rect& a, const Rect& b)
+	{
+		return std::bit_cast<uint32_t>(a.x) == std::bit_cast<uint32_t>(b.x) &&
+			std::bit_cast<uint32_t>(a.y) == std::bit_cast<uint32_t>(b.y) &&
+			std::bit_cast<uint32_t>(a.w) == std::bit_cast<uint32_t>(b.w) &&
+			std::bit_cast<uint32_t>(a.h) == std::bit_cast<uint32_t>(b.h);
+	};
+	const auto sameRow = [&](const PropsPrincipalRowLayout& a, const PropsPrincipalRowLayout& b)
+	{
+		bool same = a.index == b.index && sameRect(a.header, b.header) &&
+			sameRect(a.chevron, b.chevron) && sameRect(a.expandedBox, b.expandedBox) &&
+			sameRect(a.appliesCombo, b.appliesCombo);
+		for (size_t r = 0; r < kAclRightCount; ++r)
+		{
+			same &= a.cellVisible[r] == b.cellVisible[r] &&
+				sameRect(a.cells[r].cell, b.cells[r].cell) && sameRect(a.cells[r].pill, b.cells[r].pill);
+			for (int segment = 0; segment < 3; ++segment)
+				same &= sameRect(a.cells[r].seg[segment], b.cells[r].seg[segment]);
+		}
+		return same;
+	};
+	for (bool directory : {false, true})
+	{
+		PropertiesModel model{};
+		model.isDirectory = directory;
+		model.isSingleFile = !directory;
+		model.principals.resize(3);
+		model.principals[1].expanded = true;
+		const PropsLayout expanded = ComputePropsLayout(model, PropsPage::Access, 0.f);
+		float fraction = 1.f;
+		const PropsLayout full = ComputePropsLayout(model, PropsPage::Access, 0.f, resolve, &fraction);
+		fraction = 0.5f;
+		const PropsLayout half = ComputePropsLayout(model, PropsPage::Access, 0.f, resolve, &fraction);
+		fraction = 0.f;
+		const PropsLayout zero = ComputePropsLayout(model, PropsPage::Access, 0.f, resolve, &fraction);
+		model.principals[1].expanded = false;
+		const PropsLayout collapsed = ComputePropsLayout(model, PropsPage::Access, 0.f);
+		CHECK(half.principalRows[1].expandedBox.h == PropsExpandedRowHeight(directory) * 0.5f);
+		CHECK(half.principalRows[2].header.y ==
+			(collapsed.principalRows[2].header.y + expanded.principalRows[2].header.y) * 0.5f);
+		bool zeroMatches = sameRect(zero.addRow, collapsed.addRow) && zero.accessContentH == collapsed.accessContentH;
+		bool fullMatches = sameRect(full.addRow, expanded.addRow) && full.accessContentH == expanded.accessContentH;
+		for (size_t i = 0; i < model.principals.size(); ++i)
+		{
+			zeroMatches &= sameRow(zero.principalRows[i], collapsed.principalRows[i]);
+			fullMatches &= sameRow(full.principalRows[i], expanded.principalRows[i]);
+		}
+		CHECK(zeroMatches);
+		CHECK(fullMatches);
+	}
+
+	constexpr unsigned deny = 0xA83C44, neutral = 0x464650, allow = 0x26A269;
+	const auto midpoint = [](unsigned a, unsigned b)
+	{
+		unsigned result = 0;
+		for (int shift : {0, 8, 16})
+			result |= (((a >> shift & 0xffu) + (b >> shift & 0xffu) + 1u) / 2u) << shift;
+		return result;
+	};
+	CHECK(TriPillFillColor(0.f) == deny);
+	CHECK(TriPillFillColor(1.f) == neutral);
+	CHECK(TriPillFillColor(2.f) == allow);
+	CHECK(TriPillFillColor(0.5f) == midpoint(deny, neutral));
+	CHECK(TriPillFillColor(-1.f) == deny);
+	CHECK(TriPillFillColor(3.f) == allow);
+
+	const auto sidA = AnimId::HashWide(L"S-1-1-0");
+	const auto sidB = AnimId::HashWide(L"S-1-5-32-544");
+	const AnimId ids[] = {AnimId::MakeKey("props.tri", sidA),
+		AnimId::MakeKey("props.tri", sidA + 1), AnimId::MakeKey("props.tri", sidB),
+		AnimId::MakeKey("props.tri", sidB + 1)};
+	bool unique = true;
+	for (size_t i = 0; i < 4; ++i)
+		for (size_t j = i + 1; j < 4; ++j)
+			unique &= ids[i].value != ids[j].value;
+	CHECK(unique);
+}
+
 void TestPropsLayoutAndHitTest()
 {
 	// Window contract from the locked spec: 448×512 client, 46px header.
@@ -3331,6 +3451,7 @@ int main()
 	TestPropsLockoutGuard();
 	TestPropsCandidateFilter();
 	TestPropsLayoutAndHitTest();
+	TestFilesMotionModel();
 	TestAclScopeAndOrdering();
 	TestAclJobSerialization();
 	TestAclRealFileRoundTrip();

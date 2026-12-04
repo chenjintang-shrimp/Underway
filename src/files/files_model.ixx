@@ -399,6 +399,8 @@ export struct TabState
 	SortSpec     sort{};
 	ViewMode     viewMode{ViewMode::List};
 	float        scrollDip{0.f};
+	float        scrollTarget{0.f};
+	float        scrollVel{0.f};
 	int          selectedIndex{-1};
 	// M2 multi-selection: parallel to `view` — entry i is selected when the
 	// mask bit is set. The mask migrates across view rebuilds by fullPath so

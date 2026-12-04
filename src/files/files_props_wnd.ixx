@@ -336,6 +336,14 @@ namespace propswnd_detail
 
 	// --- rendering ----------------------------------------------------------------
 
+	inline float ExpandTFor(void* ctx, size_t row)
+	{
+		auto& w = *static_cast<PropsWindowInstance*>(ctx);
+		const auto& principal = w.model.principals[row];
+		return w.anim.TweenFloat(AnimId::MakeKey("props.expand", AnimId::HashWide(principal.sidString)),
+			principal.expanded ? 1.f : 0.f, 0.20f, ease::GnomeStandard);
+	}
+
 	inline void RenderProps(PropsWindowInstance& w)
 	{
 		if (!w.d2d.BeginFrame(w.hwnd)) return;
@@ -346,6 +354,20 @@ namespace propswnd_detail
 
 		const float dt = w.clock.Tick();
 		w.anim.BeginFrame(dt);
+		auto stepScroll = [&](float& scroll, float& velocity, float target)
+		{
+			if (!w.anim.AnimationsEnabled()) { scroll = target; velocity = 0.f; }
+			else if (scroll != target || velocity != 0.f) SpringStep(scroll, velocity, target, kScrollSpring, dt);
+		};
+		stepScroll(w.rs.generalScroll, w.rs.generalScrollVel, w.rs.generalScrollTarget);
+		stepScroll(w.rs.accessScroll, w.rs.accessScrollVel, w.rs.accessScrollTarget);
+		stepScroll(w.rs.addScroll, w.rs.addScrollVel, w.rs.addScrollTarget);
+		const auto general = ComputePropsLayout(w.model, PropsPage::General, w.rs.generalScroll, ExpandTFor, &w);
+		const auto access = ComputePropsLayout(w.model, PropsPage::Access, w.rs.accessScroll, ExpandTFor, &w);
+		const auto add = ComputePropsLayout(w.model, PropsPage::AddPrincipal, w.rs.addScroll, ExpandTFor, &w);
+		w.rs.generalScrollTarget = ClampPropsScroll(w.rs.generalScrollTarget, general.generalContentH, general.viewport.h);
+		w.rs.accessScrollTarget = ClampPropsScroll(w.rs.accessScrollTarget, access.accessContentH, access.principalsClip.h);
+		w.rs.addScrollTarget = ClampPropsScroll(w.rs.addScrollTarget, add.addContentH, add.candidateClip.h);
 		w.caretTime += dt;
 		if (w.parentJustCopied)
 		{
@@ -373,7 +395,10 @@ namespace propswnd_detail
 	inline bool NeedsFramePump(const PropsWindowInstance& w)
 	{
 		return w.anim.HasActiveAnimations() || w.model.aclBusy ||
-			(w.page == PropsPage::AddPrincipal && w.rs.searchFocused);
+			(w.page == PropsPage::AddPrincipal && w.rs.searchFocused) ||
+			w.rs.generalScroll != w.rs.generalScrollTarget || w.rs.generalScrollVel != 0.f ||
+			w.rs.accessScroll != w.rs.accessScrollTarget || w.rs.accessScrollVel != 0.f ||
+			w.rs.addScroll != w.rs.addScrollTarget || w.rs.addScrollVel != 0.f;
 	}
 
 	// --- popup plumbing -----------------------------------------------------------
@@ -464,7 +489,7 @@ namespace propswnd_detail
 		w.ime.ClearPreedit();
 		for (auto& c : w.model.candidates) c.selected = false;
 		RefilterCandidates(w);
-		w.rs.addScroll = 0.f;
+		w.rs.addScroll = w.rs.addScrollTarget = w.rs.addScrollVel = 0.f;
 		w.rs.searchFocused = true;
 		if (w.model.candidates.empty())
 			w.principals.LoadLocal(w.generation);
@@ -592,7 +617,7 @@ namespace propswnd_detail
 				// Interactive chrome stays client; empty header pixels drag.
 				if (auto* w = lookup())
 				{
-					const PropsLayout L = ComputePropsLayout(w->model, w->page, 0.f);
+					const PropsLayout L = ComputePropsLayout(w->model, w->page, 0.f, ExpandTFor, w);
 					if (L.closeBtn.Contains(x, y) || L.segGeneral.Contains(x, y) ||
 						L.segAccess.Contains(x, y) || L.backBtn.Contains(x, y) ||
 						L.headerAction.Contains(x, y))
@@ -670,20 +695,20 @@ namespace propswnd_detail
 				const float delta = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)) / WHEEL_DELTA * 36.f;
 				if (w->page == PropsPage::General)
 				{
-					const PropsLayout L = ComputePropsLayout(w->model, w->page, w->rs.generalScroll);
-					w->rs.generalScroll = ClampPropsScroll(w->rs.generalScroll - delta,
+					const PropsLayout L = ComputePropsLayout(w->model, w->page, w->rs.generalScroll, ExpandTFor, w);
+					w->rs.generalScrollTarget = ClampPropsScroll(w->rs.generalScrollTarget - delta,
 						L.generalContentH, L.viewport.h);
 				}
 				else if (w->page == PropsPage::Access)
 				{
-					const PropsLayout L = ComputePropsLayout(w->model, w->page, w->rs.accessScroll);
-					w->rs.accessScroll = ClampPropsScroll(w->rs.accessScroll - delta,
+					const PropsLayout L = ComputePropsLayout(w->model, w->page, w->rs.accessScroll, ExpandTFor, w);
+					w->rs.accessScrollTarget = ClampPropsScroll(w->rs.accessScrollTarget - delta,
 						L.accessContentH, L.principalsClip.h);
 				}
 				else
 				{
-					const PropsLayout L = ComputePropsLayout(w->model, w->page, w->rs.addScroll);
-					w->rs.addScroll = ClampPropsScroll(w->rs.addScroll - delta,
+					const PropsLayout L = ComputePropsLayout(w->model, w->page, w->rs.addScroll, ExpandTFor, w);
+					w->rs.addScrollTarget = ClampPropsScroll(w->rs.addScrollTarget - delta,
 						L.addContentH, L.candidateClip.h);
 				}
 				(void)x; (void)y;
@@ -703,7 +728,7 @@ namespace propswnd_detail
 				w->input.pressX = x; w->input.pressY = y;
 				const float scroll = w->page == PropsPage::General ? w->rs.generalScroll
 					: w->page == PropsPage::Access ? w->rs.accessScroll : w->rs.addScroll;
-				const PropsLayout L = ComputePropsLayout(w->model, w->page, scroll);
+				const PropsLayout L = ComputePropsLayout(w->model, w->page, scroll, ExpandTFor, w);
 				const PropsHit hit = HitTestPropsUi(L, w->model, w->page, x, y);
 				w->pressKind = hit.kind;
 				w->pressIndex = hit.index;
@@ -731,7 +756,7 @@ namespace propswnd_detail
 				w->input.mouseX = x; w->input.mouseY = y;
 				const float scroll = w->page == PropsPage::General ? w->rs.generalScroll
 					: w->page == PropsPage::Access ? w->rs.accessScroll : w->rs.addScroll;
-				const PropsLayout L = ComputePropsLayout(w->model, w->page, scroll);
+				const PropsLayout L = ComputePropsLayout(w->model, w->page, scroll, ExpandTFor, w);
 				const PropsHit hit = HitTestPropsUi(L, w->model, w->page, x, y);
 				const bool match = hit.kind == w->pressKind && hit.index == w->pressIndex &&
 					hit.right == w->pressRight && hit.segment == w->pressSegment &&
@@ -855,8 +880,8 @@ namespace propswnd_detail
 						auto& row = m.principals[static_cast<size_t>(hit.index)];
 						row.expanded = !row.expanded;
 						// Clamp scroll after the geometry shift.
-						const PropsLayout fresh = ComputePropsLayout(m, w->page, w->rs.accessScroll);
-						w->rs.accessScroll = ClampPropsScroll(w->rs.accessScroll,
+						const PropsLayout fresh = ComputePropsLayout(m, w->page, w->rs.accessScroll, ExpandTFor, w);
+						w->rs.accessScrollTarget = ClampPropsScroll(w->rs.accessScrollTarget,
 							fresh.accessContentH, fresh.principalsClip.h);
 					}
 					break;
@@ -1026,7 +1051,7 @@ namespace propswnd_detail
 			if (auto* w = lookup())
 				if (w->page == PropsPage::AddPrincipal)
 				{
-					const PropsLayout L = ComputePropsLayout(w->model, w->page, w->rs.addScroll);
+					const PropsLayout L = ComputePropsLayout(w->model, w->page, w->rs.addScroll, ExpandTFor, w);
 					const float caretW = w->d2d.MeasureTextWidth(
 						std::wstring_view(w->model.addQuery).substr(0, w->searchCaret), 12.5f);
 					w->ime.UpdateAnchor(hwnd, L.searchEntry, 36.f + caretW, 20.f);
@@ -1047,7 +1072,7 @@ namespace propswnd_detail
 						w->searchCaret += ev.committed.size();
 						RefilterCandidates(*w);
 					}
-					const PropsLayout L = ComputePropsLayout(w->model, w->page, w->rs.addScroll);
+					const PropsLayout L = ComputePropsLayout(w->model, w->page, w->rs.addScroll, ExpandTFor, w);
 					const float caretW = w->d2d.MeasureTextWidth(
 						std::wstring_view(w->model.addQuery).substr(0, w->searchCaret), 12.5f);
 					w->ime.UpdateAnchor(hwnd, L.searchEntry, 36.f + caretW, 20.f);
@@ -1196,6 +1221,25 @@ namespace propswnd_detail
 	}
 }
 
+export bool AnyPropsWindowNeedsFrame()
+{
+	std::lock_guard lock(propswnd_detail::RegistryMutex());
+	for (const auto& [hwnd, inst] : propswnd_detail::Registry())
+		if (!IsIconic(hwnd) && propswnd_detail::NeedsFramePump(*inst)) return true;
+	return false;
+}
+
+export void PumpPropsWindows()
+{
+	std::lock_guard lock(propswnd_detail::RegistryMutex());
+	for (const auto& [hwnd, inst] : propswnd_detail::Registry())
+		if (!IsIconic(hwnd) && propswnd_detail::NeedsFramePump(*inst))
+		{
+			propswnd_detail::RenderProps(*inst);
+			ValidateRect(hwnd, nullptr);
+		}
+}
+
 // Open (or focus) a Properties window for `paths`. `ownerHwnd` receives
 // WM_APP_FILES_MUTATED notifications after attribute/ACL writes.
 export HWND OpenPropertiesWindow(HWND ownerHwnd, std::vector<std::wstring> paths)
@@ -1220,6 +1264,12 @@ export HWND OpenPropertiesWindow(HWND ownerHwnd, std::vector<std::wstring> paths
 	}
 
 	auto inst = std::make_unique<PropsWindowInstance>();
+	inst->anim.Seed(AnimId::Make("props.enter", 0), 0.f);
+	BOOL enabled = TRUE;
+	SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0);
+	inst->anim.SetAnimationsEnabled(enabled != FALSE);
+	inst->rs.expandT = ExpandTFor;
+	inst->rs.expandCtx = inst.get();
 	inst->ownerHwnd = ownerHwnd;
 	inst->model.targetPaths = paths;
 	inst->model.isMulti = paths.size() >= 2;
@@ -1261,7 +1311,7 @@ export HWND OpenPropertiesWindow(HWND ownerHwnd, std::vector<std::wstring> paths
 		WS_EX_TOOLWINDOW,
 		kPropsWndClassName,
 		L"Properties",
-		WS_POPUP | WS_VISIBLE,
+		WS_POPUP,
 		ax, ay, pxW, pxH,
 		nullptr, nullptr, hInstance, nullptr);
 	if (!hwnd) return nullptr;
@@ -1306,6 +1356,7 @@ export HWND OpenPropertiesWindow(HWND ownerHwnd, std::vector<std::wstring> paths
 	if (!w->model.isMulti)
 		ReloadAcl(*w);
 
+	RenderProps(*w);
 	ShowWindow(hwnd, SW_SHOW);
 	UpdateWindow(hwnd);
 	return hwnd;

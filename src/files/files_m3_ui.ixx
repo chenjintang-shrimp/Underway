@@ -181,23 +181,39 @@ export inline void RenderSearchBar(UiContext& ui, Rect bar, std::wstring_view te
 // --- Quick Look preview overlay --------------------------------------------------
 
 // Centred dark card over a dimmed backdrop (docs/underway-files-spec.svg
-// FLOAT 3). `appearT` is the open tween position [0,1]: opacity plus a
-// 0.97→1.0 scale about the card centre. The stage renders per PreviewKind —
+// FLOAT 3). The stage renders per PreviewKind —
 // bitmaps contain-fitted, text with a gutter of line numbers, folders and
 // binaries as summary cards, errors as plain captions. Real information
 // only in the subtitle; never a single marketing word.
-export inline void RenderQuickLookOverlay(UiContext& ui, const QuickLookLayout& ql,
+// Mirrors ComputeQuickLookLayout's card-relative geometry during a morph.
+inline QuickLookLayout QuickLookLayoutForCard(Rect card)
+{
+	QuickLookLayout ql{};
+	ql.card = card;
+	ql.header = {card.x + 20.f, card.y + 14.f, (std::max)(0.f, card.w - 120.f), 40.f};
+	ql.closeBtn = {card.Right() - 24.f - 12.f, card.y + 28.f - 12.f, 24.f, 24.f};
+	ql.openBtn = {card.Right() - 54.f - 12.f, card.y + 28.f - 12.f, 24.f, 24.f};
+	ql.stage = {card.x + 20.f, card.y + 62.f, (std::max)(0.f, card.w - 40.f), (std::max)(0.f, card.h - 90.f)};
+	const float midY = ql.stage.CenterY();
+	ql.prevBtn = {ql.stage.x + 20.f - 13.f, midY - 13.f, 26.f, 26.f};
+	ql.nextBtn = {ql.stage.Right() - 20.f - 13.f, midY - 13.f, 26.f, 26.f};
+	return ql;
+}
+
+export inline void RenderQuickLookOverlay(UiContext& ui, const QuickLookLayout& finalLayout,
 	float windowW, float windowH,
-	const PreviewData& data, ID2D1Bitmap* bitmap, float textScrollY, float spinPhase, float appearT)
+	const PreviewData& data, ID2D1Bitmap* bitmap, float textScrollY, float spinPhase, float appearT,
+	Rect morphRect, bool useMorph)
 {
 	auto& d2d = ui.d2d;
 	const float t = (std::clamp)(appearT, 0.f, 1.f);
+	const QuickLookLayout ql = useMorph ? QuickLookLayoutForCard(morphRect) : finalLayout;
 
 	// Dim the whole window behind the card.
 	d2d.FillRect(Rect::FromSize(windowW, windowH), 0x000000, 0.45f * t);
 
 	auto fade  = d2d.PushOpacity(t);
-	const float scale = 0.97f + 0.03f * t;
+	const float scale = useMorph ? 1.f : 0.97f + 0.03f * t;
 	auto zoom = d2d.PushScale(scale, scale, ql.card.CenterX(), ql.card.CenterY());
 
 	// Shadow then card surface.

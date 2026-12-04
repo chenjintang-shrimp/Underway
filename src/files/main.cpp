@@ -109,7 +109,9 @@ struct FilesAppState
 		Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
 		uint64_t bitmapEpoch{0};         // the d2d epoch the bitmap was born in
 		float    textScrollY{0.f};
-		float    appearT{0.f};           // open tween position [0,1]
+		Rect     anchorRect{};
+		bool     anchorValid{false};
+		bool     visible{false};
 	} quickLook;
 
 	// M3: split-divider drag & the Space-key double-message trap.
@@ -240,6 +242,8 @@ static FilesShellLayout CurrentLayout(HWND hwnd);
 static void TabScrollMetrics(const PaneLayout& P, const TabState& tab,
 	float& outViewportH, float& outContentH);
 static float EnsureFocusVisibleScroll(const PaneLayout& P, TabState& tab, int index);
+static void SnapScroll(TabState& tab, float value) { tab.scrollDip = tab.scrollTarget = value; tab.scrollVel = 0.f; }
+static void RetargetScroll(TabState& tab, float value) { tab.scrollTarget = value; }
 
 // --- view projection ------------------------------------------------------------
 
@@ -409,7 +413,7 @@ static void EnterRename(HWND hwnd, int rowIndex)
 	// or list, the shared visibility helper knows the pane's geometry.
 	const FilesShellLayout L = CurrentLayout(hwnd);
 	const int rp = s.workspace.splitEnabled ? s.workspace.activePane : 0;
-	tab->scrollDip = EnsureFocusVisibleScroll(L.panes[rp], *tab, rowIndex);
+	RetargetScroll(*tab, EnsureFocusVisibleScroll(L.panes[rp], *tab, rowIndex));
 	InvalidateRect(hwnd, nullptr, FALSE);
 }
 
@@ -782,7 +786,7 @@ static FrameGeometry ComputeFrameGeometry(FilesAppState& s, float w, float h)
 		}
 	}
 
-	if (s.quickLook.active)
+	if (s.quickLook.active || s.quickLook.visible)
 		g.quickLookGeom = ComputeQuickLookLayout(w, h);
 	return g;
 }
@@ -816,6 +820,20 @@ static Rect RowRectAtPane(const PaneLayout& P, size_t rowIndex, float scrollDip)
 
 // Grid metrics of one pane for its current item count — the single source
 // the painter, hit-test, scrollbar and marquee all share.
+static bool QuickLookAnchor(const FrameGeometry& g, FilesAppState& s, Rect& rect)
+{
+	const int pane = s.workspace.splitEnabled ? s.workspace.activePane : 0;
+	const TabState* tab = s.workspace.panes[pane].Active();
+	const int index = s.quickLook.rowIndex;
+	if (!tab || index < 0 || index >= static_cast<int>(tab->view.size()) || pane >= g.shell.paneCount) return false;
+	const PaneLayout& p = g.shell.panes[pane];
+	rect = tab->viewMode == ViewMode::Grid
+		? GridItemRect(ComputeGridMetrics(p.listViewport, tab->view.size()), static_cast<size_t>(index), tab->scrollDip)
+		: RowRectAtPane(p, static_cast<size_t>(index), tab->scrollDip);
+	return rect.Right() > p.listViewport.x && rect.x < p.listViewport.Right() &&
+		rect.Bottom() > p.listViewport.y && rect.y < p.listViewport.Bottom();
+}
+
 static GridMetrics ComputeGridMetricsPane(const PaneLayout& P, size_t itemCount)
 {
 	return ComputeGridMetrics(P.listViewport, itemCount);
@@ -846,12 +864,12 @@ static float EnsureFocusVisibleScroll(const PaneLayout& P, TabState& tab, int in
 	if (tab.viewMode == ViewMode::Grid)
 	{
 		const GridMetrics m = ComputeGridMetricsPane(P, tab.view.size());
-		float scroll = EnsureGridRowVisibleScroll(tab.scrollDip, static_cast<size_t>(index),
+		float scroll = EnsureGridRowVisibleScroll(tab.scrollTarget, static_cast<size_t>(index),
 			(std::max)(0.f, P.listViewport.h), m);
 		return ClampScrollExtent(scroll, (std::max)(0.f, P.listViewport.h), m.totalHeight);
 	}
 	const float vpH = (std::max)(0.f, P.listViewport.h - 16.f);
-	float scroll = EnsureRowVisibleScroll(tab.scrollDip, static_cast<size_t>(index), vpH, kFilesRowH);
+	float scroll = EnsureRowVisibleScroll(tab.scrollTarget, static_cast<size_t>(index), vpH, kFilesRowH);
 	return ClampScrollOffset(scroll, vpH, kFilesRowH, tab.view.size());
 }
 
@@ -956,7 +974,7 @@ static void MarqueeAutoScrollStep(FilesAppState& s, int pane, float mouseY)
 	const float next = (std::clamp)(tab->scrollDip + delta, 0.f, maxScroll);
 	if (next != tab->scrollDip)
 	{
-		tab->scrollDip = next;
+		SnapScroll(*tab, next);
 		InvalidateRect(s.hwnd, nullptr, FALSE);
 	}
 }
@@ -1270,9 +1288,9 @@ static void SetActiveViewMode(HWND hwnd, ViewMode mode)
 		float viewportH = 0.f, contentH = 0.f;
 		TabScrollMetrics(L.panes[p], *tab, viewportH, contentH);
 		const float maxScroll = (std::max)(0.f, contentH - viewportH);
-		tab->scrollDip = (std::clamp)(tab->scrollDip, 0.f, maxScroll);
+		SnapScroll(*tab, (std::clamp)(tab->scrollDip, 0.f, maxScroll));
 		if (tab->selectedIndex >= 0)
-			tab->scrollDip = EnsureFocusVisibleScroll(L.panes[p], *tab, tab->selectedIndex);
+			RetargetScroll(*tab, EnsureFocusVisibleScroll(L.panes[p], *tab, tab->selectedIndex));
 	}
 	InvalidateRect(hwnd, nullptr, FALSE);
 }
@@ -1289,7 +1307,7 @@ static int KeyboardFocusStep(HWND hwnd, TabState& tab, WPARAM key)
 	if (p >= g.shell.paneCount) return -1;
 	const int next = MoveFocusModeAware(g.shell.panes[p], tab, key);
 	if (next >= 0)
-		tab.scrollDip = EnsureFocusVisibleScroll(g.shell.panes[p], tab, next);
+		RetargetScroll(tab, EnsureFocusVisibleScroll(g.shell.panes[p], tab, next));
 	return next;
 }
 
@@ -1664,7 +1682,7 @@ static void PaintCompletionDropdown(UiContext& ui, const FrameGeometry& g, Files
 // parameterized on the strip geometry + the pane's tab manager so the same
 // painter serves the top strip and both per-pane strips in split mode.
 static void PaintTabStripStrip(UiContext& ui, Rect bar, const FilesTabStripLayout& strip,
-	TabManager& mgr, bool paneActive)
+	TabManager& mgr, bool paneActive, int paneIndex)
 {
 	if (bar.h <= 0.f) return;
 	auto& d2d = ui.d2d;
@@ -1683,7 +1701,9 @@ static void PaintTabStripStrip(UiContext& ui, Rect bar, const FilesTabStripLayou
 		}
 		else
 		{
-			d2d.FillRoundRect(r, 7.f, 0xFFFFFF, hovered ? 0.06f : 0.03f);
+			const float hover = OverlayAlpha(ui, AnimId::Make("files.tab", paneIndex * 65536 + static_cast<int>(i)),
+				hovered, ui.input.IsPressed(r), 0.03f, 0.03f);
+			d2d.FillRoundRect(r, 7.f, 0xFFFFFF, 0.03f + hover);
 		}
 
 		const TabState& tab = mgr.tabs[i];
@@ -1728,8 +1748,9 @@ static void PaintSidebar(UiContext& ui, const FrameGeometry& g, FilesAppState& s
 	const TabState* tab = s.workspace.ActiveTab();
 
 	size_t bookmarkOrdinal = 0;
-	for (const auto& row : g.sidebarRows)
+	for (size_t slot = 0; slot < g.sidebarRows.size(); ++slot)
 	{
+		const auto& row = g.sidebarRows[slot];
 		if (row.kind == SidebarRowKind::Separator)
 		{
 			d2d.FillRect(Rect{row.rect.x, row.rect.CenterY() - 0.5f, row.rect.w, 1.f}, 0xFFFFFF, 0.07f);
@@ -1789,8 +1810,12 @@ static void PaintSidebar(UiContext& ui, const FrameGeometry& g, FilesAppState& s
 		const bool hovered = ui.input.IsHovered(row.rect);
 		if (active)
 			d2d.FillRoundRect(row.rect, 8.f, 0xFFFFFF, 0.10f);
-		else if (hovered)
-			d2d.FillRoundRect(row.rect, 8.f, 0xFFFFFF, 0.06f);
+		else
+		{
+			const float hover = OverlayAlpha(ui, AnimId::Make("files.side", static_cast<int>(slot)),
+				hovered, ui.input.IsPressed(row.rect), 0.06f, 0.06f);
+			if (hover > 0.f) d2d.FillRoundRect(row.rect, 8.f, 0xFFFFFF, hover);
+		}
 
 		const float iconCx = row.rect.x + 18.f;
 		const float iconCy = row.rect.CenterY() - (row.kind == SidebarRowKind::Drive ? 2.f : 0.f);
@@ -2250,7 +2275,7 @@ static void RenderFilesContents(UiContext& ui, FilesAppState& s, bool zoomed)
 	// Tab strips: the single top strip OR one per pane in split mode.
 	if (!s.workspace.splitEnabled)
 	{
-		PaintTabStripStrip(ui, g.shell.tabBar, g.tabs, s.workspace.panes[0], true);
+		PaintTabStripStrip(ui, g.shell.tabBar, g.tabs, s.workspace.panes[0], true, 0);
 	}
 	else
 	{
@@ -2258,7 +2283,7 @@ static void RenderFilesContents(UiContext& ui, FilesAppState& s, bool zoomed)
 		{
 			if (!g.shell.panes[p].showTabBar) continue;
 			PaintTabStripStrip(ui, g.shell.panes[p].tabBar, g.paneTabs[p],
-				s.workspace.panes[p], s.workspace.activePane == p);
+				s.workspace.panes[p], s.workspace.activePane == p, p);
 		}
 	}
 
@@ -2359,15 +2384,34 @@ static void RenderFilesContents(UiContext& ui, FilesAppState& s, bool zoomed)
 		ui.anim.TweenFloat(AnimId::Make("files.transferpop", 0), 0.f, 0.14f, ease::OutCubic);
 	}
 
-	// Quick Look: the 160ms ease-out tween drives appearT; the bitmap is
-	// (re)built lazily on this thread because D2D bitmaps are device-bound.
-	if (s.quickLook.active && g.quickLookGeom.card.w > 0.f)
+	if ((s.quickLook.active || s.quickLook.visible) && g.quickLookGeom.card.w > 0.f)
 	{
-		RefreshQuickLookBitmap(s);
-		RenderQuickLookOverlay(ui, g.quickLookGeom, w, h,
-			s.quickLook.data, s.quickLook.bitmap.Get(),
-			s.quickLook.textScrollY, std::fmod(s.spinTime * 1.2f, 1.f),
-			s.quickLook.appearT);
+		const float t = ui.anim.TweenFloat(AnimId::Make("ql.t", 0), s.quickLook.active ? 1.f : 0.f, 0.18f, ease::OutCubic);
+		if (t > 0.001f)
+		{
+			RefreshQuickLookBitmap(s);
+			Rect target = g.quickLookGeom.card;
+			bool morph = s.quickLook.anchorValid;
+			if (!s.quickLook.active)
+			{
+				morph = true;
+				s.quickLook.anchorValid = true;
+				if (!QuickLookAnchor(g, s, target))
+				{
+					const Rect card = g.quickLookGeom.card;
+					target = {card.x + card.w * 0.2f, card.y + card.h * 0.2f, card.w * 0.6f, card.h * 0.6f};
+				}
+			}
+			const Rect card = ui.anim.TweenRect(AnimId::Make("ql.rect", 0), target, 0.18f, ease::OutCubic);
+			RenderQuickLookOverlay(ui, g.quickLookGeom, w, h, s.quickLook.data, s.quickLook.bitmap.Get(),
+				s.quickLook.textScrollY, std::fmod(s.spinTime * 1.2f, 1.f), t, card, morph);
+		}
+		else if (!s.quickLook.active)
+		{
+			s.quickLook.visible = false;
+			s.quickLook.bitmap.Reset();
+			s.quickLook.dataReady = false;
+		}
 	}
 
 	if (s.confirmDialog.active)
@@ -2388,7 +2432,10 @@ static bool NeedsFramePump(const FilesAppState& s)
 	if (CurrentTransferAggregate(s).hasActive) return true;
 	if (s.renameState.active) return true;   // caret blink
 	if (s.transferPopoverOpen) return true;  // open tween + live rows
-	if (s.quickLook.active) return true;     // appear tween + loading spinner
+	if (s.quickLook.active || s.quickLook.visible) return true; // tween + loading spinner
+	for (int p = 0; p < (s.workspace.splitEnabled ? 2 : 1); ++p)
+		if (const TabState* tab = s.workspace.panes[p].Active();
+			tab && (tab->scrollDip != tab->scrollTarget || tab->scrollVel != 0.f)) return true;
 	if (const TabState* tab = const_cast<FilesAppState&>(s).workspace.ActiveTab())
 	{
 		if (tab && tab->searching) return true;      // search arc spinner
@@ -2403,6 +2450,13 @@ static void RenderFilesFrame(HWND hwnd, bool zoomed)
 	auto& state = *g_AppState;
 	const float dt = state.clock.Tick();
 	state.anim.BeginFrame(dt);
+	for (int p = 0; p < (state.workspace.splitEnabled ? 2 : 1); ++p)
+		if (TabState* tab = state.workspace.panes[p].Active();
+			tab && (tab->scrollDip != tab->scrollTarget || tab->scrollVel != 0.f))
+		{
+			if (state.anim.AnimationsEnabled()) SpringStep(tab->scrollDip, tab->scrollVel, tab->scrollTarget, kScrollSpring, dt);
+			else SnapScroll(*tab, tab->scrollTarget);
+		}
 	if (state.loadingSpin) state.spinTime += dt;
 	if (state.renameState.active) state.renameCaretTime += dt;
 	if (CurrentTransferAggregate(state).hasActive) state.spinTime += dt;
@@ -2412,13 +2466,6 @@ static void RenderFilesFrame(HWND hwnd, bool zoomed)
 		if (tab && tab->searching) state.spinTime += dt;
 		if (tab && !tab->filterText.empty()) state.filterCaretTime += dt;
 		if (tab && tab->searchActive) state.searchCaretTime += dt;
-	}
-	// Quick Look appear tween: 160ms ease-out, driven by wall-clock dt
-	// (single-owner rule — the render loop owns this float exclusively).
-	if (state.quickLook.active && state.quickLook.appearT < 1.f)
-	{
-		state.quickLook.appearT = (std::min)(1.f, state.quickLook.appearT + dt / 0.16f);
-		if (state.quickLook.appearT >= 1.f) state.quickLook.appearT = 1.f;
 	}
 	if (state.quickLook.active) state.spinTime += dt;
 
@@ -2453,7 +2500,7 @@ static void RequestLoad(HWND hwnd, TabState& tab)
 	tab.errorText.clear();
 	tab.entries.clear();
 	tab.view.clear();
-	tab.scrollDip = 0.f;
+	SnapScroll(tab, 0.f);
 	tab.selectedIndex = -1;
 	g_AppState->loader.Request(hwnd, tab.id, tab.generation, tab.currentPath);
 	InvalidateRect(hwnd, nullptr, FALSE);
@@ -2615,10 +2662,19 @@ static void OpenQuickLook(HWND hwnd)
 	if (!tab || tab->selectedIndex < 0 ||
 		tab->selectedIndex >= static_cast<int>(tab->view.size()))
 		return;
-	s.quickLook.active   = true;
-	s.quickLook.appearT  = 0.f;
+	const bool fresh = !s.quickLook.visible;
+	s.quickLook.active = true;
 	s.quickLook.rowIndex = -1;   // forces the request in ShowRow
 	QuickLookShowRow(hwnd, tab->selectedIndex);
+	if (fresh)
+	{
+		const FrameGeometry g = ComputeFrameGeometry(s, s.frameW, s.frameH);
+		s.quickLook.anchorValid = QuickLookAnchor(g, s, s.quickLook.anchorRect);
+		s.anim.RestartTween(AnimId::Make("ql.t", 0), 0.f);
+		s.anim.RestartTween(AnimId::Make("ql.rect", 0),
+			s.quickLook.anchorValid ? s.quickLook.anchorRect : g.quickLookGeom.card);
+	}
+	s.quickLook.visible = true;
 	InvalidateRect(hwnd, nullptr, FALSE);
 }
 
@@ -2627,7 +2683,6 @@ static void CloseQuickLook(HWND hwnd)
 	auto& s = *g_AppState;
 	if (!s.quickLook.active) return;
 	s.quickLook.active = false;
-	s.quickLook.bitmap.Reset();
 	InvalidateRect(hwnd, nullptr, FALSE);
 }
 
@@ -2928,7 +2983,7 @@ static void DispatchMenuAction(HWND hwnd, int id)
 				for (auto& t : mgr.tabs)
 				{
 					RebuildView(t, s.showHidden);
-					t.scrollDip = 0.f;
+					SnapScroll(t, 0.f);
 				}
 			break;
 		case kFilesRevealInFolder:
@@ -3448,7 +3503,7 @@ static void HandleListKey(HWND hwnd, WPARAM key)
 					for (auto& t : mgr.tabs)
 					{
 						RebuildView(t, s.showHidden);
-						t.scrollDip = 0.f;
+						SnapScroll(t, 0.f);
 					}
 				InvalidateRect(hwnd, nullptr, FALSE);
 				return;
@@ -3748,7 +3803,9 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 		{
 			auto* state = new FilesAppState();
 			state->hwnd = hwnd;
-			state->anim.SetAnimationsEnabled(true);
+			BOOL animationsEnabled = TRUE;
+			SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animationsEnabled, 0);
+			state->anim.SetAnimationsEnabled(animationsEnabled != FALSE);
 			if (FAILED(state->d2d.InitIndependent(g_ForceD2D10)))
 			{
 				delete state;
@@ -3937,7 +3994,7 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 					tab.errorText = std::move(error);
 					tab.loading = false;
 					RebuildView(tab, g_AppState->showHidden);
-					tab.scrollDip = 0.f;
+					SnapScroll(tab, 0.f);
 					found = true;
 					break;
 				}
@@ -3970,7 +4027,7 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 							g_AppState->pendingSelectPath.clear();
 							const FilesShellLayout L = CurrentLayout(hwnd);
 							const int sp = g_AppState->workspace.splitEnabled ? g_AppState->workspace.activePane : 0;
-							active->scrollDip = EnsureFocusVisibleScroll(L.panes[sp], *active, static_cast<int>(i));
+							RetargetScroll(*active, EnsureFocusVisibleScroll(L.panes[sp], *active, static_cast<int>(i)));
 							break;
 						}
 			}
@@ -4029,7 +4086,7 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 					const float thumbH = (std::max)(28.f, trackH * viewportH / (std::max)(viewportH, contentH));
 					const float travel = (std::max)(1.f, trackH - thumbH);
 					const float pos = (y - P.scrollbarTrack.y - 8.f - g_AppState->scrollbarGrabOffset) / travel;
-					tab->scrollDip = (std::clamp)(pos * maxScroll, 0.f, maxScroll);
+					SnapScroll(*tab, (std::clamp)(pos * maxScroll, 0.f, maxScroll));
 				}
 			}
 
@@ -4120,7 +4177,7 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 							ComputeGridMetricsPane(L.panes[p], ptab->view.size()).gapY
 						: kFilesRowH;
 					const float maxScroll = (std::max)(0.f, contentH - viewportH);
-					ptab->scrollDip = (std::clamp)(ptab->scrollDip - delta * 3.f * step, 0.f, maxScroll);
+					RetargetScroll(*ptab, (std::clamp)(ptab->scrollTarget - delta * 3.f * step, 0.f, maxScroll));
 					InvalidateRect(hwnd, nullptr, FALSE);
 				}
 				break;
@@ -4209,8 +4266,8 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 						const float step = tab->viewMode == ViewMode::Grid
 							? ComputeGridMetricsPane(P, tab->view.size()).cellH : kFilesRowH;
 						const float page = viewportH - step;
-						tab->scrollDip += s.input.pressY < thumb.y ? -page : page;
-						tab->scrollDip = ClampScrollExtent(tab->scrollDip, viewportH, contentH);
+						RetargetScroll(*tab, ClampScrollExtent(tab->scrollTarget +
+							(s.input.pressY < thumb.y ? -page : page), viewportH, contentH));
 						s.scrollbarGrabOffset = thumb.h * 0.5f;
 					}
 				}
@@ -5119,7 +5176,8 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 				{
 					float viewportH = 0.f, contentH = 0.f;
 					TabScrollMetrics(sl.panes[mp], tab, viewportH, contentH);
-					tab.scrollDip = ClampScrollExtent(tab.scrollDip, viewportH, contentH);
+					const float clamped = ClampScrollExtent(tab.scrollTarget, viewportH, contentH);
+					if (clamped != tab.scrollTarget) RetargetScroll(tab, clamped);
 				}
 				break;
 			}
@@ -5566,7 +5624,6 @@ static int RunFilesSelfTest()
 		state.quickLook.active    = true;
 		state.quickLook.rowIndex  = 1;
 		state.quickLook.generation = 1;
-		state.quickLook.appearT   = 1.f;   // fully materialized for the capture
 		PreviewData data{};
 		data.kind     = PreviewKind::Text;
 		data.fileName = tab->view[1].name;
@@ -5751,7 +5808,6 @@ static int RunFilesSelfTest()
 		state.renameCaretTime = 0.2f;
 		state.filterCaretTime = 0.2f;
 		state.searchCaretTime = 0.2f;
-		if (quicklookState) state.quickLook.appearT = 1.f;
 		RenderFilesFrame(nullptr, false);
 
 		const wchar_t* outName = editPath       ? L"selftest_files_m1_path.png" :
@@ -5806,6 +5862,21 @@ namespace m5selftest
 			const int b = px[0], g = px[1], r = px[2];
 			const int er = (rgb >> 16) & 0xFF, eg = (rgb >> 8) & 0xFF, eb = rgb & 0xFF;
 			return std::abs(r - er) <= tol && std::abs(g - eg) <= tol && std::abs(b - eb) <= tol;
+		}
+
+		bool HasGold(Rect rc) const
+		{
+			const int x0 = (std::max)(0, static_cast<int>(rc.x));
+			const int y0 = (std::max)(0, static_cast<int>(rc.y));
+			const int x1 = (std::min)(static_cast<int>(width), static_cast<int>(rc.Right()));
+			const int y1 = (std::min)(static_cast<int>(height), static_cast<int>(rc.Bottom()));
+			for (int y = y0; y < y1; ++y)
+				for (int x = x0; x < x1; ++x)
+				{
+					const BYTE* px = data + y * stride + x * 4;
+					if (px[2] > 140 && px[1] > 90 && px[2] > px[1] + 15 && px[1] > px[0] + 15) return true;
+				}
+			return false;
 		}
 
 		// Fraction of pixels inside rect matching rgb within tolerance.
@@ -5902,9 +5973,11 @@ static int RunPropsSelfTest(const std::wstring_view which)
 	};
 	model.filteredCandidates = FilterPrincipalCandidates(model.candidates, model.addQuery, {});
 
-	const PropsPage page = which == L"props_access" ? PropsPage::Access
+	const bool transition = which == L"props_transition";
+	const PropsPage page = (which == L"props_access" || transition) ? PropsPage::Access
 		: which == L"props_add" ? PropsPage::AddPrincipal : PropsPage::General;
-	const wchar_t* outName = which == L"props_access" ? L"selftest_props_access.png"
+	const wchar_t* outName = transition ? L"selftest_props_transition.png"
+		: which == L"props_access" ? L"selftest_props_access.png"
 		: which == L"props_add" ? L"selftest_props_add.png" : L"selftest_props_general.png";
 
 	constexpr UINT kW = 448, kH = 512;
@@ -5925,11 +5998,18 @@ static int RunPropsSelfTest(const std::wstring_view which)
 
 	d2d.AdoptExternalTarget(wicTarget.Get());
 	PropsRenderState rs{};
-	// Warmup frames settle every tween to its rest state — the final one is
-	// the frame that gets scanned and encoded.
-	for (int frame = 0; frame < 6; ++frame)
+	// The transition capture starts halfway and advances exactly one frame.
+	if (transition)
 	{
-		anim.BeginFrame(0.02f);
+		anim.RestartTween(AnimId::Make("props.page", 0), 0.5f);
+		anim.TweenFloat(AnimId::Make("props.page", 0), 1.f, 0.20f, ease::GnomeStandard);
+	}
+	float transitionPhase = 0.f;
+	for (int frame = 0; frame < (transition ? 1 : 6); ++frame)
+	{
+		anim.BeginFrame(transition ? 0.008f : 0.02f);
+		if (transition)
+			transitionPhase = anim.TweenFloat(AnimId::Make("props.page", 0), 1.f, 0.20f, ease::GnomeStandard);
 		if (d2d.BeginFrame(nullptr))
 		{
 			UiContext ui{d2d, anim, input};
@@ -5953,14 +6033,16 @@ static int RunPropsSelfTest(const std::wstring_view which)
 			lock->GetDataPointer(&cb, &probe.data);
 			lock->GetStride(&probe.stride);
 
-			// Universal chrome: header fill and window surface.
+			// Universal chrome: header fill and window surface. The surface
+			// probe is meaningless mid-carousel — the Access page's pinned
+			// footer band legitimately slides over it.
 			if (!probe.At(10, 10, 0x28282D, 6)) Fail(failures, L"header fill #28282D");
-			if (!probe.At(6, 500, 0x222226, 6)) Fail(failures, L"window surface #222226");
+			if (!transition && !probe.At(6, 500, 0x222226, 6)) Fail(failures, L"window surface #222226");
 
 			// The segmented switcher: plain container at a glyph-free point of
 			// the inactive half (the text glyphs themselves antialias over it,
 			// so probing anywhere near the label center lies).
-			if (page != PropsPage::AddPrincipal)
+			if (!transition && page != PropsPage::AddPrincipal)
 			{
 				const UINT inactiveX = page == PropsPage::General ? 292 : 150;
 				if (!probe.At(inactiveX, 23, 0x303036, 10))
@@ -5973,7 +6055,23 @@ static int RunPropsSelfTest(const std::wstring_view which)
 					Fail(failures, L"switcher active highlight composite");
 			}
 
-			if (page == PropsPage::General)
+			if (transition)
+			{
+				// General's parent list is on the left, Access's owner list on the right.
+				const float seam = (1.f - transitionPhase) * static_cast<float>(kW);
+				if (!probe.HasGold({0.f, 65.f, seam, 55.f}))
+					Fail(failures, L"transition general hero icon on left");
+				if (probe.MatchFraction({0.f, 200.f, 180.f, 100.f}, 0x2A2A30, 10) < 0.03)
+					Fail(failures, L"transition general content on left");
+				if (probe.MatchFraction({270.f, 65.f, 170.f, 110.f}, 0x2A2A30, 10) < 0.10)
+					Fail(failures, L"transition access owner on right");
+				// The bare-surface gap sits seam+4..seam+20: the General page's
+				// slim overlay scrollbar hugs its viewport edge AT the seam
+				// (x seam-5..seam-2), and Access content only starts at +20.
+				if (probe.MatchFraction({seam + 4.f, 220.f, 8.f, 60.f}, 0x222226, 6) < 0.90)
+					Fail(failures, L"transition seam is not clear between pages");
+			}
+			else if (page == PropsPage::General)
 			{
 				// First boxed list (Parent row): box fill #2A2A30 at its center-left edge.
 				const PropsLayout L = ComputePropsLayout(model, PropsPage::General, 0.f);
@@ -6041,6 +6139,7 @@ static int RunPropsSelfTest(const std::wstring_view which)
 // --- entry -----------------------------------------------------------------------
 
 // --- --verify: live backend self-proof harness -------------------------------
+static void VerifyM6Motion(int& failures);
 // Exercises the REAL backend against the machine's live filesystem — actual
 // enumeration, actual bookmark disk round-trip, actual drive probing — with
 // in-process asserts. This replaces injected-input theater: the pure logic
@@ -6526,8 +6625,244 @@ static int RunFilesVerify(const std::wstring& probeDir)
 	// real ACL writes against a temp tree, undo restoration included.
 	VerifyM5Properties(failures);
 
+	// 12. M6: motion behavior — kinetic scroll glide + mid-glide hit-testing,
+	// Quick Look two-phase close, and the popup menu's fading lifecycle,
+	// all through real windows and the real frame integration.
+	VerifyM6Motion(failures);
+
 	wprintf(failures == 0 ? L"verify: ALL PASSED\n" : L"verify: %d failures\n", failures);
 	return failures == 0 ? 0 : 1;
+}
+
+// --- M6 motion behavior smoke -------------------------------------------------
+// Pins the observable contracts of the motion pass against live windows:
+//   1. The mouse wheel retargets the scroll spring instead of teleporting:
+//      scrollTarget jumps instantly, scrollDip GLIDES behind it, hit-testing
+//      follows the animated (visible) position mid-glide, and the spring
+//      settles exactly at the target within the grammar's time budget.
+//   2. Quick Look close is two-phase: `active` drops at once but the card
+//      recedes visibly — `visible` survives the first frames and the bitmap
+//      dies only when the tween rests at zero.
+//   3. Popup menus fade in and out: Hide() no longer hides synchronously,
+//      reopening mid-fade is seamless, and onClose fires exactly once when
+//      the window actually disappears.
+static void VerifyM6Motion(int& failures)
+{
+	wchar_t tempRoot[MAX_PATH]{};
+	if (!GetTempPathW(MAX_PATH, tempRoot)) { Verify(failures, false, L"m6 temp path"); return; }
+	const std::wstring root = std::wstring(tempRoot) + L"uw_m6_motion_" + std::to_wstring(GetCurrentProcessId());
+	RemoveTreeQuiet(root);
+	CreateDirectoryW(root.c_str(), nullptr);
+	// 80 rows overflow any viewport — the scroll spring has room to glide.
+	for (int i = 0; i < 80; ++i)
+	{
+		const std::wstring body = L"motion fixture\n";
+		WriteBytes(root + L"\\row" + (i < 10 ? L"0" : L"") + std::to_wstring(i) + L".txt",
+			body.data(), body.size() * sizeof(wchar_t));
+	}
+
+	WNDCLASSEXW wc{sizeof(wc)};
+	wc.lpfnWndProc   = FilesWndProc;
+	wc.hInstance     = GetModuleHandleW(nullptr);
+	wc.lpszClassName = L"UnderwayFilesWnd";
+	wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
+	RegisterClassExW(&wc);
+
+	g_pendingInitialPath = root;
+	HWND hwnd = CreateWindowExW(0, L"UnderwayFilesWnd", L"verify-motion",
+		WS_OVERLAPPEDWINDOW, 0, 0, 800, 600, nullptr, nullptr, wc.hInstance, nullptr);
+	g_pendingInitialPath.clear();
+	if (!hwnd)
+	{
+		Verify(failures, false, L"motion harness window created");
+		RemoveTreeQuiet(root);
+		return;
+	}
+
+	bool loaded = false;
+	for (int spins = 0; spins < 600 && !loaded; ++spins)
+	{
+		MSG msg{};
+		while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+		{
+			TranslateMessage(&msg);
+			DispatchMessageW(&msg);
+		}
+		if (g_AppState)
+			if (TabState* t = g_AppState->workspace.ActiveTab())
+				loaded = !t->loading && t->view.size() == 80;
+		if (!loaded) Sleep(5);
+	}
+	Verify(failures, loaded, L"motion fixture enumerated in live window");
+	if (loaded)
+	{
+		RECT rc{};
+		GetClientRect(hwnd, &rc);
+		g_AppState->frameW = static_cast<float>(rc.right - rc.left) * DipScale(hwnd);
+		g_AppState->frameH = static_cast<float>(rc.bottom - rc.top) * DipScale(hwnd);
+	}
+	// The hidden window never receives WM_PAINT, so the production pump
+	// never runs on its own. RenderFilesFrame integrates the springs BEFORE
+	// any device work, so calling it directly reproduces the frame-stepping
+	// the live loop performs — real dt, real integration order.
+	auto pumpFrames = [&](int ms)
+	{
+		const uint64_t deadline = GetTickCount64() + static_cast<uint64_t>(ms);
+		while (GetTickCount64() < deadline)
+		{
+			MSG msg{};
+			while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+			{
+				TranslateMessage(&msg);
+				DispatchMessageW(&msg);
+			}
+			if (g_AppState) RenderFilesFrame(hwnd, false);
+			Sleep(4);
+		}
+	};
+
+	TabState* tab = g_AppState ? g_AppState->workspace.ActiveTab() : nullptr;
+	if (loaded && tab)
+	{
+		// 1. Wheel retargets; the spring glides rather than teleporting.
+		// WM_MOUSEWHEEL carries SCREEN coordinates and the handler routes by
+		// the pane under the cursor — aim at the list viewport's interior.
+		const FrameGeometry wheelG = ComputeFrameGeometry(*g_AppState,
+			g_AppState->frameW, g_AppState->frameH);
+		const PaneLayout& wheelPane = wheelG.shell.panes[0];
+		const float wheelPxPerDip = 1.f / DipScale(hwnd);
+		POINT cursor{
+			static_cast<LONG>((wheelPane.listViewport.x + 120.f) * wheelPxPerDip),
+			static_cast<LONG>((wheelPane.listViewport.y + 160.f) * wheelPxPerDip)};
+		ClientToScreen(hwnd, &cursor);
+		const LPARAM wl = MAKELPARAM(cursor.x, cursor.y);
+		for (int notch = 0; notch < 3; ++notch)
+			SendMessageW(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, -WHEEL_DELTA), wl);
+		const float target = tab->scrollTarget;
+		Verify(failures, target > 0.f, L"wheel notches retarget the scroll spring");
+		Verify(failures, tab->scrollDip < target - 1.f,
+			L"scroll position glides instead of teleporting");
+		// Mid-glide hit-test: the row under the cursor must be the one the
+		// ANIMATED position shows, not the committed target. The spring is
+		// quick, so poll in thin slices for the true mid-glide window instead
+		// of guessing a fixed delay.
+		float midDip = -1.f;
+		for (int slice = 0; slice < 40 && midDip < 0.f; ++slice)
+		{
+			pumpFrames(10);
+			if (tab->scrollDip > 2.f && tab->scrollDip < target - 10.f)
+				midDip = tab->scrollDip;
+		}
+		Verify(failures, midDip > 0.f, L"spring observably mid-glide during hit-test window");
+		if (midDip > 0.f)
+		{
+			const FrameGeometry fg = ComputeFrameGeometry(*g_AppState,
+				g_AppState->frameW, g_AppState->frameH);
+			const PaneLayout& P0 = fg.shell.panes[0];
+			const float contentY = P0.listViewport.y + 8.f + midDip + 1.f;
+			const int rowAtCursor = static_cast<int>(contentY / kFilesRowH);
+			const float rowYDip = P0.listViewport.y + 8.f +
+				(rowAtCursor + 0.5f) * kFilesRowH - midDip;
+			const float pxPerDip = 1.f / DipScale(hwnd);
+			const LPARAM lp = MAKELPARAM(
+				static_cast<int>((P0.listViewport.x + 96.f) * pxPerDip),
+				static_cast<int>(rowYDip * pxPerDip));
+			SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lp);
+			SendMessageW(hwnd, WM_LBUTTONUP, 0, lp);
+			Verify(failures, tab->selectedIndex == rowAtCursor,
+				L"mid-glide click selects the row under the cursor");
+		}
+		pumpFrames(900);
+		Verify(failures, tab->scrollDip == target && tab->scrollVel == 0.f,
+			L"scroll spring settles exactly at target within budget");
+
+		// 2. Quick Look two-phase close.
+		SendMessageW(hwnd, WM_KEYDOWN, VK_SPACE, 0);
+		SendMessageW(hwnd, WM_CHAR, L' ', 0);
+		pumpFrames(400);   // fully open — the tween rests at 1
+		Verify(failures, g_AppState->quickLook.active && g_AppState->quickLook.visible,
+			L"quick look fully open");
+		SendMessageW(hwnd, WM_KEYDOWN, VK_SPACE, 0);
+		SendMessageW(hwnd, WM_CHAR, L' ', 0);
+		Verify(failures, !g_AppState->quickLook.active, L"quick look close drops active immediately");
+		Verify(failures, g_AppState->quickLook.visible, L"quick look recede keeps the overlay visible");
+		Verify(failures, g_AppState->quickLook.bitmap || g_AppState->quickLook.dataReady,
+			L"close fade retains preview resources");
+		pumpFrames(500);
+		Verify(failures, !g_AppState->quickLook.visible, L"quick look overlay retires after the fade");
+		Verify(failures, !g_AppState->quickLook.dataReady, L"preview resources release at rest");
+	}
+	DestroyWindow(hwnd);
+	for (int spins = 0; spins < 60; ++spins)
+	{
+		MSG msg{};
+		while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+		{
+			TranslateMessage(&msg);
+			DispatchMessageW(&msg);
+		}
+		Sleep(5);
+	}
+	RemoveTreeQuiet(root);
+
+	// 3. Popup menu lifecycle: fade-in, two-phase close, seamless reopen.
+	{
+		PopupMenuWindow popup;
+		Verify(failures, popup.Create(GetModuleHandleW(nullptr), false), L"popup window created");
+		std::vector<PopupMenuItem> items;
+		for (int i = 0; i < 4; ++i)
+		{
+			PopupMenuItem item{};
+			item.id = i + 1;
+			item.label = L"Motion item " + std::to_wstring(i + 1);
+			items.push_back(item);
+		}
+		bool closedFired = false;
+		int closeCount = 0;
+		popup.onClose = [&] { closedFired = true; ++closeCount; };
+		auto pumpMenu = [&](int ms)
+		{
+			const uint64_t deadline = GetTickCount64() + static_cast<uint64_t>(ms);
+			while (GetTickCount64() < deadline)
+			{
+				MSG msg{};
+				while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+				{
+					TranslateMessage(&msg);
+					DispatchMessageW(&msg);
+				}
+				Sleep(2);
+			}
+		};
+		popup.ShowAtCursor(items, 200, 200);
+		Verify(failures, popup.IsVisible(), L"popup visible after show");
+		pumpMenu(300);
+		popup.Hide();
+		Verify(failures, popup.IsVisible(), L"popup close is two-phase: still visible during fade");
+		Verify(failures, !closedFired, L"onClose deferred until the fade completes");
+		pumpMenu(400);
+		Verify(failures, !popup.IsVisible(), L"popup hidden after the close fade");
+		Verify(failures, closedFired && closeCount == 1, L"onClose fired exactly once");
+
+		// Rapid open → close → reopen mid-fade: the reopen wins, no stuck
+		// invisible menu, no spurious onClose.
+		closedFired = false;
+		closeCount = 0;
+		popup.ShowAtCursor(items, 200, 200);
+		pumpMenu(260);
+		popup.Hide();
+		pumpMenu(50);   // mid-fade — still visible but closing
+		popup.ShowAtCursor(items, 200, 200);
+		Verify(failures, popup.IsVisible(), L"reopen during close keeps the menu visible");
+		pumpMenu(300);
+		Verify(failures, popup.IsVisible(), L"menu stays open after seamless reopen");
+		Verify(failures, closeCount == 0, L"cancelled close never fires onClose");
+		popup.Hide();
+		pumpMenu(400);
+		Verify(failures, !popup.IsVisible() && closeCount == 1, L"final close completes exactly once");
+		popup.Destroy();
+		Verify(failures, closeCount == 1, L"destroy after full close fires nothing extra");
+	}
 }
 
 // --- M4 interaction smoke: type-to-filter focus handoff ------------------------------
@@ -7452,13 +7787,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 	if (pCmdLine && wcsstr(pCmdLine, L"--selftest") != nullptr)
 	{
 		g_selftestInitialPath = initialPath;
-		// M5 routes: the properties window renders through its own harness —
-		// UNDERWAY_SELFTEST_STATE=props_general / props_access / props_add.
+		// M5/M6 properties-window WIC harness.
 		wchar_t stateBuf[32]{};
 		const DWORD stateLen = GetEnvironmentVariableW(L"UNDERWAY_SELFTEST_STATE", stateBuf, 32);
 		const std::wstring_view stState(stateBuf, stateLen < 32 ? stateLen : 0);
 		int rc;
-		if (stState == L"props_general" || stState == L"props_access" || stState == L"props_add")
+		if (stState == L"props_general" || stState == L"props_access" || stState == L"props_add" || stState == L"props_transition")
 			rc = RunPropsSelfTest(stState);
 		else
 			rc = RunFilesSelfTest();
@@ -7566,7 +7900,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 	// ring, the rename caret blink or an animating popover.
 	for (;;)
 	{
-		const bool anyAnim = g_AppState && NeedsFramePump(*g_AppState);
+		const bool anyAnim = (g_AppState && NeedsFramePump(*g_AppState)) || AnyPropsWindowNeedsFrame();
 		if (!anyAnim)
 		{
 			MSG msg{};
@@ -7591,6 +7925,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR pCmdLine, int)
 			RenderFilesFrame(hwnd, IsZoomed(hwnd) != FALSE);
 			ValidateRect(hwnd, nullptr);
 		}
+		if (AnyPropsWindowNeedsFrame()) PumpPropsWindows();
 		if (FAILED(DwmFlush()))
 			Sleep(14);
 	}

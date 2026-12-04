@@ -191,6 +191,12 @@ export struct SpringParams
 	static constexpr SpringParams Gentle() { return {120.f, 16.f, 1.f, 0.001f, 0.001f}; }
 };
 
+// Kinetic scrolling preset, shared by the files main window and the
+// properties pages: loose enough to feel like a glide, damped for exactly
+// one mild settle past the target. The rest epsilons (0.5 DIP / 2 DIP/s)
+// make the settle visually imperceptible yet terminating.
+export inline constexpr SpringParams kScrollSpring{260.f, 30.f, 1.f, 0.5f, 2.f};
+
 // Advance a scalar spring one frame; substepped at 1/240 s maximum.
 export inline void SpringStep(float& value, float& velocity, float target, const SpringParams& p, float dt)
 {
@@ -338,6 +344,28 @@ public:
 			return;
 		}
 		Seed(id, startValue);
+	}
+
+	// Rect analogue: reborns an existing rect tween at an explicit rectangle.
+	// Quick Look uses this when a fresh open must morph from a NEW anchor row
+	// even though the previous close-fade track still exists (Seed is a no-op
+	// for live tracks).
+	void RestartTween(AnimId id, const Rect& startRect)
+	{
+		if (auto it = tracks.find(id.value); it != tracks.end())
+		{
+			Track& t = it->second;
+			const float v[4] = {startRect.x, startRect.y, startRect.w, startRect.h};
+			for (int i = 0; i < 4; ++i)
+			{
+				t.current[i] = v[i];
+				t.start[i]   = v[i];
+			}
+			t.elapsed = 0.f;
+			t.atRest  = false;
+			return;
+		}
+		Seed(id, startRect);
 	}
 
 	// --- tweens --------------------------------------------------------------
