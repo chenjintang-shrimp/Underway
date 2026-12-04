@@ -235,9 +235,13 @@ export inline QuickSettingsHit RenderQuickSettingsContents(
 
 		// Input method is a switcher, not a state toggle: it never wears the
 		// accent tint — that would read as a persistent "on" state.
+		// The external TSF provider reports the real profile label
+		// (小狼毫 / English / …); the IMM32 fallback only knows the coarse
+		// Chinese/English bucket, so it keeps the legacy generic titles.
 		const bool chinese = s.imeState == ImeIndicatorState::Chinese;
 		std::wstring imeTitle = chinese ? L"中文" : L"English";
 		if (s.imeState == ImeIndicatorState::Other) imeTitle = s.imeShortLabel;
+		if (!s.imeDisplayName.empty()) imeTitle = s.imeDisplayName;
 		if (GnomeQuickToggleTile(ui, L.imeTile, AnimId::Make("qs.imetile", 0), imeTitle,
 			L"Click to switch", false,
 			[&](Rect ic) {

@@ -59,6 +59,8 @@ export struct SystemStatusSnapshot
 	// input method
 	ImeIndicatorState imeState{ImeIndicatorState::Unknown};
 	std::wstring imeShortLabel;
+	std::wstring imeDisplayName;   // active profile label, e.g. "小狼毫" / "English"
+	bool imeHasModeToggle{false};  // active source exposes a Chinese/English mode item
 };
 
 // --- pure logic (unit-testable, no Win32 dependencies beyond the types) ----
@@ -131,6 +133,16 @@ public:
 	// foregrounds where the classic IMM control window does not exist.
 	void ToggleInputMethod(HWND targetFgHwnd);
 
+	// External IME provider handoff (shell.ime_service): when engaged, the
+	// coarse 2s IMM32 poller stops overwriting the push-driven TSF state.
+	// ToggleInputMethod and the poll fallback stay live for the fallback path.
+	void SetExternalImeProvider(bool external) { externalImeProvider_.store(external, std::memory_order_release); }
+	bool HasExternalImeProvider() const { return externalImeProvider_.load(std::memory_order_acquire); }
+	// Commits externally-driven IME state (posts the change message on real
+	// deltas only — the IME capsule never flickers from redundant pushes).
+	void CommitImeState(ImeIndicatorState state, std::wstring shortLabel,
+		std::wstring displayName, bool hasModeToggle);
+
 	// WM_POWERBROADCAST forward: forces an immediate power re-read.
 	void NotifyPowerBroadcast();
 
@@ -159,6 +171,7 @@ private:
 	SysStatusBrightnessWorker* brightness_{nullptr};
 
 	int      pollTickCount_{0};
+	std::atomic<bool> externalImeProvider_{false};
 
 	SystemStatusSnapshot LockedSnapshot() const;
 
@@ -1506,8 +1519,28 @@ void SystemStatusService::PollPower()
 		PostMessageW(notifyHwnd_, WM_APP_SYS_STATUS_CHANGED, 0, 0);
 }
 
+void SystemStatusService::CommitImeState(ImeIndicatorState state, std::wstring shortLabel,
+	std::wstring displayName, bool hasModeToggle)
+{
+	bool changed;
+	{
+		std::lock_guard lk(mtx_);
+		changed = snap_.imeState != state || snap_.imeShortLabel != shortLabel
+			|| snap_.imeDisplayName != displayName || snap_.imeHasModeToggle != hasModeToggle;
+		snap_.imeState = state;
+		snap_.imeShortLabel = std::move(shortLabel);
+		snap_.imeDisplayName = std::move(displayName);
+		snap_.imeHasModeToggle = hasModeToggle;
+	}
+	if (changed && notifyHwnd_)
+		PostMessageW(notifyHwnd_, WM_APP_SYS_STATUS_CHANGED, 0, 0);
+}
+
 void SystemStatusService::PollIme(HWND fgHwnd)
 {
+	// An external push provider owns the IME fields once engaged — the coarse
+	// IMM32 poller would otherwise clobber precise TSF state every 2s.
+	if (externalImeProvider_.load(std::memory_order_acquire)) return;
 	ImeProbeResult probe = ProbeImeState(fgHwnd);
 	bool changed;
 	{
