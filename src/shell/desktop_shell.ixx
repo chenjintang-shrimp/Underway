@@ -35,6 +35,12 @@ export inline constexpr UINT WM_APP_WIN_SHORTCUT   = WM_APP + 30; // wParam = Wi
 export inline constexpr UINT WM_APP_ALTTAB_STEP    = WM_APP + 31; // wParam = +1 / -1
 export inline constexpr UINT WM_APP_ALTTAB_COMMIT  = WM_APP + 32;
 export inline constexpr UINT WM_APP_ALTTAB_CANCEL  = WM_APP + 33;
+// Win+Space input-source switcher session, mirroring the Alt+Tab anti-stuck
+// contract: step on every Space press, commit on the Win release, cancel on
+// Escape. The Win keyup is PASSED THROUGH so the modifier never sticks.
+export inline constexpr UINT WM_APP_IME_SWITCH_STEP   = WM_APP + 34; // wParam = +1 / -1
+export inline constexpr UINT WM_APP_IME_SWITCH_COMMIT = WM_APP + 35;
+export inline constexpr UINT WM_APP_IME_SWITCH_CANCEL = WM_APP + 36;
 
 export enum class WinShortcutAction : int
 {
@@ -148,6 +154,9 @@ public:
 	// ever reaching the hook, so they must clear this explicitly or the next
 	// Tab press would keep being swallowed.
 	void ForceResetAltTabHookState();
+	// Drops the Win+Space switcher session flags without touching the hooks —
+	// the suspend/exit path must never leave a phantom session behind.
+	void ForceResetImeSwitchHookState();
 
 	bool HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
 	void RefreshRunningWindows();
@@ -216,6 +225,7 @@ bool  g_winDown       = false;
 bool  g_winChordUsed  = false;
 bool  g_takeoverKeys  = false;
 bool  g_altTabActive  = false;
+bool  g_imeSwitchActive = false;
 
 HHOOK g_mouseHook     = nullptr;
 
@@ -256,6 +266,18 @@ LRESULT CALLBACK LowLevelKeyboardProc(int code, WPARAM wParam, LPARAM lParam)
 			}
 			else if (isUp && g_winDown)
 			{
+				if (g_imeSwitchActive)
+				{
+					// Win release ends the input-source switcher session: the
+					// selection commits. PASSED THROUGH like the Alt release —
+					// a swallowed keyup would leave the Win modifier stuck.
+					g_imeSwitchActive = false;
+					g_winDown         = false;
+					g_winChordUsed    = false;
+					if (g_hookTarget)
+						PostMessageW(g_hookTarget, WM_APP_IME_SWITCH_COMMIT, 0, 0);
+					return CallNextHookEx(nullptr, code, wParam, lParam);
+				}
 				const bool pureTap = !g_winChordUsed;
 				g_winDown          = false;
 				g_winChordUsed     = false;
@@ -296,6 +318,25 @@ LRESULT CALLBACK LowLevelKeyboardProc(int code, WPARAM wParam, LPARAM lParam)
 				return CallNextHookEx(nullptr, code, wParam, lParam);
 			}
 		}
+		else if (g_takeoverKeys && g_imeSwitchActive)
+		{
+			// Input-source switcher session in progress: Space repetition
+			// steps (Shift reverses), Escape cancels — everything swallowed so
+			// the OS input switcher never wakes underneath ours.
+			if (kb->vkCode == VK_SPACE)
+			{
+				if (isDown && g_hookTarget)
+					PostMessageW(g_hookTarget, WM_APP_IME_SWITCH_STEP, static_cast<WPARAM>(shiftHeld ? -1 : +1), 0);
+				return 1;
+			}
+			if (kb->vkCode == VK_ESCAPE && isDown)
+			{
+				g_imeSwitchActive = false;
+				if (g_hookTarget)
+					PostMessageW(g_hookTarget, WM_APP_IME_SWITCH_CANCEL, 0, 0);
+				return 1;
+			}
+		}
 		else if (g_takeoverKeys && (kb->flags & LLKHF_ALTDOWN) && isDown && kb->vkCode == VK_TAB && !ctrlHeld && !g_winDown)
 		{
 			// Session start: swallow the very first Tab so the built-in win32k
@@ -312,6 +353,17 @@ LRESULT CALLBACK LowLevelKeyboardProc(int code, WPARAM wParam, LPARAM lParam)
 			// Win-combination takeover: snap/show-desktop/minimize-all/dash
 			// slots. Chords carrying Ctrl or Alt are left alone so the
 			// suspend/exit combos (Ctrl+Shift+Alt+D/Q) keep working.
+			// Win+Space starts the input-source switcher session: swallowed
+			// outright, the first press already steps to the next source.
+			if (g_takeoverKeys && !ctrlHeld && !(kb->flags & LLKHF_ALTDOWN) && g_hookTarget
+				&& kb->vkCode == VK_SPACE)
+			{
+				g_winChordUsed    = true;
+				g_imeSwitchActive = true;
+				PostMessageW(g_hookTarget, WM_APP_IME_SWITCH_STEP, static_cast<WPARAM>(shiftHeld ? -1 : +1), 0);
+				return 1;
+			}
+
 			if (g_takeoverKeys && !ctrlHeld && !(kb->flags & LLKHF_ALTDOWN) && g_hookTarget)
 			{
 				WinShortcutAction action{};
@@ -595,6 +647,7 @@ void DesktopShellController::RemoveInputHooks()
 	g_winChordUsed = false;
 	g_takeoverKeys = false;
 	g_altTabActive = false;
+	g_imeSwitchActive = false;
 	g_inBottomEdge = false;
 }
 
@@ -606,6 +659,11 @@ std::vector<RunningWindowInfo> DesktopShellController::MruOrderedWindows()
 void DesktopShellController::ForceResetAltTabHookState()
 {
 	g_altTabActive = false;
+}
+
+void DesktopShellController::ForceResetImeSwitchHookState()
+{
+	g_imeSwitchActive = false;
 }
 
 void DesktopShellController::NotifyWindowsChanged()
