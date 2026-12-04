@@ -411,6 +411,12 @@ export struct TabState
 
 	// M3: per-tab type-to-filter & scoped recursive search.
 	std::wstring           filterText;
+	// Whether the filter capsule owns the keyboard. Typing raises it; any
+	// list interaction (arrow navigation, enter, clicks) drops it so the
+	// keys return to the list — while the FILTER ITSELF stays applied.
+	// Space therefore opens Quick Look on the selection instead of typing
+	// a space into the capsule.
+	bool                   filterEditing{false};
 	bool                   searchActive{false};
 	std::wstring           searchQuery;
 	std::wstring           searchRoot;     // currentPath snapshot when search began

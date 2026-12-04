@@ -2319,8 +2319,8 @@ static void RenderFilesContents(UiContext& ui, FilesAppState& s, bool zoomed)
 	// Everything hit-tests in the same order inverted (topmost first).
 	if (activeTab && !activeTab->filterText.empty() && g.filterPill.w > 0.f)
 	{
-		RenderFilterPill(ui, g.filterPill, activeTab->filterText, s.filterIme.preedit,
-			true, s.filterCaretTime);
+					RenderFilterPill(ui, g.filterPill, activeTab->filterText, s.filterIme.preedit,
+				activeTab->filterEditing, s.filterCaretTime);
 	}
 
 	if (activeTab)
@@ -2525,6 +2525,7 @@ static void DuplicateActiveTabNew(HWND hwnd)
 		// Hidden visibility is app-level, not per-tab — the clone inherits
 		// the per-tab view state only.
 		dst->filterText    = src->filterText;
+		dst->filterEditing = src->filterEditing;
 		dst->searchActive  = src->searchActive;
 		dst->searchQuery   = src->searchQuery;
 		dst->searchResults = src->searchResults;
@@ -3586,19 +3587,22 @@ static bool HandleFilterKey(HWND hwnd, WPARAM key)
 
 	switch (key)
 	{
-		case VK_BACK:
-			if (!tab->filterText.empty())
-			{
-				tab->filterText.pop_back();
-				s.filterCaretTime = 0.f;
-				RebuildView(*tab, s.showHidden);
-				InvalidateRect(hwnd, nullptr, FALSE);
-			}
-			return true;
-		case VK_RETURN:
-			if (tab->selectedIndex >= 0 && tab->selectedIndex < static_cast<int>(tab->view.size()))
-				OpenEntry(hwnd, tab->view[static_cast<size_t>(tab->selectedIndex)], false);
-			return true;
+			case VK_BACK:
+		if (!tab->filterText.empty())
+		{
+			tab->filterText.pop_back();
+			s.filterCaretTime = 0.f;
+			RebuildView(*tab, s.showHidden);
+			InvalidateRect(hwnd, nullptr, FALSE);
+		}
+		return true;
+	case VK_RETURN:
+		// Enter commits the selection: the capsule releases the keyboard
+		// along with the open, the filter itself survives the navigation.
+		tab->filterEditing = false;
+		if (tab->selectedIndex >= 0 && tab->selectedIndex < static_cast<int>(tab->view.size()))
+			OpenEntry(hwnd, tab->view[static_cast<size_t>(tab->selectedIndex)], false);
+		return true;
 	}
 
 	if (key == VK_UP || key == VK_DOWN || key == VK_PRIOR || key == VK_NEXT ||
@@ -3610,6 +3614,9 @@ static bool HandleFilterKey(HWND hwnd, WPARAM key)
 			SelectSingleRow(*tab, next);
 			s.input.mouseX = s.input.mouseY = -1.f;
 		}
+		// Arrow-key selection means the user's attention is on the rows:
+		// the capsule releases the keyboard, the filter itself stays.
+		tab->filterEditing = false;
 		InvalidateRect(hwnd, nullptr, FALSE);
 		return true;
 	}
@@ -4229,6 +4236,8 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 		// swallows the click — it must never fall through into a deselect.
 		if (s.marqueeActive)
 		{
+			if (TabState* mtab = s.workspace.ActiveTab())
+				mtab->filterEditing = false;   // box selection is a list interaction
 			MarqueeEnd(s);
 			s.marqueeArmed = false;
 			s.pendingDragArmed = false;
@@ -4396,25 +4405,31 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 						}
 						break;
 					}
-					case FilesHit::Kind::ListRow:
-						if (TabState* tab = s.workspace.ActiveTab())
-						{
-							const bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-							const bool shift = (GetKeyState(VK_SHIFT)  & 0x8000) != 0;
-							if (shift)
-								SelectRangeTo(*tab, hitUp.index);
-							else if (ctrl)
-								ToggleSelectRow(*tab, hitUp.index);
-							else
-								SelectSingleRow(*tab, hitUp.index);
-							// Plain-clicking a cut row never clears the mask —
-							// cut state lives in the clipboard, not the list.
-						}
-						break;
-					case FilesHit::Kind::ListEmpty:
-						if (TabState* tab = s.workspace.ActiveTab())
-							SelectSingleRow(*tab, -1);   // click into empty space deselects all
-						break;
+									case FilesHit::Kind::ListRow:
+					if (TabState* tab = s.workspace.ActiveTab())
+					{
+						const bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+						const bool shift = (GetKeyState(VK_SHIFT)  & 0x8000) != 0;
+						if (shift)
+							SelectRangeTo(*tab, hitUp.index);
+						else if (ctrl)
+							ToggleSelectRow(*tab, hitUp.index);
+						else
+							SelectSingleRow(*tab, hitUp.index);
+						// Clicking rows is a list interaction: the filter
+						// capsule releases the keyboard, the filter stays.
+						tab->filterEditing = false;
+						// Plain-clicking a cut row never clears the mask —
+						// cut state lives in the clipboard, not the list.
+					}
+					break;
+				case FilesHit::Kind::ListEmpty:
+					if (TabState* tab = s.workspace.ActiveTab())
+					{
+						SelectSingleRow(*tab, -1);   // click into empty space deselects all
+						tab->filterEditing = false;
+					}
+					break;
 					case FilesHit::Kind::TransferButton:
 						s.transferPopoverOpen = !s.transferPopoverOpen;
 						break;
@@ -4761,12 +4776,16 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 				return 0;
 			}
 
-			// Space in plain list mode opens Quick Look; the char twin is
-			// suppressed so it never starts a filter with a space.
-			TabState* ktab = g_AppState->workspace.ActiveTab();
-			if (ktab && wParam == VK_SPACE &&
-				(GetKeyState(VK_CONTROL) & 0x8000) == 0 && ktab->filterText.empty() &&
-				!ktab->searchActive)
+					// Space in plain list mode opens Quick Look; the char twin is
+		// suppressed so it never starts a filter with a space. A space
+		// typed while the filter capsule owns the keyboard stays a filter
+		// character — but once the user navigates/clicked back into the
+		// list (filterEditing dropped), Space is Quick Look again even
+		// though the filter itself keeps narrowing the view.
+		TabState* ktab = g_AppState->workspace.ActiveTab();
+		if (ktab && wParam == VK_SPACE &&
+			(GetKeyState(VK_CONTROL) & 0x8000) == 0 && !ktab->filterEditing &&
+			!ktab->searchActive)
 			{
 				g_AppState->suppressNextSpaceChar = true;
 				OpenQuickLook(hwnd);
@@ -4784,12 +4803,14 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 				return 0;
 			}
 
-			// Filter mode: control keys pass to the ordinary list handler
-			// when the filter layer declines them.
-			if (ktab && !ktab->filterText.empty() && (GetKeyState(VK_CONTROL) & 0x8000) == 0)
-			{
-				if (HandleFilterKey(hwnd, wParam)) return 0;
-			}
+					// Filter editing: control keys pass to the ordinary list handler
+		// when the filter layer declines them. When the capsule does not
+		// own the keyboard (focus returned to the list), keys fall straight
+		// through — Backspace is Up-directory, Space is Quick Look.
+		if (ktab && ktab->filterEditing && (GetKeyState(VK_CONTROL) & 0x8000) == 0)
+		{
+			if (HandleFilterKey(hwnd, wParam)) return 0;
+		}
 			HandleListKey(hwnd, wParam);
 			return 0;
 		}
@@ -4844,16 +4865,19 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 			return 0;
 		}
 
-		// Type-to-filter: every printable character outside the other text
-		// surfaces narrows the current view (GNOME Files typeahead).
-		if (ch >= 0x20 && (GetKeyState(VK_CONTROL) & 0x8000) == 0)
-		{
-			ctab->filterText.push_back(ch);
-			g_AppState->filterCaretTime = 0.f;
-			RebuildView(*ctab, g_AppState->showHidden);
-			InvalidateRect(hwnd, nullptr, FALSE);
-			return 0;
-		}
+			// Type-to-filter: every printable character outside the other text
+	// surfaces narrows the current view (GNOME Files typeahead). Typing
+	// always re-raises the capsule's keyboard ownership — even after the
+	// user navigated back into the list, more letters keep refining.
+	if (ch >= 0x20 && (GetKeyState(VK_CONTROL) & 0x8000) == 0)
+	{
+		ctab->filterText.push_back(ch);
+		ctab->filterEditing = true;
+		g_AppState->filterCaretTime = 0.f;
+		RebuildView(*ctab, g_AppState->showHidden);
+		InvalidateRect(hwnd, nullptr, FALSE);
+		return 0;
+	}
 		break;
 	}
 
@@ -4868,7 +4892,7 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 			if (TabState* tab = g_AppState->workspace.ActiveTab())
 			{
 				if (tab->searchActive) UpdateSearchImeAnchorFiles(hwnd);
-				else if (!tab->filterText.empty()) UpdateFilterImeAnchorFiles(hwnd);
+				else if (tab->filterEditing) UpdateFilterImeAnchorFiles(hwnd);
 			}
 		}
 		return 0;
@@ -4935,6 +4959,7 @@ static LRESULT CALLBACK FilesWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 				if (ev.hasCommit)
 				{
 					itab->filterText += ev.committed;
+					itab->filterEditing = true;
 					g_AppState->filterCaretTime = 0.f;
 					RebuildView(*itab, g_AppState->showHidden);
 					InvalidateRect(hwnd, nullptr, FALSE);
@@ -5419,6 +5444,7 @@ static int RunFilesSelfTest()
 		// narrowed list, two rows selected so BOTH pills compose, and the
 		// caret frozen in its visible half.
 		tab->filterText = L"shell";
+		tab->filterEditing = true;   // the capture freezes the capsule mid-edit
 		RebuildView(*tab, false);
 		SelectSingleRow(*tab, 0);
 		if (tab->view.size() > 1)
@@ -5671,6 +5697,7 @@ static int Verify(int& failures, bool cond, const wchar_t* what)
 static void VerifyTransferEngine(int& failures);
 static void VerifyM3Backends(int& failures);
 static void VerifyM4Backends(int& failures);
+static void VerifyM4FilterFocus(int& failures);
 static int RunFilesVerify(const std::wstring& probeDir)
 {
 	int failures = 0;
@@ -5861,15 +5888,192 @@ static int RunFilesVerify(const std::wstring& probeDir)
 	// invalidation, and the CF_HDROP round-trip the OLE drag layer speaks.
 	VerifyM4Backends(failures);
 
+	// 10. M4 interaction: the type-to-filter keyboard-focus contract through
+	// the REAL window procedure — keystrokes injected into a hidden live
+	// window, no re-implemented routing.
+	VerifyM4FilterFocus(failures);
+
 	wprintf(failures == 0 ? L"verify: ALL PASSED\n" : L"verify: %d failures\n", failures);
 	return failures == 0 ? 0 : 1;
 }
 
-// --- M3 backend smoke: recursive search + preview loader -------------------------
+// --- M4 interaction smoke: type-to-filter focus handoff ------------------------------
 
-// The shared file/tree helpers live in the M2 section below.
+// The regression this pins: typing narrowed the list, the user pressed an
+// arrow or clicked a row, and Space kept landing in the filter capsule
+// instead of opening Quick Look — because keyboard ownership never left the
+// capsule. The contract: typing raises capsule focus; navigation, enter and
+// clicks drop it (the FILTER ITSELF always stays applied); typing again
+// re-raises it. This harness drives the real WndProc end to end.
 static void RemoveTreeQuiet(const std::wstring& path);
 static bool WriteBytes(const std::wstring& path, const void* data, size_t size);
+static void VerifyM4FilterFocus(int& failures)
+{
+	// Deterministic fixture tree: names chosen so the filter token "f"
+	// narrows {alpha, file_a, file_b, gamma} down to the two file_* rows.
+	wchar_t tempRoot[MAX_PATH]{};
+	if (!GetTempPathW(MAX_PATH, tempRoot)) { Verify(failures, false, L"temp path"); return; }
+	const std::wstring root = std::wstring(tempRoot) + L"uw_m4_focus_" + std::to_wstring(GetCurrentProcessId());
+	RemoveTreeQuiet(root);
+	CreateDirectoryW(root.c_str(), nullptr);
+	auto writeText = [&](const wchar_t* name) {
+		const std::wstring body = L"focus fixture\n";
+		WriteBytes(root + L"\\" + name, body.data(), body.size() * sizeof(wchar_t));
+	};
+	writeText(L"alpha.txt");
+	writeText(L"file_a.txt");
+	writeText(L"file_b.txt");
+	writeText(L"gamma.txt");
+
+	// A real hidden window on the real class: every keystroke below walks
+	// the exact production WndProc chain.
+	WNDCLASSEXW wc{sizeof(wc)};
+	wc.lpfnWndProc   = FilesWndProc;
+	wc.hInstance     = GetModuleHandleW(nullptr);
+	wc.lpszClassName = L"UnderwayFilesWnd";
+	wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
+	const ATOM cls = RegisterClassExW(&wc);
+	Verify(failures, cls != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS, L"wnd class registered");
+
+	g_pendingInitialPath = root;
+	HWND hwnd = CreateWindowExW(0, L"UnderwayFilesWnd", L"verify-focus",
+		WS_OVERLAPPEDWINDOW, 0, 0, 800, 600, nullptr, nullptr, wc.hInstance, nullptr);
+	g_pendingInitialPath.clear();
+	if (!hwnd)
+	{
+		Verify(failures, false, L"focus harness window created");
+		RemoveTreeQuiet(root);
+		return;
+	}
+
+	// Wait for the async enumeration to land (real loader, real pump).
+	bool loaded = false;
+	for (int spins = 0; spins < 600 && !loaded; ++spins)
+	{
+		MSG msg{};
+		while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+		{
+			TranslateMessage(&msg);
+			DispatchMessageW(&msg);
+		}
+		if (g_AppState)
+			if (TabState* t = g_AppState->workspace.ActiveTab())
+				loaded = !t->loading && t->view.size() == 4;
+		if (!loaded) Sleep(5);
+	}
+	Verify(failures, loaded, L"fixture directory enumerated in live window");
+
+	// The hidden window never paints, so frameW/H never seed from the
+	// render loop — mirror its exact arithmetic once here, BEFORE any
+	// keystroke: every layout-sensitive handler (arrow-key scroll
+	// visibility, hit testing) collapses onto a zero-size viewport
+	// otherwise.
+	if (loaded)
+	{
+		RECT rc{};
+		GetClientRect(hwnd, &rc);
+		g_AppState->frameW = static_cast<float>(rc.right - rc.left) * DipScale(hwnd);
+		g_AppState->frameH = static_cast<float>(rc.bottom - rc.top) * DipScale(hwnd);
+	}
+
+	if (loaded)
+	{
+		TabState* tab = g_AppState->workspace.ActiveTab();
+		Verify(failures, tab != nullptr, L"active tab exists");
+		if (tab)
+		{
+			// 1. Type the filter: ownership rises, the view narrows.
+			SendMessageW(hwnd, WM_CHAR, L'f', 0);
+			SendMessageW(hwnd, WM_CHAR, L'i', 0);
+			Verify(failures, tab->filterText == L"fi", L"keystrokes landed in filter");
+			Verify(failures, tab->filterEditing, L"typing raises capsule focus");
+			Verify(failures, tab->view.size() == 2, L"view narrowed to file_a/file_b");
+
+			// 2. Arrow down: selection moves AND the capsule releases the
+			// keyboard — while the filter keeps narrowing the view.
+			SendMessageW(hwnd, WM_KEYDOWN, VK_DOWN, 0);
+			Verify(failures, !tab->filterEditing, L"arrow navigation drops capsule focus");
+			Verify(failures, tab->filterText == L"fi", L"filter survives focus handoff");
+			Verify(failures, tab->view.size() == 2, L"narrowed view survives focus handoff");
+			Verify(failures, tab->selectedIndex >= 0, L"a row is selected after arrows");
+
+			// 3. THE regression assertion: Space now opens Quick Look.
+			SendMessageW(hwnd, WM_KEYDOWN, VK_SPACE, 0);
+			Verify(failures, g_AppState->quickLook.active, L"space opens Quick Look when list-focused");
+			Verify(failures, tab->filterText == L"fi", L"space did not type into the filter");
+			// Its char twin is swallowed by the suppression contract.
+			SendMessageW(hwnd, WM_CHAR, L' ', 0);
+			Verify(failures, tab->filterText == L"fi", L"space char twin suppressed");
+			// Space again closes the overlay (and its twin dies too).
+			SendMessageW(hwnd, WM_KEYDOWN, VK_SPACE, 0);
+			Verify(failures, !g_AppState->quickLook.active, L"space closes Quick Look");
+			SendMessageW(hwnd, WM_CHAR, L' ', 0);
+			Verify(failures, tab->filterText == L"fi", L"close twin suppressed, filter untouched");
+
+			// 4. Typing again re-raises capsule ownership — Space is a
+			// filter character once more.
+			SendMessageW(hwnd, WM_CHAR, L'l', 0);
+			Verify(failures, tab->filterEditing, L"typing re-raises capsule focus");
+			Verify(failures, tab->filterText == L"fil", L"refinement appended");
+			SendMessageW(hwnd, WM_KEYDOWN, VK_SPACE, 0);
+			SendMessageW(hwnd, WM_CHAR, L' ', 0);
+			Verify(failures, !g_AppState->quickLook.active, L"editing space never opens Quick Look");
+			Verify(failures, tab->filterText == L"fil ", L"editing space types into the filter");
+
+			// 5. Mouse contract: clicking a row also hands focus back.
+			// Walk back to a non-empty narrowing first ("fil " matches
+			// nothing — backspace the stray space and the 'l').
+			SendMessageW(hwnd, WM_KEYDOWN, VK_BACK, 0);   // removes the space
+			SendMessageW(hwnd, WM_KEYDOWN, VK_BACK, 0);   // removes 'l'
+			Verify(failures, tab->filterText == L"fi", L"backspace edits filter while focused");
+			Verify(failures, tab->view.size() == 2, L"view re-narrowed");
+			const FrameGeometry fg = ComputeFrameGeometry(*g_AppState,
+				g_AppState->frameW, g_AppState->frameH);
+			const PaneLayout& P0 = fg.shell.panes[0];
+			// dip → physical px divides by DipScale (dip-per-px); MouseXDip
+			// multiplies the same factor going the other way.
+			const float pxPerDip = g_AppState->frameW > 0.f
+				? 1.f / DipScale(hwnd) : 1.f;
+			const int rowIndex = 0;
+			// Click the row's LEFT half: the horizontal centre risks landing
+			// inside the floating filter capsule's clear-button hit zone
+			// (bottom-right corner overlaps short rows in a narrow window)
+			// — a probe-geometry artifact, not a product behavior.
+			const float centerXDip = P0.listViewport.x + 96.f;
+			const float centerYDip = P0.listViewport.y + 8.f +
+				(rowIndex + 0.5f) * kFilesRowH - tab->scrollDip;
+			const LPARAM lp = MAKELPARAM(
+				static_cast<int>(centerXDip * pxPerDip),
+				static_cast<int>(centerYDip * pxPerDip));
+			tab->filterEditing = true;   // pretend the user kept typing
+			SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lp);
+			SendMessageW(hwnd, WM_LBUTTONUP, 0, lp);
+			Verify(failures, !tab->filterEditing, L"row click drops capsule focus");
+			Verify(failures, tab->selectedIndex == rowIndex, L"row click selects the row");
+			SendMessageW(hwnd, WM_KEYDOWN, VK_SPACE, 0);
+			Verify(failures, g_AppState->quickLook.active,
+				L"space opens Quick Look after mouse selection (the reported flow)");
+			SendMessageW(hwnd, WM_KEYDOWN, VK_SPACE, 0);
+			SendMessageW(hwnd, WM_CHAR, L' ', 0);
+		}
+	}
+
+	DestroyWindow(hwnd);
+	// Drain whatever the teardown posted so nothing leaks into later probes.
+	for (int spins = 0; spins < 60; ++spins)
+	{
+		MSG msg{};
+		while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+		{
+			TranslateMessage(&msg);
+			DispatchMessageW(&msg);
+		}
+		Sleep(5);
+	}
+	RemoveTreeQuiet(root);
+}
+
+// --- M3 backend smoke: recursive search + preview loader -------------------------
 
 // Pumps window messages until `take()` reports a result or the deadline
 // passes; returns whatever the last take() produced.
