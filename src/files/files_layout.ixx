@@ -1,5 +1,6 @@
 module;
 #include <algorithm>
+#include <cmath>
 #include <vector>
 
 export module files.layout;
@@ -39,6 +40,21 @@ export constexpr float kFilesFilterPillMinW  = 218.f;
 export constexpr float kFilesFilterPillMaxW  = 320.f;
 export constexpr float kFilesMinSplitRatio   = 0.25f;
 export constexpr float kFilesMaxSplitRatio   = 0.75f;
+
+// M4 grid view metrics (docs/underway-files-design.md §3 canvas). Tiles are
+// fixed-height cards whose width flexes between a minimum and a cap so the
+// grid fills the pane without scattering single tiles across ultra-wide
+// windows.
+export constexpr float kFilesGridTileMinW   = 114.f;
+export constexpr float kFilesGridTileMaxW   = 156.f;
+export constexpr float kFilesGridTileH      = 122.f;
+export constexpr float kFilesGridGapX       = 10.f;
+export constexpr float kFilesGridGapY       = 10.f;
+export constexpr float kFilesGridPadX       = 12.f;
+export constexpr float kFilesGridPadY       = 10.f;
+export constexpr float kFilesGridThumbSize  = 64.f;
+export constexpr float kFilesMarqueeThreshold = 4.f;   // drag distance that arms the rubber band
+export constexpr float kFilesMarqueeAutoScrollInset = 28.f;  // viewport edge band that scrolls during marquee
 
 // One pane's content geometry inside the main body: pane header (split mode
 // only), tab strip, column header and the virtual list viewport.
@@ -161,10 +177,14 @@ export struct FilesShellLayout
 // (clamped to [kFilesMinSplitRatio, kFilesMaxSplitRatio]); each pane then
 // carries its own 28 DIP pane header, tab strip and columns. Single-pane
 // output is bit-exact with the pre-split layout.
+// M4: `pane0Grid`/`pane1Grid` collapse the meaningless Name/Size/Modified
+// column header for a grid-mode pane — the list viewport rises to directly
+// below the tab strip and the column click regions zero out.
 export inline FilesShellLayout ComputeFilesShellLayout(float w, float h, bool sidebarVisible,
 	bool showTabBar = false, bool showTransferBtn = false,
 	bool splitEnabled = false, float splitRatio = 0.5f,
-	bool showRightTabBar = false)
+	bool showRightTabBar = false,
+	bool pane0Grid = false, bool pane1Grid = false)
 {
 	using namespace files_geom;
 	FilesShellLayout L{};
@@ -233,7 +253,7 @@ export inline FilesShellLayout ComputeFilesShellLayout(float w, float h, bool si
 	// One pane-local geometry pass; in single-pane mode `bounds` IS the full
 	// mainBody and the pane header collapses away, so the result reproduces
 	// the original M1/M2 rectangles bit-exactly.
-	auto computePane = [&](Rect bounds, bool paneTabBar, bool withPaneHeader) -> PaneLayout {
+	auto computePane = [&](Rect bounds, bool paneTabBar, bool withPaneHeader, bool gridMode) -> PaneLayout {
 		PaneLayout P{};
 		P.bounds     = bounds;
 		P.showTabBar = paneTabBar;
@@ -244,8 +264,12 @@ export inline FilesShellLayout ComputeFilesShellLayout(float w, float h, bool si
 		const float tabH = paneTabBar ? kFilesTabBarH : 0.f;
 		P.contentTop = stripY + tabH;
 		P.tabBar     = {bounds.x, stripY, bounds.w, tabH};
-		P.columnHeader = {bounds.x, P.contentTop, bounds.w, kFilesColHeaderH};
-		const float listY = P.contentTop + kFilesColHeaderH;
+		// M4 grid mode: the column header carries no meaning over a thumbnail
+		// canvas, so it collapses entirely and the viewport rises to the tab
+		// strip. List mode keeps the M1-M3 geometry bit-exact.
+		const float colHeaderH = gridMode ? 0.f : kFilesColHeaderH;
+		P.columnHeader = {bounds.x, P.contentTop, bounds.w, colHeaderH};
+		const float listY = P.contentTop + colHeaderH;
 		P.listViewport   = {bounds.x, listY, bounds.w, (std::max)(0.f, bounds.Bottom() - listY)};
 		P.scrollbarTrack = {bounds.Right() - kFilesScrollbarW, listY,
 			kFilesScrollbarW, (std::max)(0.f, bounds.Bottom() - listY)};
@@ -258,14 +282,14 @@ export inline FilesShellLayout ComputeFilesShellLayout(float w, float h, bool si
 		P.showModifiedCol = bounds.w >= 360.f;
 		// Compactness tiers (§1.1): full columns → Modified folds at 360 →
 		// the entire header row folds at 240 so narrow panes never render a
-		// clipped, illegible strip of labels.
-		P.showColHeader   = bounds.w >= 240.f;
+		// clipped, illegible strip of labels. Grid mode forces the fold.
+		P.showColHeader   = !gridMode && bounds.w >= 240.f;
 		const float rowsRight = bounds.Right() - kFilesRowsInsetX - kFilesScrollbarW;
 		const float modW      = P.showModifiedCol ? kFilesModColW : 0.f;
-		P.colModified = {rowsRight - kFilesRowInnerPad - modW, P.contentTop, modW, kFilesColHeaderH};
-		P.colSize     = {P.colModified.x - 12.f - kFilesSizeColW, P.contentTop, kFilesSizeColW, kFilesColHeaderH};
+		P.colModified = {rowsRight - kFilesRowInnerPad - modW, P.contentTop, modW, colHeaderH};
+		P.colSize     = {P.colModified.x - 12.f - kFilesSizeColW, P.contentTop, kFilesSizeColW, colHeaderH};
 		const float colNameX = bounds.x + kFilesRowsInsetX + kFilesRowNameX;
-		P.colName = {colNameX, P.contentTop, (std::max)(0.f, P.colSize.x - 12.f - colNameX), kFilesColHeaderH};
+		P.colName = {colNameX, P.contentTop, (std::max)(0.f, P.colSize.x - 12.f - colNameX), colHeaderH};
 		return P;
 	};
 
@@ -273,7 +297,7 @@ export inline FilesShellLayout ComputeFilesShellLayout(float w, float h, bool si
 	if (!splitEnabled)
 	{
 		L.paneCount = 1;
-		L.panes[0]  = computePane(L.mainBody, showTabBar, false);
+		L.panes[0]  = computePane(L.mainBody, showTabBar, false, pane0Grid);
 		L.panes[1]  = {};
 	}
 	else
@@ -284,8 +308,8 @@ export inline FilesShellLayout ComputeFilesShellLayout(float w, float h, bool si
 		Rect leftBounds  = {L.mainBody.x, L.mainBody.y, leftW, L.mainBody.h};
 		Rect rightBounds = {L.mainBody.x + leftW, L.mainBody.y,
 			(std::max)(0.f, L.mainBody.w - leftW), L.mainBody.h};
-		L.panes[0] = computePane(leftBounds, showTabBar, true);
-		L.panes[1] = computePane(rightBounds, showRightTabBar, true);
+		L.panes[0] = computePane(leftBounds, showTabBar, true, pane0Grid);
+		L.panes[1] = computePane(rightBounds, showRightTabBar, true, pane1Grid);
 		const float seamX = L.mainBody.x + leftW;
 		L.splitterRect = {seamX - kFilesSplitterHitW * 0.5f, L.mainBody.y,
 			kFilesSplitterHitW, L.mainBody.h};
@@ -611,6 +635,171 @@ export inline Rect ComputeConfirmCardRect(float windowW, float windowH, float ca
 }
 
 // --- end M1 sub-layouts (+ M2 overlays above) --------------------------------------
+
+// --- M4 grid canvas & rubber-band marquee --------------------------------------
+//
+// The grid lives inside the pane's list viewport. Content coordinates are
+// scroll-independent: content y = 0 maps to the viewport's top edge when
+// scrollDip is 0, and x coordinates are plain window coordinates (the grid
+// never scrolls horizontally). GridMetrics embeds the viewport position so
+// the painter and the hit-test share one conversion.
+
+export struct GridMetrics
+{
+	int    columns{1};
+	float  cellW{kFilesGridTileMinW};
+	float  cellH{kFilesGridTileH};
+	float  gapX{kFilesGridGapX};
+	float  gapY{kFilesGridGapY};
+	float  originX{0.f};   // window x of the first column's left edge (viewport.x + padX)
+	float  originY{0.f};   // window y of the viewport's top edge — the content y=0 anchor
+	size_t rowCount{0};
+	float  totalHeight{0.f};   // full scrollable content height including both vertical paddings
+};
+
+// Responsive column count: as many minimum-width tiles as fit, the leftover
+// width distributed evenly across the columns up to the 156 DIP cap. The
+// slim overlay scrollbar strip is reserved so tiles never slide underneath
+// it. Degenerate narrow viewports degrade to a single column rather than
+// zero-width cells.
+export inline GridMetrics ComputeGridMetrics(Rect listViewport, size_t itemCount)
+{
+	GridMetrics m{};
+	const float usableW = (std::max)(0.f, listViewport.w - kFilesGridPadX * 2.f - kFilesScrollbarW);
+	const float pitch   = kFilesGridTileMinW + kFilesGridGapX;
+	const int cols      = (std::max)(1, static_cast<int>(std::floor((usableW + kFilesGridGapX) / pitch)));
+	float cellW = (usableW - kFilesGridGapX * static_cast<float>(cols - 1)) / static_cast<float>(cols);
+	if (!(cellW > 0.f)) cellW = kFilesGridTileMinW;
+	m.columns = cols;
+	m.cellW   = (std::min)(kFilesGridTileMaxW, cellW);
+	m.cellH   = kFilesGridTileH;
+	m.gapX    = kFilesGridGapX;
+	m.gapY    = kFilesGridGapY;
+	m.originX = listViewport.x + kFilesGridPadX;
+	m.originY = listViewport.y;
+	const size_t rows = itemCount == 0 ? 0
+		: (itemCount + static_cast<size_t>(cols) - 1) / static_cast<size_t>(cols);
+	m.rowCount    = rows;
+	m.totalHeight = rows == 0 ? 0.f
+		: kFilesGridPadY * 2.f + static_cast<float>(rows) * m.cellH + static_cast<float>(rows - 1) * m.gapY;
+	return m;
+}
+
+// One tile in content coordinates: x is a window-frame x (no horizontal
+// scrolling), y is the scroll-independent content y including the top
+// padding. Convert to window coordinates with GridItemRect.
+export inline Rect GridItemContentRect(const GridMetrics& m, size_t index)
+{
+	const size_t col = index % static_cast<size_t>(m.columns);
+	const size_t row = index / static_cast<size_t>(m.columns);
+	return {m.originX + static_cast<float>(col) * (m.cellW + m.gapX),
+		kFilesGridPadY + static_cast<float>(row) * (m.cellH + m.gapY),
+		m.cellW, m.cellH};
+}
+
+// The same tile in window coordinates for the current scroll offset.
+export inline Rect GridItemRect(const GridMetrics& m, size_t index, float scrollDip)
+{
+	const Rect c = GridItemContentRect(m, index);
+	return {c.x, m.originY + c.y - scrollDip, c.w, c.h};
+}
+
+// Row-window result twin of files.model::VisibleRowRange, kept layout-local
+// so this module never imports the navigation layer.
+export struct GridRowRange
+{
+	size_t begin{0};
+	size_t end{0};
+};
+
+// Visible grid rows plus one row of scroll buffer above and below, in row
+// indices (NOT item indices — multiply by columns for painting).
+export inline GridRowRange ComputeVisibleGridRowRange(float scrollDip, float viewportH, const GridMetrics& m)
+{
+	if (m.rowCount == 0 || m.cellH <= 0.f) return {};
+	const float pitch = static_cast<float>(m.cellH + m.gapY);
+	const long long rows  = static_cast<long long>(m.rowCount);
+	const long long first = static_cast<long long>(std::floor((scrollDip - kFilesGridPadY) / pitch)) - 1;
+	const long long last  = static_cast<long long>(std::ceil((scrollDip + viewportH - kFilesGridPadY) / pitch)) + 1;
+	const long long begin = (std::clamp)(first, 0ll, rows);
+	const long long end   = (std::clamp)(last, 0ll, rows);
+	return {static_cast<size_t>(begin), static_cast<size_t>(end)};
+}
+
+// Exact tile hit test in window coordinates. The gaps between tiles return
+// -1 — empty canvas is where the rubber-band marquee arms, so a near-miss
+// must never select a neighbour. Points outside the viewport never hit.
+export inline int HitTestGridItem(const GridMetrics& m, Rect listViewport,
+	float x, float y, float scrollDip, size_t itemCount)
+{
+	if (!listViewport.Contains(x, y)) return -1;
+	const float rx = x - m.originX;
+	const float cy = y - m.originY + scrollDip - kFilesGridPadY;
+	if (rx < 0.f || cy < 0.f) return -1;
+	const float pitchX = m.cellW + m.gapX;
+	const float pitchY = m.cellH + m.gapY;
+	const long long col = static_cast<long long>(std::floor(rx / pitchX));
+	const long long row = static_cast<long long>(std::floor(cy / pitchY));
+	if (col < 0 || col >= m.columns || row < 0 || row >= static_cast<long long>(m.rowCount)) return -1;
+	// Inside the pitch but past the tile edge means the gap — dead zone.
+	if (rx - static_cast<float>(col) * pitchX >= m.cellW) return -1;
+	if (cy - static_cast<float>(row) * pitchY >= m.cellH) return -1;
+	const size_t index = static_cast<size_t>(row) * static_cast<size_t>(m.columns) + static_cast<size_t>(col);
+	return index < itemCount ? static_cast<int>(index) : -1;
+}
+
+// Normalized rubber-band rectangle from two opposite corners (content or
+// window coordinates — the math is frame-agnostic).
+export inline Rect MarqueeRectFromPoints(float x0, float y0, float x1, float y1)
+{
+	const float left   = (std::min)(x0, x1);
+	const float top    = (std::min)(y0, y1);
+	const float right  = (std::max)(x0, x1);
+	const float bottom = (std::max)(y0, y1);
+	return {left, top, right - left, bottom - top};
+}
+
+// The 64 DIP thumbnail stage inside a tile: horizontally centred, pinned
+// near the top with a 10 DIP breathing margin.
+export inline Rect GridItemThumbRect(Rect tileRect)
+{
+	return {tileRect.x + (tileRect.w - kFilesGridThumbSize) * 0.5f,
+		tileRect.y + 10.f, kFilesGridThumbSize, kFilesGridThumbSize};
+}
+
+// The filename label band under the thumbnail stage: the remainder of the
+// tile, minus a small side inset and bottom breathing room. Two lines of
+// wrapped text (or one line plus ellipsis) live here.
+export inline Rect GridItemLabelRect(Rect tileRect)
+{
+	const float top = GridItemThumbRect(tileRect).Bottom() + 4.f;
+	return {tileRect.x + 6.f, top,
+		(std::max)(0.f, tileRect.w - 12.f), (std::max)(0.f, tileRect.Bottom() - 6.f - top)};
+}
+
+// The in-place rename editor floats over the label band, hugging the tile's
+// width with a small horizontal inset — exactly where the user just read
+// the filename.
+export inline Rect ComputeGridRenameBoxRect(Rect tileRect)
+{
+	const Rect label = GridItemLabelRect(tileRect);
+	return {tileRect.x + 4.f, label.y - 2.f, (std::max)(0.f, tileRect.w - 8.f), 26.f};
+}
+
+// Minimal scroll adjustment that brings a grid ITEM fully into view. Same
+// contract as the list-mode EnsureRowVisibleScroll but row pitch comes from
+// the grid metrics and the vertical padding is content space.
+export inline float EnsureGridRowVisibleScroll(float scrollDip, size_t itemIndex, float viewportH, const GridMetrics& m)
+{
+	if (m.columns <= 0) return scrollDip;
+	const size_t row   = itemIndex / static_cast<size_t>(m.columns);
+	const float pitch  = m.cellH + m.gapY;
+	const float top    = kFilesGridPadY + static_cast<float>(row) * pitch;
+	const float bottom = top + m.cellH;
+	if (top < scrollDip) return top - kFilesGridPadY < 0.f ? 0.f : top;
+	if (bottom > scrollDip + viewportH) return bottom - viewportH;
+	return scrollDip;
+}
 
 export inline CsdHitKind HitTestCsdWindow(const FilesShellLayout& L, float x, float y, bool maximized)
 {

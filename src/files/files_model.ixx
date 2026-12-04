@@ -373,6 +373,9 @@ export inline std::wstring RelativeSubpathDisplay(std::wstring_view rootDir, std
 	return parent.substr(root.size() + 1);
 }
 
+// M4 view modes: every tab remembers its own canvas independently.
+export enum class ViewMode { List, Grid };
+
 // Tab titles carry ONLY the leaf name (or the drive root itself) — never the
 // parent chain (design doc §2.5).
 export inline std::wstring TabTitleForPath(std::wstring_view path)
@@ -394,6 +397,7 @@ export struct TabState
 	std::vector<FileEntry> entries;      // raw listing, unfiltered
 	std::vector<FileEntry> view;         // hidden-filtered + sorted projection
 	SortSpec     sort{};
+	ViewMode     viewMode{ViewMode::List};
 	float        scrollDip{0.f};
 	int          selectedIndex{-1};
 	// M2 multi-selection: parallel to `view` — entry i is selected when the
@@ -802,6 +806,138 @@ export inline float EnsureRowVisibleScroll(float scrollDip, size_t rowIndex, flo
 	return scrollDip;
 }
 
+// Generic scroll clamp against a precomputed content height — the grid
+// canvas knows its total height from GridMetrics, no row pitch involved.
+export inline float ClampScrollExtent(float scrollDip, float viewportH, float contentHeight)
+{
+	const float maxScroll = (std::max)(0.f, contentHeight - viewportH);
+	return (std::clamp)(scrollDip, 0.f, maxScroll);
+}
+
+// --- M4 grid keyboard navigation --------------------------------------------------
+
+// Flat-index grid navigation: Left/Right step one cell, Up/Down jump one
+// full row, PageUp/PageDown jump one visible page of rows, Home/End pin the
+// extremes. Movement CLAMPS at the edges (never wraps, never modulo-cycles)
+// so the focus cell always tracks the spatial direction honestly; a PageUp
+// near the top lands on row 0 of the same column, not on a wrapped tail.
+// An invalid current index (-1) starts every key at the first item.
+export inline int ComputeGridNextFocusIndex(int current, int columns, int itemCount, int vkKey, int visibleGridRows)
+{
+	if (columns <= 0 || itemCount <= 0) return -1;
+	const int last = itemCount - 1;
+	if (current < 0 || current >= itemCount) current = 0;
+	const int pageStep = (std::max)(1, visibleGridRows) * columns;
+	switch (vkKey)
+	{
+		case VK_LEFT:  return (std::max)(0, current - 1);
+		case VK_RIGHT: return (std::min)(last, current + 1);
+		case VK_UP:    return (std::max)(0, current - columns);
+		case VK_DOWN:  return (std::min)(last, current + columns);
+		case VK_PRIOR: return (std::max)(0, current - pageStep);
+		case VK_NEXT:  return (std::min)(last, current + pageStep);
+		case VK_HOME:  return 0;
+		case VK_END:   return last;
+		default:       return current;
+	}
+}
+
+// --- M4 OLE drag & drop rules (pure — the Win32 effect bits never appear here) -----
+
+export enum class DropOpKind { None, Copy, Move };
+
+// Local volume-root comparison (drive letters case-insensitively, UNC
+// "\\server\share" roots): the same cheap heuristic files_transfer_model
+// applies, reimplemented locally so the navigation layer never imports the
+// transfer layer. The OLE backend re-verifies nothing — this decides only
+// which DEFAULT effect a drag advertises.
+inline bool PathsShareVolumeRoot(std::wstring_view a, std::wstring_view b)
+{
+	const std::wstring na = TrimTrailingSeparators(a);
+	const std::wstring nb = TrimTrailingSeparators(b);
+	const bool aDrive = na.size() >= 2 && std::iswalpha(na[0]) && na[1] == L':';
+	const bool bDrive = nb.size() >= 2 && std::iswalpha(nb[0]) && nb[1] == L':';
+	if (aDrive && bDrive)
+		return std::towlower(na[0]) == std::towlower(nb[0]);
+	if (!aDrive && !bDrive && na.size() >= 2 && na[0] == L'\\' && na[1] == L'\\' &&
+		nb.size() >= 2 && nb[0] == L'\\' && nb[1] == L'\\')
+	{
+		auto uncRoot = [](const std::wstring& p) -> std::wstring {
+			const size_t serverEnd = p.find(L'\\', 2);
+			if (serverEnd == std::wstring::npos) return p;
+			const size_t shareEnd = p.find(L'\\', serverEnd + 1);
+			return shareEnd == std::wstring::npos ? p : p.substr(0, shareEnd);
+		};
+		const std::wstring ra = uncRoot(na);
+		const std::wstring rb = uncRoot(nb);
+		return EqualsPathNoCaseCI(ra, rb);
+	}
+	return false;
+}
+
+// Windows shell drop semantics: same volume defaults to MOVE, crossing a
+// volume boundary defaults to COPY; Ctrl forces copy, Shift forces move.
+// Ctrl+Shift would mean "create link" in Explorer — unsupported here, so it
+// reports None (the caller shows the unavailable cursor instead of lying).
+// hasAllowedCopy/hasAllowedMove are the capability bits the drop source
+// advertised; a forced or default op the source never offered degrades to
+// the other allowed op, and None when neither is possible.
+export inline DropOpKind ComputeDefaultDropOp(std::wstring_view firstSourcePath, std::wstring_view targetDir,
+	bool ctrlHeld, bool shiftHeld, bool hasAllowedCopy, bool hasAllowedMove)
+{
+	DropOpKind wanted{DropOpKind::None};
+	if (ctrlHeld && shiftHeld)
+		return DropOpKind::None;
+	if (ctrlHeld)       wanted = DropOpKind::Copy;
+	else if (shiftHeld) wanted = DropOpKind::Move;
+	else                wanted = PathsShareVolumeRoot(firstSourcePath, targetDir)
+		? DropOpKind::Move : DropOpKind::Copy;
+
+	if (wanted == DropOpKind::Copy && hasAllowedCopy) return DropOpKind::Copy;
+	if (wanted == DropOpKind::Move && hasAllowedMove) return DropOpKind::Move;
+	// The preferred op is not on the table: fall back to whichever effect
+	// the source actually allows (never invent a capability).
+	if (hasAllowedCopy) return DropOpKind::Copy;
+	if (hasAllowedMove) return DropOpKind::Move;
+	return DropOpKind::None;
+}
+
+// Case-insensitive "candidate IS ancestor or lives inside it" test with a
+// boundary-strict prefix: "D:\src" must never swallow "D:\src2". Trailing
+// separators are normalized away on both sides first.
+export inline bool IsDescendantOrSamePathCI(std::wstring_view ancestor, std::wstring_view candidate)
+{
+	const std::wstring a = TrimTrailingSeparators(ancestor);
+	const std::wstring c = TrimTrailingSeparators(candidate);
+	if (a.empty() || c.empty()) return false;
+	if (EqualsPathNoCaseCI(a, c)) return true;
+	return c.size() > a.size() && c[a.size()] == L'\\' &&
+		EqualsPathNoCaseCI(c.substr(0, a.size()), a);
+}
+
+// Drop-destination validation, all pure string math:
+//   - empty targets never accept;
+//   - no item may drop into itself or one of its own descendants (the
+//     infinite-growth trap);
+//   - dropping into the SAME parent directory is rejected as a no-op
+//     unless the caller explicitly allows same-parent copies (Ctrl-drag
+//     duplicate-in-place).
+export inline bool IsValidDropDestination(const std::vector<std::wstring>& sourcePaths,
+	std::wstring_view destDir, bool allowSameParentCopy = false)
+{
+	if (destDir.empty() || sourcePaths.empty()) return false;
+	const std::wstring dest = TrimTrailingSeparators(destDir);
+	for (const auto& srcRaw : sourcePaths)
+	{
+		const std::wstring src = TrimTrailingSeparators(srcRaw);
+		if (src.empty()) return false;
+		if (IsDescendantOrSamePathCI(src, dest)) return false;
+		if (!allowSameParentCopy && EqualsPathNoCaseCI(ParentDirectoryPath(src), dest))
+			return false;
+	}
+	return true;
+}
+
 // --- multi-selection (M2) -------------------------------------------------------
 //
 // The mask is parallel to `view`: bit i mirrors whether view row i belongs to
@@ -913,6 +1049,43 @@ export inline void ClearRowSelection(TabState& tab)
 	tab.selectedMask.clear();
 	tab.selectedIndex   = -1;
 	tab.selectionAnchor = -1;
+}
+
+// --- M4 rubber-band marquee selection ----------------------------------------------
+
+// Applies one marquee frame to the selection. `baselineMask` is the
+// selection snapshot taken when the drag STARTED (empty vector = nothing
+// was selected); `hitMask` is the set of rows the rubber band currently
+// intersects. The modifier semantics mirror Explorer's rubber band:
+//   plain drag → the hit set REPLACES the selection entirely
+//   Ctrl       → symmetric difference with the baseline (covered items flip)
+//   Shift      → union with the baseline (covered items accumulate)
+// selectedIndex follows the LAST hit row (the spatial end of the sweep) and
+// selectionAnchor the FIRST — shift-clicking afterwards extends from where
+// the band started, matching list-mode muscle memory.
+export inline void ApplyMarqueeSelection(TabState& tab, const std::vector<bool>& hitMask,
+	const std::vector<bool>& baselineMask, bool ctrlHeld, bool shiftHeld)
+{
+	const size_t rows = (std::min)(hitMask.size(), tab.view.size());
+	EnsureMaskMaterialized(tab);
+	for (size_t i = 0; i < rows; ++i)
+	{
+		const bool base     = i < baselineMask.size() ? baselineMask[i] : false;
+		const bool hit      = hitMask[i];
+		bool         result = hit;
+		if (ctrlHeld)       result = base != hit;
+		else if (shiftHeld) result = base || hit;
+		tab.selectedMask[i] = result;
+	}
+	int firstHit = -1, lastHit = -1;
+	for (size_t i = 0; i < rows; ++i)
+		if (hitMask[i])
+		{
+			if (firstHit < 0) firstHit = static_cast<int>(i);
+			lastHit = static_cast<int>(i);
+		}
+	tab.selectedIndex   = lastHit;
+	tab.selectionAnchor = firstHit;
 }
 
 // True when `row` currently belongs to the selection (mask-aware, legacy
